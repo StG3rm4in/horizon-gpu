@@ -5,6 +5,8 @@ pub enum Msg {
     OfficialPlayers(Option<u64>),
     Storage(Result<Box<crate::storage::Report>, String>),
     Releases(Result<Vec<Release>, String>),
+    /// The signed Noelcraft catalogue for the Versions page.
+    NoelcraftReleases(Result<Vec<Release>, String>),
     /// The release list as GitHub (or its mirror) answered it just now, never a kept copy: a
     /// failed Stable download may be offered again.
     ReleasesFromNetwork(Vec<Release>),

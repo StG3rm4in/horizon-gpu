@@ -234,19 +234,37 @@ fn preset_server(bundle: &Path) -> Result<String, Notice> {
     ely::server_address(address.trim()).map_err(|_| SERVER_ERROR)
 }
 
+/// The folder of the Noelcraft version to play: the newest one the launcher installed, else the
+/// folder the launcher runs from (an extracted client).
+fn play_folder() -> PathBuf {
+    backend::installed()
+        .into_iter()
+        .find(|tag| backend::is_channel_tag(tag))
+        .map(|tag| backend::version_dir(&tag))
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_owned))
+        })
+        .unwrap_or_default()
+}
+
 fn play_bundle() -> PlayResult {
-    let bundle = match env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_owned))
-    {
-        Some(bundle) => bundle,
-        None => return PlayResult::Error("Dossier de Noelcraft introuvable.".into()),
-    };
-    let server = match preset_server(&bundle) {
+    let bundle = play_folder();
+    if !bundle.is_dir() {
+        return PlayResult::Error("Dossier de Noelcraft introuvable.".into());
+    }
+    let server = match preset_server(&bundle).or_else(|_| {
+        env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_owned))
+            .ok_or(SERVER_ERROR)
+            .and_then(|launcher| preset_server(&launcher))
+    }) {
         Ok(server) => server,
         Err(error) => return PlayResult::Error(error.into()),
     };
-    match ely::play(&bundle, None, None, None, &server) {
+    match ely::play_in(&bundle, None, None, None, &server) {
         Ok(0) => PlayResult::Done,
         Ok(code) => PlayResult::Error(format!("Noelcraft s’est arrêté avec le code {code}.")),
         Err(error) if ely::is_missing_game(&error) => PlayResult::MissingGame(prism_executable()),

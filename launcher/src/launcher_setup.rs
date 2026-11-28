@@ -121,6 +121,7 @@ impl Launcher {
             stable_failed: None,
             bar: (0., 0.),
             releases: Load::Loading,
+            noelcraft: Load::Loading,
             installed,
             installing: None,
             removing: Vec::new(),
@@ -647,8 +648,18 @@ impl Launcher {
         });
     }
 
+    /// Reads the signed Noelcraft catalogue (`backend::noelcraft_releases`) for the Versions page.
+    pub(crate) fn fetch_noelcraft(&mut self) {
+        self.noelcraft = Load::Loading;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::NoelcraftReleases(backend::noelcraft_releases()));
+        });
+    }
+
     pub(crate) fn fetch_startup_releases(&mut self) {
         self.checked = Some(Instant::now());
+        self.fetch_noelcraft();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let updates = backend::releases_and_updates(|releases| {
@@ -656,6 +667,12 @@ impl Launcher {
             });
             let _ = tx.send(Msg::Updates(updates.map(Box::new)));
         });
+    }
+
+    /// Reads both catalogues for the Versions page's Try again: Horizon's and Noelcraft's.
+    pub(crate) fn retry_releases(&mut self) {
+        self.fetch_releases();
+        self.fetch_noelcraft();
     }
 
     pub(crate) fn fetch_links(&self) {

@@ -398,6 +398,18 @@ pub fn play(
     let bundle = bundle
         .canonicalize()
         .map_err(|_| tr("Indiquez le dossier extrait du client Noelcraft avec --bundle DIR."))?;
+    play_in(&bundle, prism_instance, minecraft, java_override, server)
+}
+
+/// [`play`] on an already resolved folder: a Noelcraft version the launcher installed
+/// (`noelcraft-vX.Y.Z`), played with the same handoff.
+pub fn play_in(
+    bundle: &Path,
+    prism_instance: Option<&Path>,
+    minecraft: Option<&Path>,
+    java_override: Option<&Path>,
+    server: &str,
+) -> Result<i32, String> {
     let suffix = env::consts::EXE_SUFFIX;
     let prepare = bundle.join(format!("horizon-prepare{suffix}"));
     let client = bundle.join(format!("horizon-client{suffix}"));
@@ -425,7 +437,7 @@ pub fn play(
         let java = java_override
             .clone()
             .or_else(|| discover_java(source, appdata.as_deref(), localappdata.as_deref()));
-        let status = prepare_command(&prepare, &bundle, &resources, source, java.as_deref())
+        let status = prepare_command(&prepare, bundle, &resources, source, java.as_deref())
             .status()
             .map_err(|e| {
                 trf(
@@ -441,7 +453,7 @@ pub fn play(
     fs::create_dir_all(&game_dir).map_err(|e| e.to_string())?;
 
     let session = super::refresh()?.game_session();
-    let mut game = client_command(&client, &bundle, java.as_deref(), server)
+    let mut game = client_command(&client, bundle, java.as_deref(), server)
         .arg("--session-stdin")
         .arg("--resources")
         .arg(resources)

@@ -193,6 +193,162 @@ impl Launcher {
         })
     }
 
+    /// Noelcraft's signed releases, under Horizon's list: shown when an Ely.by account plays
+    /// Noelcraft, since those builds come from the launcher and not from an instance.
+    pub(crate) fn noelcraft_section(&self, t: &Theme, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.ely_ui.selected {
+            return None;
+        }
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(caps(tr("Noelcraft")).text_color(t.muted))
+            .child(text(theme::CAPTION).text_color(t.muted).child(tr(
+                "Signed builds of the Noelcraft client, played by the Ely.by account above.",
+            )));
+        match &self.noelcraft {
+            Load::Loading => {
+                return Some(block.child(centered(tr("Loading Noelcraft versions…"), t)))
+            }
+            Load::Failed(e) => {
+                return Some(
+                    block.child(
+                        centered(
+                            &trf("Couldn't load Noelcraft versions. {error}", &[("error", e)]),
+                            t,
+                        )
+                        .child(
+                            button("retry-noelcraft", "Try again", Kind::Secondary, t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.fetch_noelcraft();
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                    ),
+                );
+            }
+            Load::Ready(r) if r.is_empty() => {
+                return Some(block.child(centered(tr("No Noelcraft version is published yet."), t)))
+            }
+            Load::Ready(r) => {
+                for release in r {
+                    block = block.child(self.noelcraft_row(release, t, cx));
+                }
+            }
+        }
+        Some(block)
+    }
+
+    /// One Noelcraft release: its name and notes, Install, or Use and Remove once installed.
+    fn noelcraft_row(&self, release: &Release, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let tag = release.tag.clone();
+        let installed = self.installed.contains(&tag);
+        let mut meta = vec![release.date.clone()];
+        if let Some((_, size)) = release.asset {
+            meta.push(megabytes(size));
+        }
+        let right: AnyElement =
+            if let Some((_, p)) = self.installing.as_ref().filter(|(i, _)| *i == tag) {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .w(px(180.))
+                    .child(progress_bar(Some(self.bar), t))
+                    .child(
+                        text(theme::MICRO)
+                            .text_color(t.muted)
+                            .child(format!("{:.0}%", p * 100.)),
+                    )
+                    .into_any_element()
+            } else if self.removing.contains(&tag) {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .w(px(180.))
+                    .child(progress_bar(None, t))
+                    .child(
+                        text(theme::MICRO)
+                            .text_color(t.muted)
+                            .child(tr("Removing…")),
+                    )
+                    .into_any_element()
+            } else if installed {
+                self.version_actions(&tag, cx).into_any_element()
+            } else if release.asset.is_none() {
+                text(theme::CAPTION)
+                    .text_color(t.muted)
+                    .child(tr("No build for this system."))
+                    .into_any_element()
+            } else {
+                let failed = self.install_error.as_ref().is_some_and(|(i, _)| *i == tag);
+                let mut b = button(
+                    format!("install-{tag}"),
+                    if failed { "Try again" } else { "Install" },
+                    Kind::Secondary,
+                    t,
+                );
+                if self.installing.is_some() {
+                    b = disabled(b);
+                } else {
+                    let release = release.clone();
+                    b = b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.install_noelcraft(&release);
+                        cx.notify();
+                    }));
+                }
+                b.into_any_element()
+            };
+        let error = self
+            .install_error
+            .as_ref()
+            .filter(|(i, _)| *i == tag)
+            .map(|(_, e)| e.clone());
+        let name = release
+            .name
+            .split_once(": ")
+            .map_or_else(|| release.name.clone(), |(_, rest)| rest.to_string());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .py(px(14.))
+            .px(px(16.))
+            .bg(t.panel)
+            .border_2()
+            .border_color(t.outline)
+            .children(blocks::edges(t.bevel, t.lip, theme::BEVEL))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(version_tag(&name).text_color(t.ink))
+                            .child(caps(meta.join("  ·  ")).text_color(t.muted)),
+                    )
+                    .children(installed.then(|| caps(tr("Installed")).text_color(t.ink_soft)))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .w(px(190.))
+                            .flex_none()
+                            .child(right),
+                    ),
+            )
+            .children(error.map(|e| notice(e, t)))
+    }
+
     pub(crate) fn versions_page(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let header = page_header(
@@ -311,14 +467,19 @@ impl Launcher {
                 &on_disk,
                 cx,
             ));
+        let noelcraft = self.noelcraft_section(&t, cx);
         let releases = match &self.releases {
-            Load::Loading => return page.child(centered(tr("Loading releases…"), &t)),
+            Load::Loading => {
+                return page
+                    .children(noelcraft)
+                    .child(centered(tr("Loading releases…"), &t))
+            }
             Load::Failed(e) => {
-                return page.child(
+                return page.children(noelcraft).child(
                     centered(&trf("Couldn't load releases. {error}", &[("error", e)]), &t).child(
                         button("retry", "Try again", Kind::Secondary, &t).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
-                                this.fetch_releases();
+                                this.retry_releases();
                                 cx.notify();
                             },
                         )),
@@ -326,7 +487,9 @@ impl Launcher {
                 );
             }
             Load::Ready(r) if r.is_empty() => {
-                return page.child(centered(tr("No releases yet."), &t));
+                return page
+                    .children(noelcraft)
+                    .child(centered(tr("No releases yet."), &t));
             }
             Load::Ready(r) => r,
         };

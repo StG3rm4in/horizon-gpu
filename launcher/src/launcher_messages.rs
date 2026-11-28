@@ -43,6 +43,15 @@ impl Launcher {
                     self.releases = r.map_or_else(Load::Failed, Load::Ready);
                     self.notes.clear();
                 }
+                Msg::NoelcraftReleases(r) => {
+                    if r.is_ok() {
+                        self.installed = backend::installed();
+                    }
+                    self.noelcraft = match r {
+                        Ok(list) => Load::Ready(list),
+                        Err(e) => Load::Failed(e),
+                    };
+                }
                 Msg::ReleasesFromNetwork(list) => {
                     horizon_launcher::nightly::note_published(&list);
                     self.installed = backend::installed();

@@ -50,6 +50,30 @@ impl Launcher {
         self.queue_install(release, InstallSource::Instance);
     }
 
+    /// Installs a Noelcraft release: the Ely.by path plays its own folder, so it needs no
+    /// instance nor Horizon preparation.
+    pub(crate) fn install_noelcraft(&mut self, release: &Release) {
+        if release.asset.is_none()
+            || self.installing.is_some()
+            || self.removing.contains(&release.tag)
+        {
+            return;
+        }
+        let tx = self.tx.clone();
+        let tag = release.tag.clone();
+        self.installing = Some((tag.clone(), 0.0));
+        self.install_started = Some(Instant::now());
+        self.bar = (0., 0.);
+        clear_install_error_for(&mut self.install_error, &tag);
+        let release = release.clone();
+        std::thread::spawn(move || {
+            let result = backend::install_noelcraft(&release, |p| {
+                let _ = tx.send(Msg::Progress(release.tag.clone(), p));
+            });
+            let _ = tx.send(Msg::Installed(tag, result));
+        });
+    }
+
     pub(crate) fn install(&mut self, release: &Release) {
         if release.asset.is_none()
             || (self.installing.is_some()

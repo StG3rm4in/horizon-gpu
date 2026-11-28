@@ -57,6 +57,8 @@ pub struct Release {
 
 pub mod api_fallback;
 mod look_settings;
+mod noelcraft_channel;
+pub use noelcraft_channel::is_channel_tag;
 mod play_log;
 mod release_assets;
 mod release_notes;
@@ -733,6 +735,21 @@ fn is_launcher_tag(tag: &str) -> bool {
 /// Drafts never reach the anonymous API, and launcher releases are left out.
 pub fn releases() -> Result<Vec<Release>, String> {
     Ok(game_releases(&release_list()?))
+}
+
+/// The Noelcraft releases this launcher may install, newest first (signed catalogue).
+pub fn noelcraft_releases() -> Result<Vec<Release>, String> {
+    noelcraft_channel::releases()
+}
+
+/// Installs Noelcraft release `release` as its own version (`noelcraft-vX.Y.Z`).
+pub fn install_noelcraft(release: &Release, progress: impl Fn(f32)) -> Result<(), String> {
+    noelcraft_channel::install(release, &versions_dir(), progress)
+}
+
+/// The game folder a Noelcraft version plays in.
+pub fn noelcraft_game_dir(tag: &str) -> PathBuf {
+    noelcraft_channel::game_dir(tag)
 }
 
 /// The game's builds in `list`, newest first. A Nightly is listed under the version it installs as

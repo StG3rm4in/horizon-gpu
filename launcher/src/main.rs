@@ -320,6 +320,8 @@ struct Launcher {
     /// The install bar's previous and current fraction, so it moves rather than jumps.
     bar: (f32, f32),
     releases: Load<Vec<Release>>,
+    /// The signed Noelcraft catalogue, listed under Horizon's on the Versions page.
+    noelcraft: Load<Vec<Release>>,
     installed: Vec<String>,
     installing: Option<(String, f32)>,
     /// The versions being deleted on background threads. Each is already out of `installed`, so

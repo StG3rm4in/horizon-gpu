@@ -61,6 +61,183 @@ fn nightly_card_text(release: &Release, same_day: bool) -> Option<(String, Strin
 }
 
 impl Launcher {
+    /// Noelcraft's signed releases, under Horizon's list, for an Ely.by account that plays
+    /// Noelcraft: those builds are the launcher's own, not an instance's.
+    fn glass_noelcraft(
+        &self,
+        on_disk: &dyn Fn(&String) -> Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.ely_ui.selected {
+            return None;
+        }
+        let t = self.theme;
+        let mut block = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .mb(px(24.))
+            .child(ui::card_heading(tr("Noelcraft").to_string()))
+            .child(ui::text(13., FontWeight::NORMAL, ink::QUIET).child(tr(
+                "Signed builds of the Noelcraft client, played by the Ely.by account above.",
+            )));
+        match &self.noelcraft {
+            Load::Loading => {
+                return Some(
+                    block.child(
+                        crate::glass::plate(radius::PANEL).p(px(20.)).child(
+                            ui::text(14., FontWeight::NORMAL, ink::NOTE)
+                                .child(tr("Loading Noelcraft versions…")),
+                        ),
+                    ),
+                )
+            }
+            Load::Failed(e) => {
+                return Some(
+                    block.child(
+                        crate::glass::plate(radius::PANEL)
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(12.))
+                            .p(px(20.))
+                            .child(ui::text(14., FontWeight::NORMAL, ink::NOTE).child(trf(
+                                "Couldn't load Noelcraft versions. {error}",
+                                &[("error", e)],
+                            )))
+                            .child(
+                                button("retry-noelcraft", "Try again", Kind::Secondary, &t)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.fetch_noelcraft();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+                )
+            }
+            Load::Ready(r) if r.is_empty() => {
+                return Some(
+                    block.child(
+                        crate::glass::plate(radius::PANEL).p(px(20.)).child(
+                            ui::text(14., FontWeight::NORMAL, ink::NOTE)
+                                .child(tr("No Noelcraft version is published yet.")),
+                        ),
+                    ),
+                )
+            }
+            Load::Ready(r) => {
+                for release in r {
+                    block = block.child(self.glass_noelcraft_card(release, on_disk, cx));
+                }
+            }
+        }
+        Some(block)
+    }
+
+    /// One Noelcraft release card: its name and notes, Install, or Use and the bin once installed.
+    fn glass_noelcraft_card(
+        &self,
+        release: &Release,
+        on_disk: &dyn Fn(&String) -> Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = self.theme;
+        let tag = release.tag.clone();
+        let installed = self.installed.contains(&tag);
+        let mut meta = vec![published(&release.date, &release.time)];
+        if let Some((_, size)) = release.asset {
+            meta.push(megabytes(size));
+        }
+        if let Some(n) = on_disk(&tag) {
+            meta.push(trf("{size} on disk", &[("size", &megabytes(n))]));
+        }
+        let right: AnyElement =
+            if let Some((_, p)) = self.installing.as_ref().filter(|(i, _)| *i == tag) {
+                self.glass_progress(Some(*p), tr("Installing"))
+                    .into_any_element()
+            } else if self.removing.contains(&tag) {
+                self.glass_progress(None, tr("Removing…"))
+                    .into_any_element()
+            } else if installed {
+                self.glass_version_actions(&tag, cx).into_any_element()
+            } else if release.asset.is_none() {
+                ui::text(13., FontWeight::NORMAL, ink::QUIET)
+                    .child(tr("No build for this system."))
+                    .into_any_element()
+            } else {
+                let failed = self.install_error.as_ref().is_some_and(|(i, _)| *i == tag);
+                let b = ui::quiet(
+                    SharedString::from(format!("install-{tag}")),
+                    if failed {
+                        tr("Try again")
+                    } else {
+                        tr("Install")
+                    },
+                    36.,
+                    &t,
+                );
+                if self.installing.is_some() {
+                    b.opacity(0.4).cursor_default().into_any_element()
+                } else {
+                    let release = release.clone();
+                    b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.install_noelcraft(&release);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                }
+            };
+        let error = self
+            .install_error
+            .as_ref()
+            .filter(|(i, _)| *i == tag)
+            .map(|(_, e)| download_error(e));
+        let name = release
+            .name
+            .split_once(": ")
+            .map_or_else(|| release.name.clone(), |(_, rest)| rest.to_string());
+        crate::glass::plate(radius::PANEL)
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        ui::text(16., FontWeight::SEMIBOLD, ink::FULL)
+                                            .line_height(px(24.))
+                                            .truncate()
+                                            .child(name),
+                                    )
+                                    .when(installed, |d| d.child(badge(Tone::Off, "Installed"))),
+                            )
+                            .child(
+                                ui::text(13., FontWeight::NORMAL, 0.6)
+                                    .line_height(px(19.5))
+                                    .truncate()
+                                    .child(meta.join(" · ")),
+                            ),
+                    )
+                    .child(div().relative().flex().flex_none().child(right)),
+            )
+            .children(error.map(|e| notice(e, &t)))
+    }
+
     /// Version `tag` as the Versions page titles it ("Nov 11 update", with its time when another
     /// update came out the same day, [`horizon_launcher::nightly::same_day_time`]), for any screen
     /// that names it; the tag itself otherwise.
@@ -285,6 +462,7 @@ impl Launcher {
                     ))
                 })
         };
+        page = page.children(self.glass_noelcraft(on_disk, cx));
         let releases = match &self.releases {
             Load::Loading => {
                 return page.child(state_card(tr("Loading versions…").into(), false, cx))
