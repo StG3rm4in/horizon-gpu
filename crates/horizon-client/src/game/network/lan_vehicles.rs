@@ -222,13 +222,10 @@ impl Game<'_> {
     /// (`Entity.canAddPassenger`: a boat or minecart seats one player here).
     pub(super) fn ridden_by_guest(&self, vehicle: u32) -> bool {
         let other_guest = self.lan.as_ref().is_some_and(|h| {
-            h.hub
-                .guests
-                .iter()
-                .any(|g| {
-                    Some(g.conn) != self.lan_acting
-                        && self.guest_current_vehicle(g.conn) == Some(vehicle)
-                })
+            h.hub.guests.iter().any(|g| {
+                Some(g.conn) != self.lan_acting
+                    && self.guest_current_vehicle(g.conn) == Some(vehicle)
+            })
         });
         let host_rides = self.lan_acting.is_some() && self.host_current_vehicle() == Some(vehicle);
         other_guest || host_rides
@@ -264,7 +261,10 @@ impl Game<'_> {
         let (keys, dead) = (input_keys(g.input), g.dead || g.health <= 0.0);
         let boat = self.boats.iter().position(|b| b.id == vehicle);
         let cart = self.carts.iter().any(|c| c.id == vehicle);
-        let mount = self.mobs.iter().any(|m| m.id == vehicle);
+        let mount = self.mobs.iter().find(|m| m.id == vehicle);
+        let declared = mount
+            .and_then(horizon_client::mobs::riders::declared_passenger_capacity)
+            .is_some();
         let cushion = self.cushions.iter().any(|c| c.id == vehicle);
         let seat = self.seat(vehicle).is_some();
         let Some(host) = self.lan.as_mut() else {
@@ -272,7 +272,7 @@ impl Game<'_> {
         };
         // The vehicle is gone (broken, in another level) or the rider died:
         // its client drops it with the entity or the death screen.
-        if dead || (boat.is_none() && !cart && !mount && !cushion && !seat) {
+        if dead || (boat.is_none() && !cart && mount.is_none() && !cushion && !seat) {
             host.hub.guests.update(gi, |g| {
                 (g.vehicle, g.vehicle_good) = (None, None);
             });
@@ -330,6 +330,24 @@ impl Game<'_> {
                 let p = game.player_boat_seat(i);
                 return Some([p.x, p.y, p.z]);
             }
+            if declared {
+                if keys.shift {
+                    game.stop_riding();
+                } else if game.declared_player_seat_index(vehicle) == 0
+                    && game
+                        .mobs
+                        .iter()
+                        .find(|mob| mob.id == vehicle)
+                        .is_some_and(|mob| {
+                            game.native_player_controls(mob, super::commands::Target::Player)
+                        })
+                {
+                    game.tick_mount_riding(keys);
+                }
+                game.riding.filter(|&id| id == vehicle)?;
+                let p = game.position_declared_player_rider(vehicle, false)?;
+                return Some([p.x, p.y, p.z]);
+            }
             // The minecart moves with the rider's input, and lets it out when
             // it sneaks or the cart breaks. An animal takes the rider's input
             // for its own tick (`travelRidden`), or lets it off.
@@ -356,7 +374,8 @@ impl Game<'_> {
         if let Some(b) = self.boats.iter().find(|b| b.id == vehicle) {
             if b.chest { 1 } else { 2 }
         } else if let Some(m) = self.mobs.iter().find(|m| m.id == vehicle) {
-            Self::mount_capacity(m.species())
+            horizon_client::mobs::riders::declared_passenger_capacity(m)
+                .unwrap_or_else(|| Self::mount_capacity(m.species()))
         } else {
             1
         }
@@ -428,7 +447,12 @@ impl Game<'_> {
         }
         // An animal: the rider sits where `positionRider` puts it.
         let seat = self.as_guest(conn, |game| {
-            game.position_rider();
+            if game
+                .position_declared_player_rider(vehicle, false)
+                .is_none()
+            {
+                game.position_rider();
+            }
             game.player
                 .as_ref()
                 .map(|p| [p.position.x, p.position.y, p.position.z])
@@ -770,6 +794,18 @@ impl Game<'_> {
     /// window player sits first when it rides; of the server's players it is
     /// the one that got in first.
     pub(super) fn guest_controls_vehicle(&self, conn: u32, vehicle: u32) -> bool {
+        if let Some(mob) = self.mobs.iter().find(|mob| mob.id == vehicle)
+            && horizon_client::mobs::riders::declared_passenger_capacity(mob).is_some()
+        {
+            let Some(guest) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
+                return false;
+            };
+            return self
+                .seated_passengers(vehicle)
+                .first()
+                .is_some_and(|&(_, id, player)| player && id == guest.entity_id as u32)
+                && self.native_player_controls(mob, super::commands::Target::Guest(conn));
+        }
         self.riding != Some(vehicle)
             && self
                 .lan
@@ -1770,8 +1806,7 @@ mod controller_tests {
         game.tick_lan_packets();
         host = game.lan.take().unwrap();
         assert_eq!(
-            host.hub.guests[0].known_movement,
-            [0.0; 3],
+            host.hub.guests[0].known_movement, [0.0; 3],
             "a client tick with no move of either has none"
         );
         game.lan = Some(host);

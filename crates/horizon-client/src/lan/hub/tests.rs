@@ -23,6 +23,210 @@ mod terrain_view_tests;
 use super::*;
 use crate::fast_hash::FxHashSet;
 
+#[test]
+fn bulk_block_broadcast_uses_deltas_for_a_layer_and_resends_a_dense_column() {
+    use crate::{
+        block_edit::Run,
+        block_entity_types::BlockEntityTypes,
+        chunk::Light,
+        containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields},
+        section_mask::SectionMask,
+    };
+    use horizon_core::nbt::Compound;
+    use horizon_protocol::{buf::Reader, chunk::Section as WireSection};
+    use horizon_world::registry::BlockStateId;
+
+    for (height, whole) in [(1, false), (13, true)] {
+        let (mut hub, rx) = hub_with_a_guest();
+        let builtin = horizon_protocol::registry::Builtin::parse(
+            r#"{"minecraft:block_entity_type":{"entries":{"test:machine":{"protocol_id":49}}}}"#,
+        )
+        .unwrap();
+        let types = BlockEntityTypes::new(
+            [("test:machine".into(), "test:machine".into())].into(),
+            builtin
+                .get("minecraft:block_entity_type")
+                .unwrap()
+                .names
+                .clone(),
+        );
+        hub.encoder = ChunkEncoder::with_types(
+            ["minecraft:air", "minecraft:snow", "test:machine"]
+                .map(|n| (Arc::<str>::from(n), false, None)),
+            &builtin,
+            &[],
+            &[],
+            Some(&types),
+        );
+        hub.encoder.mod_update_tag = Some(|_, entity| Some(entity.nbt.clone()));
+
+        let mut server = World::new(BlockStateId(0), 0);
+        server.block_log = Some(Vec::new());
+        server.light_log = Some(Default::default());
+        // Both the edited column and its eastern neighbour are interior to the watch set.
+        for x in -1..=2 {
+            for z in -1..=1 {
+                server.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
+                hub.guests.update(0, |g| _ = g.sent_chunks.insert((x, z)));
+            }
+        }
+        let removed = (0, 64, 0);
+        let created = (15, 64, 8);
+        let machine = || {
+            BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                "test:machine".into(),
+                ModBlockEntityFields {
+                    nbt: Compound::from([(JavaString::from("progress"), Tag::Int(7))]),
+                    ..Default::default()
+                },
+            )))
+        };
+        server
+            .set(removed.0, removed.1, removed.2, BlockStateId(2))
+            .unwrap();
+        server.block_entities.insert(removed, machine());
+        server.block_log.as_mut().unwrap().clear();
+        let mut columns = [
+            (*server.chunks[&(0, 0)]).clone(),
+            (*server.chunks[&(1, 0)]).clone(),
+        ];
+        let tag = Tag::compound([("progress", Tag::Int(7))]);
+        let mut entities = std::collections::BTreeMap::from([(removed, tag.clone())]);
+
+        let mut runs = Vec::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                runs.push(Run {
+                    x,
+                    z,
+                    y0: 64,
+                    y1: 63 + height,
+                    state: 1,
+                    only: None,
+                });
+            }
+        }
+        // Keep the fixture to one new block entity even for the dense edit.
+        let machine_index = (created.0 * 16 + created.2) as usize;
+        runs.push(Run {
+            y1: 64,
+            state: 2,
+            ..runs[machine_index]
+        });
+        server.edit_runs(&runs, |_, _| true, |_| false);
+        server.block_entities.remove(&removed);
+        server.block_entities.insert(created, machine());
+
+        let mut full_packets = 0;
+        let mut section_packets = 0;
+        let mut light_packets = 0;
+        let mut receive = |columns: &mut [Chunk; 2]| {
+            for out in rx.try_iter() {
+                let crate::lan::Out::Packet(body) = out else {
+                    panic!("expected one play packet");
+                };
+                let mut reader = Reader::new(&body);
+                let id = reader.varint().unwrap();
+                match C::decode(id, reader.rest()).unwrap() {
+                    C::SectionBlocksUpdate(p) => {
+                        section_packets += 1;
+                        assert_eq!(p.section, [0, 4, 0]);
+                        assert_eq!(p.changes.len(), 256);
+                        for change in p.changes {
+                            let x = ((change >> 8) & 15) as i32;
+                            let y = 64 + (change & 15) as i32;
+                            let z = ((change >> 4) & 15) as i32;
+                            let state = (change >> 12) as u32;
+                            columns[0].set(x, y, z, state);
+                            if state != 2 {
+                                entities.remove(&(x, y, z));
+                            }
+                        }
+                    }
+                    C::BlockEntityData(p) => {
+                        assert_eq!(p.kind, 49);
+                        let [x, y, z] = p.pos;
+                        assert_eq!(columns[0].block(x, y, z).0, 2);
+                        entities.insert((x, y, z), p.tag);
+                    }
+                    C::LevelChunkWithLight(p) => {
+                        full_packets += 1;
+                        assert_eq!((p.x, p.z), (0, 0));
+                        let mut reader = Reader::new(&p.chunk.buffer);
+                        for section in &mut columns[0].sections {
+                            let wire = WireSection::read(&mut reader, 15, 0).unwrap();
+                            let section = Arc::make_mut(section);
+                            for i in 0..4096 {
+                                section.set(i, wire.states.get(i) as u32);
+                            }
+                        }
+                        assert!(reader.rest().is_empty());
+                        entities.clear();
+                        for info in p.chunk.block_entities {
+                            assert_eq!(info.kind, 49);
+                            let xz = info.packed_xz as u8;
+                            entities.insert(
+                                (i32::from(xz >> 4), i32::from(info.y), i32::from(xz & 15)),
+                                info.tag,
+                            );
+                        }
+                        let count = columns[0].sections.len();
+                        let layers = p.light.layers(count + 2);
+                        crate::light::update_light_layers(
+                            &mut columns[0],
+                            &layers[1..=count],
+                            true,
+                        );
+                    }
+                    C::LightUpdate(p) => {
+                        light_packets += 1;
+                        let chunk = &mut columns[p.x as usize];
+                        let count = chunk.sections.len();
+                        let layers = p.light.layers(count + 2);
+                        crate::light::update_light_layers(chunk, &layers[1..=count], true);
+                    }
+                    _ => panic!("unexpected packet in bulk edit broadcast"),
+                }
+            }
+        };
+
+        hub.broadcast_changes(&mut server);
+        receive(&mut columns);
+        // Model the completed relight of the edited column and its neighbour
+        // on a later network pass. Vary both layers and clear one block layer.
+        for (x, light) in [(0, 0x5A), (1, 0x30)] {
+            let section = server
+                .chunks
+                .mutate_chunk((x, 0), |chunk| {
+                    let chunk = Arc::make_mut(chunk);
+                    let section = chunk.section_index(64).unwrap();
+                    Arc::make_mut(&mut chunk.sections[section]).light = Light::Uniform(light);
+                    section
+                })
+                .unwrap();
+            server
+                .bulk_light_log
+                .insert((x, 0), SectionMask::single(section));
+        }
+        hub.broadcast_changes(&mut server);
+        receive(&mut columns);
+
+        assert_eq!(full_packets, usize::from(whole));
+        assert_eq!(section_packets, usize::from(!whole));
+        assert_eq!(light_packets, 2);
+        assert_eq!(entities, [(created, tag)].into());
+        for (x, column) in columns.iter().enumerate() {
+            let authoritative = &server.chunks[&(x as i32, 0)];
+            for (got, want) in column.sections.iter().zip(&authoritative.sections) {
+                for i in 0..4096 {
+                    assert_eq!(got.get(i), want.get(i));
+                    assert_eq!(got.light.get(i), want.light.get(i));
+                }
+            }
+        }
+    }
+}
+
 /// Queued one-shot fields wait out a change nobody sees, go in one built tag to
 /// every viewer, and are not sent again; a column sent whole doesn't lose them.
 #[test]

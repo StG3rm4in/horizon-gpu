@@ -8,6 +8,9 @@ use mod_api::{LodTileFootprint, TerrainColumn};
 /// The most columns one `terrain_surface` call asks about: each is a noise sample on the server tick.
 pub(super) const MAX_TERRAIN_COLUMNS: usize = 4096;
 
+/// The most positions one `read_light` call reads on the server tick.
+const MAX_LIGHT_POSITIONS: usize = 1 << 16;
+
 impl Game<'_> {
     /// For a server mod: what the generator makes at each of `columns` of the level `dimension` (the one being
     /// ticked) before its features are placed, whether or not the chunk is loaded: it reads the generator and
@@ -196,6 +199,33 @@ impl Game<'_> {
         self.native_read_logged(started, "column read", columns.len());
         Ok(out)
     }
+    pub(super) fn read_light(
+        &self,
+        dimension: &str,
+        positions: &[[i32; 3]],
+    ) -> Result<Vec<Option<(u8, u8)>>, String> {
+        if !self.native_level_open(dimension) {
+            return Err(format!("{dimension} is not the level being ticked"));
+        }
+        if positions.len() > MAX_LIGHT_POSITIONS {
+            return Err(format!(
+                "{} positions, more than {MAX_LIGHT_POSITIONS} a call",
+                positions.len()
+            ));
+        }
+        Ok(positions
+            .iter()
+            .map(|&[x, y, z]| {
+                if !self.world.shape.contains_y(y) {
+                    return None;
+                }
+                let chunk = self.world.chunks.get_chunk(x >> 4, z >> 4)?;
+                let light = chunk.light(x & 15, y, z & 15);
+                Some((light & 15, light >> 4))
+            })
+            .collect())
+    }
+
     /// A read's time logged with `HORIZON_SPIKES`, as an edit's is.
     fn native_read_logged(&self, started: std::time::Instant, what: &str, columns: usize) {
         let ms = started.elapsed().as_secs_f32() * 1000.0;

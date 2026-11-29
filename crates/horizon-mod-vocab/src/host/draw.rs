@@ -382,6 +382,16 @@ pub trait BlockEntityDrawContext {
     ) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_item")
     }
+    /// Draws the current living renderer's item from `slot`, centred on the pose's
+    /// origin as [`item`](Self::item) is, with the model transform for `display`.
+    /// Use the hand or head pose of your model, as `ItemInHandLayer` and
+    /// `CustomHeadLayer` do. Only `MainHand`, `OffHand` and `Head` draw, and
+    /// `Head` skips helmets that belong to the armor layer. False for an empty or
+    /// unsupported slot, a stack with no drawable item model, or a context outside
+    /// a registered living renderer's frame (for example, a block entity submit).
+    fn equipment(&mut self, slot: EquipmentSlot, display: ItemDisplayContext) -> bool {
+        false
+    }
     /// What is drawn next turns by itself: `degrees_per_tick` degrees each tick of the
     /// animation clock (`animation_time`; a shaft at `rpm` turns `rpm * 0.3`), about `axis`
     /// through `pivot`, both in blocks from the block's corner whatever the pose,

@@ -903,6 +903,7 @@ pub(super) fn content_overlay(
             return Err(errors.join("\n").into());
         }
     }
+    add_native_living_types(&mut mods)?;
     // Content validation may refuse a package. Revalidate against what really
     // loaded so dependents cannot start with a missing required content mod.
     let loaded: Vec<_> = manifests
@@ -939,6 +940,55 @@ pub(super) fn content_overlay(
         announce,
         content_mods,
     })
+}
+
+fn add_native_living_types(
+    mods: &mut Vec<horizon_client::mod_content::ContentMod>,
+) -> Result<(), String> {
+    use horizon_client::mod_content::ContentMod;
+    use horizon_mod_package::content::{Content, EntityType};
+    for declared in mod_api::__private::living_entity_type_declarations() {
+        let entity_type = EntityType {
+            id: declared.id.clone(),
+            template: declared.template.clone(),
+            shadow_radius: None,
+            shadow_strength: None,
+            item: None,
+            damage: 0.0,
+            attributes: Default::default(),
+            passenger_attachments: declared.passenger_attachments.clone(),
+            sounds: Default::default(),
+        };
+        if !entity_type.is_living() {
+            return Err(format!(
+                "mod {}: living entity type {} has an unsupported template {}",
+                declared.mod_id, declared.id, declared.template
+            ));
+        }
+        if mods
+            .iter()
+            .flat_map(|m| &m.content.entity_types)
+            .any(|kind| kind.id == declared.id)
+        {
+            return Err(format!(
+                "mod {}: entity type {} is already declared",
+                declared.mod_id, declared.id
+            ));
+        }
+        let namespace = declared.id.split_once(':').unwrap().0;
+        if let Some(owner) = mods.iter_mut().find(|m| m.id == declared.mod_id) {
+            owner.content.entity_types.push(entity_type);
+        } else {
+            let mut content = Content::declared(namespace);
+            content.entity_types.push(entity_type);
+            mods.push(ContentMod {
+                id: declared.mod_id.clone(),
+                content,
+                jars: Vec::new(),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::game) fn resolve_particle_providers(

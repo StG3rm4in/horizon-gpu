@@ -214,9 +214,55 @@ fn a_client_reads_the_entities_and_menu_the_server_shows_it() {
     assert_eq!(game.entity_vehicle(me), None);
     assert_eq!(game.entity_vehicle(stand), None);
     // A retained relationship cannot resolve a vehicle the client lacks.
-    game.remote.as_mut().unwrap().passenger_vehicles.insert(20, 999);
+    game.remote
+        .as_mut()
+        .unwrap()
+        .passenger_vehicles
+        .insert(20, 999);
     assert_eq!(game.entity_vehicle(stand), None);
     game.remote.as_mut().unwrap().passenger_vehicles.remove(&20);
+
+    // The packet order, including the local player and any untracked id,
+    // is the seat order. Spawn the two mobs in the opposite order.
+    for id in [51, 52, 53] {
+        game.handle_packet(add(id, id as u128, "minecraft:pig", [8.0, 80.0, 8.0]))
+            .unwrap();
+    }
+    let vehicle = game.mobs.iter_mut().find(|m| m.id == 51).unwrap();
+    let kind = std::sync::Arc::make_mut(&mut vehicle.kind);
+    kind.id = "test_seats:sleigh".into();
+    kind.passenger_attachments = vec![
+        [0.0, 1.0, 2.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, -2.0],
+    ];
+    game.handle_packet(C::SetPassengers(play::SetPassengers {
+        vehicle: 51,
+        passengers: vec![53, 99, 7, 52],
+    }))
+    .unwrap();
+    assert_eq!(game.entity_position(me), Some([8.0, 80.4, 9.0]));
+    let vehicle = game.mobs.iter_mut().find(|m| m.id == 51).unwrap();
+    vehicle.position = horizon_core::geometry::Vec3::new(9.0, 81.0, 7.0);
+    vehicle.yaw = 180.0;
+    assert!(game.remote_ride(crate::game::Keys::default(), 0).unwrap());
+    for (id, expected) in [
+        (7, [8.0, 81.4, 7.0]),
+        (52, [9.0, 82.0, 9.0]),
+        (53, [9.0, 82.0, 5.0]),
+    ] {
+        let actual = game.entity_position(game.entity(id).unwrap()).unwrap();
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+    }
+    game.handle_packet(C::SetPassengers(play::SetPassengers {
+        vehicle: 51,
+        passengers: vec![],
+    }))
+    .unwrap();
+    assert_eq!(game.entity_vehicle(me), None);
 
     // Before the chest opens, the player's inventory menu is current.
     let player = game.local_player().unwrap();

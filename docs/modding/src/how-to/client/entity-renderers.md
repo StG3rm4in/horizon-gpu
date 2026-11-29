@@ -72,6 +72,30 @@ tip-over aren't applied for it: the pose stack starts at the feet, not turned, s
 parts ([entity layers](entity-layers.md)), `render_living_post`, and the frame's later passes (name
 tag, leash, flames, shadow), in the order the type's own model has ([model drawing](model-drawing.md)).
 
+### Draw the entity's equipment
+
+A native renderer can override `EntityRenderer::submit_living` to receive a
+`LivingEntityDrawContext`. Use `with_draw` to draw the model and pose its attachments.
+At each hand attachment, call `item_in_arm(EquipmentArm::Right)` or
+`item_in_arm(EquipmentArm::Left)`. The game picks the stack from the mob's handedness
+and uses the third-person display transform for that arm. Push and pop the pose
+through `with_draw` around each attachment. `equipment(MainHand, display)` and
+`equipment(OffHand, display)` still select the named stack and explicit display
+context in native and wasm renderers.
+
+For armor, call `worn_armor` at your model's root pose. Return a column-major
+matrix for each `HumanoidPart` from the model root to that bone's pivot,
+including parent animation and any part-specific scale. Use block units for
+translations and the vanilla armor part's local axes. Return `None` for missing
+bones. The game uses the helmet model on the head, chestplate on the body and
+arms, inner leggings on the body and legs, and boots on the legs. Material
+layers, dye, trims and enchantment glint come from the worn stacks.
+
+At the head-item attachment, call `equipment(EquipmentSlot::Head, ItemDisplayContext::Head)`
+with the head-item placement offset. A helmet draws through `worn_armor`, while
+a carved pumpkin or skull draws through this item call. An empty slot submits
+no geometry.
+
 ## Register it
 
 ```rust,ignore

@@ -13,8 +13,8 @@ impl Game<'_> {
     /// For a server mod: the runs made at once, straight into the chunks of the authoritative level `dimension`
     /// (the one being ticked, as for `native_set_block`), with what `fill ... strict` does for block entities (a
     /// block replaced by another loses its block entity, and a new block gets the one `native_set_block` would
-    /// give it, a mod block's included); no neighbour is told unless `neighbour_updates`, and the chunks changed
-    /// go to the players whole.
+    /// give it, a mod block's included); no neighbour is told. Watchers receive block and light updates, with
+    /// whole-chunk resends for dense edits or when block-entity replacement needs one.
     /// Runs in chunks not loaded, and the parts of runs outside the column, are left out. The blocks changed, or
     /// why the edit was left out, with nothing changed: another dimension, a client of a server, a palette entry
     /// or filter that doesn't read or carries NBT (refused), a run naming a palette entry or filter past the end,
@@ -81,8 +81,7 @@ impl Game<'_> {
         }
         Ok(queued)
     }
-    /// The chunk queued to go whole to its watchers at the end of the tick, as an
-    /// `edit_blocks` chunk does (`World::bulk_log`).
+    /// The chunk queued to go whole to its watchers at the end of the tick (`World::bulk_log`).
     pub(super) fn chunk_resend(
         &mut self,
         chunk: mod_api::ChunkRef,

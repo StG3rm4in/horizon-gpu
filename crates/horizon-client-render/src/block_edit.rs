@@ -8,6 +8,10 @@ use crate::chunk::index;
 use crate::fast_hash::FxHashMap;
 use crate::world::World;
 
+// Three quarters of a section's worth of writes in one column. A section
+// delta normally needs 3–4 wire bytes per position, even for a uniform fill.
+const RESEND_WRITES: u64 = 3072;
+
 /// A run of one column, resolved: blocks `y0..=y1` of column (x, z) set to
 /// `state` where filter `only` (if any) passes the block there.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,13 +59,10 @@ impl World {
     /// per state. Runs in unloaded chunks and the parts of runs outside each
     /// chunk's own column (`Chunk::layout`) are left out.
     ///
-    /// Unlike `World::set`, this records nothing per block: no
-    /// `block_entities.state_changed` (a caller adds or removes block
-    /// entities itself, from `Outcome::tracked`), no `watched_writes` (ask
-    /// for those states through `tracked`), no `block_log` entry (the chunk
-    /// goes in `bulk_log` instead, sent whole), no `path_writes` (mobs'
-    /// paths are not recomputed for these blocks) and no `light_edits` (the
-    /// chunk and its neighbours are lit again whole, through `dirty_light`).
+    /// The caller handles block entities and watched writes from `Outcome::tracked`.
+    /// Sparse edits enter the normal network block log. Dense edits queue the
+    /// column for a resend. Mobs' paths are left alone and the column and its
+    /// neighbours are lit again whole, through `dirty_light`.
     pub fn edit_runs(
         &mut self,
         runs: &[Run],
@@ -100,6 +101,11 @@ impl World {
             changed.resize(sections, false);
             values.clear();
             values.resize_with(sections, || None);
+            let log_start = if self.bulk_log.contains(&key) {
+                None
+            } else {
+                self.block_log.as_ref().map(Vec::len)
+            };
             let mut any = 0u64;
             for &i in list {
                 let r = runs[i as usize];
@@ -135,6 +141,12 @@ impl World {
                             writes.push(((r.x, yy, r.z), r.state));
                         }
                         any += 1;
+                        if any < RESEND_WRITES
+                            && log_start.is_some()
+                            && let Some(log) = &mut self.block_log
+                        {
+                            log.push((r.x, yy, r.z));
+                        }
                         if tracked_memo.get(old, &mut tracked)
                             || tracked_memo.get(r.state, &mut tracked)
                         {
@@ -149,6 +161,23 @@ impl World {
             }
             out.changed += any;
             out.chunks += 1;
+            if let Some(start) = log_start
+                && let Some(log) = &mut self.block_log
+            {
+                if any >= RESEND_WRITES {
+                    log.truncate(start);
+                    self.bulk_log.insert(key);
+                } else {
+                    self.bulk_delta_log.insert(key);
+                    if let Some(previous) = &mut self.block_previous {
+                        for &pos @ (x, y, z) in &log[start..] {
+                            previous
+                                .entry(pos)
+                                .or_insert_with(|| chunk.block(x & 15, y, z & 15).0);
+                        }
+                    }
+                }
+            }
             self.chunks
                 .mutate_chunk(key, |chunk| {
                     let chunk = std::sync::Arc::make_mut(chunk);
@@ -163,9 +192,6 @@ impl World {
                 .expect("looked up above");
             self.revision = self.revision.wrapping_add(1);
             self.modified.insert(key);
-            if self.block_log.is_some() {
-                self.bulk_log.insert(key);
-            }
             // remeshed once (with the neighbours whose faces and light it touches), lit again whole
             for (s, _) in changed.iter().enumerate().filter(|c| *c.1) {
                 for ds in -1..=1 {
@@ -182,7 +208,11 @@ impl World {
             }
             for dz in -1..=1 {
                 for dx in -1..=1 {
-                    self.dirty_light.insert((key.0 + dx, key.1 + dz));
+                    let neighbour = (key.0 + dx, key.1 + dz);
+                    self.dirty_light.insert(neighbour);
+                    if self.block_log.is_some() && self.chunks.contains_key(&neighbour) {
+                        self.bulk_light_pending.insert(neighbour);
+                    }
                 }
             }
         }
@@ -251,11 +281,13 @@ mod tests {
         // 31 dug, 3 set again, the air over them filled (28, and 17 over the stone), the whole of the other column
         assert_eq!(out.changed, 31 + 3 + 45 + 384);
         assert_eq!(out.chunks, 2);
-        assert!(w.bulk_log.contains(&(0, 0)) && w.bulk_log.contains(&(-1, 1)));
+        assert!(w.bulk_log.is_empty());
+        assert!(w.bulk_delta_log.contains(&(0, 0)) && w.bulk_delta_log.contains(&(-1, 1)));
         assert!(w.dirty_light.contains(&(1, 1)) && w.dirty_light.contains(&(-2, 2)));
         assert!(w.dirty_sections.contains(&(1, 4, 1)));
-        // the per-block log is left to the blocks set one at a time
-        assert!(w.block_log.as_ref().unwrap().is_empty());
+        assert_eq!(w.block_log.as_ref().unwrap().len() as u64, out.changed);
+        assert!(w.bulk_light_pending.contains(&(1, 1)));
+        assert!(!w.bulk_light_pending.contains(&(-2, 2)));
     }
 
     #[test]

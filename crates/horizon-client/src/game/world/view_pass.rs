@@ -370,6 +370,13 @@ pub(in crate::game) mod tests {
         let (mut game, rx, mut all) = stream_the_nether(&mut resources, "view-pass");
         assert!(all.opened, "the Nether was opened on the client");
         assert_eq!(all.chunks, square(), "the area's chunks, wrapped");
+        game.native_lifecycle
+            .begin_open(mod_api::Authority::IntegratedServer);
+        let level = game.level(Dim::Nether.id()).unwrap();
+        let chunk = mod_api::ChunkRef::new(level, [40, 40]);
+        let host: &dyn mod_api::ServerHost = &game;
+        assert_eq!(host.chunk_block_change_recipients(chunk), Some(1));
+        assert!(chunk.watchers(&game).unwrap().is_empty());
         // Kept loaded for 40 more ticks, its clock the server's.
         for _ in 0..40 {
             game.tick_server(false).unwrap();

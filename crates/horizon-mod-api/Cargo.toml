@@ -20,6 +20,9 @@ log = "0.4"
 bytemuck = { version = "1.24", features = ["derive"] }
 glam = "0.30"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+horizon-mod-commands = { path = "../horizon-mod-commands", optional = true }
+
 [build-dependencies]
 horizon-mod-api-gen = { path = "../horizon-mod-api-gen" }
 
@@ -28,7 +31,7 @@ horizon-mod-vocab = { path = "../horizon-mod-vocab", features = ["testing"] }
 
 [features]
 # Scoped mod installation for other crates' tests (`mod_api::testing`).
-testing = ["horizon-mod-vocab/testing"]
+testing = ["horizon-mod-vocab/testing", "dep:horizon-mod-commands"]
 # The mod side of the wasm boundary on a native build, for the boundary's tests.
 wasm-guest = []
 # Test-only mixed hook, absent from normal API and wire layouts.

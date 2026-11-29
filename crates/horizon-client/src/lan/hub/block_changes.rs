@@ -1,7 +1,7 @@
 //! `ChunkHolder.broadcastChanges`: the light and blocks that changed in the level in place, to
 //! the players sent those chunks, and, wrapped with the level, to the players whose client views
 //! it (`viewed_levels`).
-use super::{Guest, Hub};
+use super::Hub;
 use crate::{
     chunk::Chunk,
     lan::{terrain_view, viewed_levels::send::Runs},
@@ -14,33 +14,48 @@ use horizon_protocol::{
 use std::{borrow::Cow, sync::Arc};
 
 impl Hub {
-    /// The players sent chunk `key` of the level in place: those in it (None), and those whose
+    /// The players sent chunk `key` of `dimension`: those in it (None), and those whose
     /// client views it, with the level to wrap with. The chunks each was sent come with it.
-    fn chunk_holders(
-        &self,
+    fn chunk_holders<'a>(
+        &'a self,
+        dimension: &'a str,
         key: (i32, i32),
-    ) -> Vec<(
-        usize,
-        Option<Level>,
-        &crate::fast_hash::FxHashSet<(i32, i32)>,
-    )> {
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            Option<Level>,
+            &'a crate::fast_hash::FxHashSet<(i32, i32)>,
+        ),
+    > + 'a {
+        let in_place = dimension == self.config.dimension;
         let viewed = self.viewed.active();
-        (0..self.guests.len())
-            .filter_map(|i| {
-                let g = &self.guests[i];
-                if self.watches(g) {
-                    g.sent_chunks
-                        .contains(&key)
-                        .then_some((i, None, &g.sent_chunks))
-                } else if viewed {
-                    self.view_here(g)
-                        .filter(|v| v.sent.contains(&key))
-                        .map(|v| (i, Some(v.level), &v.sent))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        (0..self.guests.len()).filter_map(move |i| {
+            let g = &self.guests[i];
+            if g.watches_level(dimension) {
+                return g
+                    .sent_chunks
+                    .contains(&key)
+                    .then_some((i, None, &g.sent_chunks));
+            }
+            if !viewed {
+                return None;
+            }
+            let view = if in_place {
+                self.view_here(g)
+            } else if g.views_level(dimension) {
+                g.viewed.view(dimension)
+            } else {
+                None
+            }?;
+            view.sent
+                .contains(&key)
+                .then_some((i, Some(view.level), &view.sent))
+        })
+    }
+
+    /// Count the connections targeted by the chunk's block-change broadcast.
+    pub fn chunk_block_change_recipients(&self, dimension: &str, key: (i32, i32)) -> u32 {
+        self.chunk_holders(dimension, key).count() as u32
     }
 
     /// `body`, a play clientbound packet, to each of `holders`.
@@ -73,12 +88,15 @@ impl Hub {
         // One entry per column, so the order is the columns'.
         changes.sort_unstable_by_key(|&(column, _)| column);
         for ((x, z), sections) in changes {
+            if let Some(bulk) = world.bulk_light_log.get_mut(&(x, z)) {
+                *bulk |= sections;
+                continue;
+            }
             if let Some(far) = self.far.as_mut() {
                 far.changed(x, z);
             }
             let viewers: Vec<(usize, Option<Level>)> = self
-                .chunk_holders((x, z))
-                .into_iter()
+                .chunk_holders(&self.config.dimension, (x, z))
                 .filter(|(_, _, sent)| {
                     (-1..=1).any(|dz| (-1..=1).any(|dx| !sent.contains(&(x + dx, z + dz))))
                 })
@@ -96,6 +114,30 @@ impl Hub {
     }
 
     pub(in crate::lan) fn broadcast_block_changes(&mut self, world: &mut World) {
+        self.broadcast_block_states(world);
+        // Send full-relight results after any block and block-entity changes
+        // in this pass. A neighbour can have new light without any block
+        // update that would tell its holders to recompute it.
+        if world.bulk_light_log.is_empty() {
+            return;
+        }
+        let mut changes: Vec<_> = world.bulk_light_log.drain().collect();
+        changes.sort_unstable_by_key(|&(key, _)| key);
+        for (key, sections) in changes {
+            if let Some(far) = self.far.as_mut() {
+                far.changed(key.0, key.1);
+            }
+            let holders = self.holders(key);
+            if !holders.is_empty()
+                && let Some(chunk) = world.chunks.get(&key)
+            {
+                let body = self.encoder.light_update(chunk, sections);
+                self.send_to_holders(&holders, &body);
+            }
+        }
+    }
+
+    fn broadcast_block_states(&mut self, world: &mut World) {
         self.prepare_terrain_pass();
         let has_views = self.has_terrain_views();
         // The states this tick's writes replaced: what a protected view's neighbours showed before.
@@ -114,8 +156,7 @@ impl Hub {
             world.block_previous = None;
             Default::default()
         };
-        // Chunks changed in bulk (`World::edit_runs`) go whole to those who see them: one packet each, where a
-        // change of each block would be thousands (the client lights and meshes them once, on its workers).
+        // Dense bulk edits and explicit resends go whole.
         let bulk: Vec<(i32, i32)> = if world.bulk_log.is_empty() {
             Vec::new()
         } else {
@@ -123,22 +164,36 @@ impl Hub {
             keys.sort_unstable();
             keys
         };
-        if !bulk.is_empty() {
-            // The single-player window's far terrain draws a column it isn't sent as the window last saw it: it is
-            // handed the column to summarize again (`handoff::changed`).
-            let unsent = |g: &Guest, key: &(i32, i32)| {
-                !self.terrain_protected(g.conn, &g.dimension)
-                    && self.here(g)
+        if (!bulk.is_empty() || !world.bulk_delta_log.is_empty())
+            && self.guests.iter().any(|g| {
+                self.here(g)
                     && g.address == crate::lan::conn::MEMORY_ADDRESS
-                    && !g.sent_chunks.contains(key)
-            };
-            for key in &bulk {
-                if let Some(chunk) = world.chunks.get(key)
-                    && self.guests.iter().any(|g| unsent(g, key))
+                    && !self.terrain_protected(g.conn, &g.dimension)
+            })
+        {
+            // The window can still draw far terrain for bulk-edited columns it doesn't hold.
+            let mut keys: Vec<_> = bulk
+                .iter()
+                .copied()
+                .chain(world.bulk_delta_log.drain())
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            for key in keys {
+                if let Some(chunk) = world.chunks.get(&key)
+                    && self.guests.iter().any(|g| {
+                        self.here(g)
+                            && g.address == crate::lan::conn::MEMORY_ADDRESS
+                            && !self.terrain_protected(g.conn, &g.dimension)
+                            && !g.sent_chunks.contains(&key)
+                    })
                 {
                     crate::lan::handoff::changed(chunk);
                 }
             }
+        }
+        world.bulk_delta_log.clear();
+        if !bulk.is_empty() {
             let recording = self.recording();
             let columns: Vec<&Chunk> = bulk
                 .iter()
@@ -424,8 +479,7 @@ impl Hub {
 
     /// [`Self::chunk_holders`] without the chunks they were sent.
     fn holders(&self, key: (i32, i32)) -> Vec<(usize, Option<Level>)> {
-        self.chunk_holders(key)
-            .into_iter()
+        self.chunk_holders(&self.config.dimension, key)
             .map(|(i, level, _)| (i, level))
             .collect()
     }

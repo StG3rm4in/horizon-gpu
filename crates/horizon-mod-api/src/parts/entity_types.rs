@@ -2,6 +2,58 @@
 use super::*;
 
 impl GeneralTypesRegistrar for PartRegistrar {
+    fn declare_living_entity(
+        &mut self,
+        path: &str,
+        template: &str,
+        passenger_attachments: &[[f32; 3]],
+    ) -> Result<(), String> {
+        let result = (|| {
+            if crate::__private::current_phase() != crate::__private::ModPhase::Registration {
+                return Err("registration is closed".to_owned());
+            }
+            let id = self.owned_declaration_id(path)?;
+            if mod_vocab::__private::parts_installation::loaded_mods()
+                .get(self.mod_id)
+                .is_some_and(|package| package.side() != crate::Side::Both)
+            {
+                return Err("living entity types require a both-side mod".to_owned());
+            }
+            if self
+                .living_entity_types
+                .iter()
+                .any(|declared| declared.id == id)
+                || self
+                    .general_entity_types
+                    .iter()
+                    .any(|declared| declared.id == id)
+            {
+                return Err("entity type already declared".to_owned());
+            }
+            if !passenger_attachments
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+            {
+                return Err("passenger attachments must be finite".to_owned());
+            }
+            self.living_entity_types.push(LivingEntityTypeDeclaration {
+                mod_id: self.mod_id.to_owned(),
+                id,
+                template: template.to_owned(),
+                passenger_attachments: passenger_attachments.to_vec(),
+            });
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            self.refused.push(format!(
+                "mod {} refuses living entity type {path:?}: {error}",
+                self.mod_id
+            ));
+        }
+        result
+    }
+
     fn declare_general_entity(
         &mut self,
         path: &str,
@@ -44,6 +96,10 @@ impl GeneralTypesRegistrar for PartRegistrar {
                 .general_entity_types
                 .iter()
                 .any(|declared| declared.id == id)
+                || self
+                    .living_entity_types
+                    .iter()
+                    .any(|declared| declared.id == id)
             {
                 return Err(Error::Duplicate);
             }

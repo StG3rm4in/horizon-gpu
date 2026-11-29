@@ -3,6 +3,7 @@ use super::Streaming;
 use crate::{
     chunk::Light,
     light::{LightChanges, apply_lighting, apply_relighting},
+    section_mask::SectionMask,
     world::World,
 };
 use std::sync::Arc;
@@ -54,5 +55,25 @@ impl Streaming {
             Self::mark_light_changes(world, &changed);
         }
         self.replay_light_edits(world, x, z, snapshot);
+
+        let key = (x, z);
+        if world.bulk_light_pending.contains(&key) {
+            // A job already in flight can complete before the edit's own job
+            // is submitted. Publish its changes too, and keep the request for
+            // the next result while the column is still dirty.
+            if !world.dirty_light.contains(&key) {
+                world.bulk_light_pending.remove(&key);
+            }
+            if world.light_log.is_some() {
+                let mask = if first {
+                    SectionMask::below(world.chunks[&key].sections.len())
+                } else {
+                    changed.sections().map(|(_, sy, _)| sy as usize).collect()
+                };
+                if !mask.is_empty() {
+                    *world.bulk_light_log.entry(key).or_default() |= mask;
+                }
+            }
+        }
     }
 }

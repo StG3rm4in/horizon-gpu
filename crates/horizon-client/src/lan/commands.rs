@@ -8,6 +8,7 @@
 //! node's children; the tree keeps vanilla's registration order
 //! (`command_order`).
 use super::{command_order::ORDER, command_suggestions::SUGGESTIONS};
+use horizon_mod_commands::{executable_at, required_level};
 use horizon_protocol::{
     buf::Writer,
     packets::play::{CommandNode, Commands},
@@ -77,17 +78,6 @@ struct Node {
     redirect: Option<Vec<String>>,
     parser: Option<(String, Value)>,
     suggestions: Option<String>,
-}
-
-/// PermissionLevel names in the report's requirements.
-fn required_level(node: &Value) -> u8 {
-    match node["permissions"]["permission"]["level"].as_str() {
-        Some("moderators") => 1,
-        Some("gamemasters") => 2,
-        Some("admins") => 3,
-        Some("owners") => 4,
-        _ => 0,
-    }
 }
 
 impl CommandTree {
@@ -306,8 +296,7 @@ fn fill(
         nodes.push(Node {
             name: name.clone(),
             kind: if argument { 2 } else { 1 },
-            executable: child["executable"].as_bool().unwrap_or(false)
-                && child["execution_level"].as_u64().unwrap_or(0) <= u64::from(level),
+            executable: executable_at(child, level),
             restricted: required > 0,
             children: Vec::new(),
             redirect: redirect(child),

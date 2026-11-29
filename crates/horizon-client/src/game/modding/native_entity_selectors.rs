@@ -3,26 +3,11 @@
 use super::Game;
 use super::commands::Target;
 use horizon_client::command::args::Selector;
+#[cfg(test)]
 use horizon_client_core::registries::SelectorToken;
+pub(super) use horizon_mod_commands::selector_tokens;
+#[cfg(test)]
 use mod_api::SelectorSort;
-
-/// The frozen base selections validated when the installed mods registered their tokens.
-pub(super) fn selector_tokens() -> Vec<SelectorToken> {
-    mod_api::__private::entity_selector_types()
-        .map(|(name, base)| SelectorToken {
-            name: name.to_owned(),
-            tooltip: base.tooltip.clone(),
-            players_only: base.players_only,
-            limit: base.limit.map_or(usize::MAX, |limit| limit as usize),
-            sort: match base.sort {
-                SelectorSort::Nearest => "nearest",
-                SelectorSort::Furthest => "furthest",
-                SelectorSort::Random => "random",
-                _ => "arbitrary",
-            },
-        })
-        .collect()
-}
 
 impl Game<'_> {
     /// `select_in_level`, then, for a mod's token, only the candidates its type keeps: after the

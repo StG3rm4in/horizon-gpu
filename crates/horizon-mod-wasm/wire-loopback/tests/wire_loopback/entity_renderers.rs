@@ -2,7 +2,7 @@ use super::*;
 use mod_api::__private::game::RegistrationContextNew;
 use mod_api::{
     BlockEntityDrawContext, Direction, EntityRenderState, EntityRenderer, EntityRendererRegistry,
-    EntityRenderers, Pose,
+    EntityRenderers, EquipmentSlot, ItemDisplayContext, Pose,
 };
 /// Lights what it draws `base` plus the entity's id, after moving up by its age.
 struct Marked(u32);
@@ -23,6 +23,11 @@ impl EntityRenderer for Marked {
             && l.is_baby
             && l.has_red_overlay
         {
+            assert!(draw.equipment(EquipmentSlot::Head, ItemDisplayContext::Head));
+            assert!(!draw.equipment(
+                EquipmentSlot::OffHand,
+                ItemDisplayContext::ThirdPersonLeftHand
+            ));
             draw.translate([l.scale * l.age_scale, l.walk_animation_pos, l.death_time]);
         }
         draw.set_light(self.0 + entity.id);
@@ -52,8 +57,13 @@ struct Draw {
     moved: Vec<[f32; 3]>,
     turned: Vec<([f32; 3], f32)>,
     light: u32,
+    equipment: Vec<(EquipmentSlot, ItemDisplayContext)>,
 }
 impl BlockEntityDrawContext for Draw {
+    fn equipment(&mut self, slot: EquipmentSlot, display: ItemDisplayContext) -> bool {
+        self.equipment.push((slot, display));
+        (slot, display) == (EquipmentSlot::Head, ItemDisplayContext::Head)
+    }
     fn translate(&mut self, by: [f32; 3]) {
         self.moved.push(by);
     }
@@ -109,6 +119,7 @@ fn wire_loopback_entity_renderers_register_and_draw_alike_for_native_and_guest_m
                             moved: vec![[0.0, 12.25, 0.0]],
                             turned: vec![([0.0, 1.0, 0.0], -90.0)],
                             light,
+                            equipment: Vec::new(),
                         },
                         "{kind}, guest {guest}"
                     );
@@ -147,6 +158,13 @@ fn wire_loopback_entity_renderers_register_and_draw_alike_for_native_and_guest_m
                         moved: vec![[0.0, 12.25, 0.0], [1.5, 2.0, 3.5]],
                         turned: vec![([0.0, 1.0, 0.0], -45.0)],
                         light: 207,
+                        equipment: vec![
+                            (EquipmentSlot::Head, ItemDisplayContext::Head),
+                            (
+                                EquipmentSlot::OffHand,
+                                ItemDisplayContext::ThirdPersonLeftHand
+                            ),
+                        ],
                     },
                     "a living entity, guest {guest}"
                 );

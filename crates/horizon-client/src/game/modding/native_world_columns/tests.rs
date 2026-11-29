@@ -7,6 +7,71 @@ const OVERWORLD: &str = "minecraft:overworld";
 
 #[test]
 #[ignore = "daily"]
+fn read_light_returns_stored_layers_in_order_without_loading_chunks() {
+    use horizon_client::chunk::{Chunk, Light, index};
+    use std::sync::Arc;
+
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        let mut chunk = Chunk::empty(-1, 0);
+        let mut light = [0xF0; 4096];
+        light[index(3, -60, 5)] = 0x3C;
+        Arc::make_mut(&mut chunk.sections[0]).light = Light::from_slice(&light);
+        game.world.chunks.insert((-1, 0), Arc::new(chunk));
+        let loaded = game.world.chunks.len();
+        let host: &dyn mod_api::ServerHost = game;
+
+        let lit = [-13, -60, 5];
+        let unlit = [-12, -60, 5];
+        let unloaded = [-17, -60, 5];
+        let outside = [-13, -65, 5];
+        assert_eq!(
+            host.read_light(OVERWORLD, &[lit, unloaded, unlit, outside, lit])
+                .unwrap(),
+            [Some((12, 3)), None, Some((0, 15)), None, Some((12, 3))]
+        );
+        assert_eq!(game.world.chunks.len(), loaded);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn read_light_enforces_the_batch_limit_and_active_dimension() {
+    use super::MAX_LIGHT_POSITIONS;
+
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        let host: &dyn mod_api::ServerHost = game;
+        let positions = vec![[0, 64, 0]; MAX_LIGHT_POSITIONS + 1];
+
+        assert_eq!(
+            host.read_light(OVERWORLD, &positions[..MAX_LIGHT_POSITIONS])
+                .unwrap()
+                .len(),
+            MAX_LIGHT_POSITIONS
+        );
+        assert_eq!(
+            host.read_light(OVERWORLD, &positions),
+            Err("65537 positions, more than 65536 a call".to_string())
+        );
+        assert_eq!(
+            host.read_light("minecraft:the_nether", &positions[..1]),
+            Err("minecraft:the_nether is not the level being ticked".to_string())
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn read_light_refuses_a_client() {
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let host: &dyn mod_api::ServerHost = game;
+        assert!(host.read_light(OVERWORLD, &[[0, 64, 0]]).is_err());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn terrain_columns_are_the_generators_own_surface_and_load_no_chunk() {
     with_game(|game| {
         game.options.dedicated = Some(Vec::new());

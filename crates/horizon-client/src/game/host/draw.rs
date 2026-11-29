@@ -198,13 +198,19 @@ impl DrawContext for GameDrawContext<'_, '_> {
 pub(crate) struct GameBlockEntityDrawContext<'a, 'g> {
     pub(crate) game: &'a Game<'g>,
     pub(crate) surface: &'a mut crate::game::native_block_entity_draw::BlockEntityDraw,
+    /// The mob borrowed for a registered living renderer's submit.
+    pub(crate) mob: Option<&'a horizon_client::mobs::Mob>,
 }
 impl<'a, 'g> GameBlockEntityDrawContext<'a, 'g> {
     pub(crate) fn new(
         game: &'a Game<'g>,
         surface: &'a mut crate::game::native_block_entity_draw::BlockEntityDraw,
     ) -> Self {
-        Self { game, surface }
+        Self {
+            game,
+            surface,
+            mob: None,
+        }
     }
 }
 impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
@@ -281,6 +287,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         };
         self.game
             .native_draw_item(&mut *self.surface, &stack, display, owner_yaw, seed)
+    }
+    fn equipment(&mut self, slot: EquipmentSlot, display: ItemDisplayContext) -> bool {
+        let Some(mob) = self.mob else {
+            return false;
+        };
+        let Ok(display) = display.try_into_engine(self.game.items()) else {
+            return false;
+        };
+        self.game
+            .native_draw_equipment(&mut *self.surface, mob, slot, display)
     }
     fn spin(&mut self, axis: [f32; 3], pivot: [f32; 3], degrees_per_tick: f32, phase: f32) {
         self.game
