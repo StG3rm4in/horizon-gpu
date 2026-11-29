@@ -275,6 +275,35 @@ answers for the whole root; each usage's own level still decides who may run it,
 some usage but not the one typed gets vanilla's answer. The text is
 not styled and is not translated. Paper's `messages.no-permission` is the nearest equivalent.
 
+## Test registered commands
+
+Enable the mod API's `testing` feature for tests. Pass your real mod entries to
+`mod_api::testing::commands::with_commands`. It installs the registrations on
+the current test thread and gives the callback a native command harness.
+
+```rust,ignore
+use mod_api::{ModEntry, testing::commands::with_commands};
+
+let mods = vec![ModEntry::new("mymod", Box::new(MyMod))].into();
+with_commands(mods, |commands| {
+    assert!(commands.problems.is_empty());
+    let line = "/machine use pr";
+    let reply = commands.complete(line, line.len(), 2);
+    let completed = reply.suggestions[0].apply(line);
+    assert_eq!(completed, "/machine use press");
+    assert_eq!(commands.run(&completed, 2).result, Ok(1));
+})
+.unwrap();
+```
+
+Use `tree(level)` to inspect the native portion of the command report for a
+player. Completion offsets and cursors are UTF-8 byte offsets, including the
+chat slash. Set `commands.registries.players` for online-name completions, and
+populate other registry lists as needed. The run result carries the refusal
+on error and the feedback captured by the fake command service. Configure
+`commands.host` for handlers that need game state. Use `run_with` when a
+parsed item or entity selector needs a resolved fixture value.
+
 ## Custom selector tokens
 
 Side: server. Register a token such as `@allies` once from `Hooks::register` with

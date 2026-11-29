@@ -1855,6 +1855,7 @@ dependencies = [
  "horizon-mod-api",
  "horizon-mod-api-gen",
  "horizon-mod-api-macros",
+ "horizon-mod-commands",
  "horizon-mod-package",
  "horizon-mod-runtime",
  "horizon-mod-vocab",
@@ -1965,6 +1966,7 @@ dependencies = [
  "horizon-mcp",
  "horizon-mod-api",
  "horizon-mod-api-macros",
+ "horizon-mod-commands",
  "horizon-mod-package",
  "horizon-mod-runtime",
  "horizon-mod-vocab",
@@ -2286,6 +2288,7 @@ dependencies = [
  "horizon-core",
  "horizon-mod-api-gen",
  "horizon-mod-api-macros",
+ "horizon-mod-commands",
  "horizon-mod-runtime",
  "horizon-mod-vocab",
  "log",
@@ -2333,6 +2336,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "horizon-mod-commands"
+version = "0.1.0"
+dependencies = [
+ "horizon-client-core",
+ "horizon-command",
+ "horizon-mod-vocab",
+ "serde_json",
 ]
 
 [[package]]
