@@ -198,12 +198,7 @@ impl Launcher {
                         cx.notify();
                     })),
                 ),
-            Some(false) => div().child(microsoft::sign_in_button("prepare-sign-in", &t).on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.sign_in_to_play();
-                    cx.notify();
-                }),
-            )),
+            Some(false) => div().child(self.ely_sign_in_button("prepare-sign-in", cx)),
             None => div().child(prepare),
         };
         let owner = self.owner == Some(true);
@@ -279,18 +274,16 @@ impl Launcher {
             if self.owner == Some(false) {
                 rows = rows.child(index_row(
                     5,
-                    tr("Microsoft account"),
+                    tr("Compte Ely.by"),
                     Some(
                         div()
-                            .child(format!("{}.", tr(account::NEEDS_OWNER)))
+                            .child(tr(
+                                "Connectez-vous avec votre compte Ely.by pour jouer à Noelcraft.",
+                            ))
                             .into_any_element(),
                     ),
                     Some(
-                        microsoft::sign_in_button("gate-sign-in", &t)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.sign_in_to_play();
-                                cx.notify();
-                            }))
+                        self.ely_sign_in_button("gate-sign-in", cx)
                             .into_any_element(),
                     ),
                     &t,

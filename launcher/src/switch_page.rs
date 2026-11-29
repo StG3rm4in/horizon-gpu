@@ -12,7 +12,7 @@ impl Launcher {
         }
         match self.accounts.selected() {
             Some(a) => (a.name.clone(), tr("Microsoft account")),
-            None => (String::new(), tr("Sign in with Microsoft")),
+            None => (String::new(), tr("Se connecter")),
         }
     }
 

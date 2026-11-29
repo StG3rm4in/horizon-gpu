@@ -364,7 +364,14 @@ pub fn install(release: &Release, versions: &Path, progress: impl Fn(f32)) -> Re
     }
     fs::rename(&prepared, &installed).map_err(|e| e.to_string())?;
     progress(0.99);
+    // As a Horizon install does: the version's lock files exist before it counts as installed,
+    // so the game can lease it (`run_leases::publish`).
+    crate::run_leases::publish(&installed).map_err(crate::native_mods::cache_error)?;
     fs::write(installed.join(COMPLETE), b"").map_err(|e| e.to_string())?;
+    // A version just installed, by Play or by Install, is the one Play uses from now on.
+    if let Err(e) = choose(tag) {
+        eprintln!("Could not record {tag} as the Noelcraft version to play: {e}");
+    }
     progress(1.0);
     Ok(())
 }
@@ -548,13 +555,59 @@ fn last_used(dir: &Path) -> Option<SystemTime> {
         .max()
 }
 
+/// The file that records which Noelcraft version Play uses, in the launcher's data folder: an
+/// install writes it, and so does Use on the Versions page.
+const CHOICE: &str = "noelcraft-version";
+
+/// The Noelcraft version recorded as the one Play uses, if any (it may since have been removed:
+/// [`in_use`] resolves it against what is installed).
+pub fn choice() -> Option<String> {
+    choice_in(&super::data_dir())
+}
+
+fn choice_in(data: &Path) -> Option<String> {
+    let text = fs::read_to_string(data.join(CHOICE)).ok()?;
+    let tag = text.trim();
+    published_tag(tag).is_some().then(|| tag.to_owned())
+}
+
+/// Records `tag` as the Noelcraft version Play uses, kept across restarts.
+pub fn choose(tag: &str) -> Result<(), String> {
+    choose_in(&super::data_dir(), tag)
+}
+
+fn choose_in(data: &Path, tag: &str) -> Result<(), String> {
+    if published_tag(tag).is_none() {
+        return Err(format!("{tag} is not a Noelcraft version."));
+    }
+    fs::create_dir_all(data).map_err(|e| e.to_string())?;
+    // Written whole beside it, then put in place: a crash never leaves half a tag.
+    let temporary = data.join(format!(".{CHOICE}-{}", std::process::id()));
+    fs::write(&temporary, tag)
+        .and_then(|()| fs::rename(&temporary, data.join(CHOICE)))
+        .map_err(|e| {
+            let _ = fs::remove_file(&temporary);
+            e.to_string()
+        })
+}
+
+/// The Noelcraft version Play uses among `installed`: the one `choice` records while it is
+/// installed, else the newest one.
+pub fn in_use<'a>(choice: Option<&str>, installed: &'a [String]) -> Option<&'a str> {
+    installed
+        .iter()
+        .map(String::as_str)
+        .find(|tag| Some(*tag) == choice && published_tag(tag).is_some())
+        .or_else(|| newest(installed))
+}
+
 /// How many Noelcraft versions stay installed after an update: the new one, and the one before
 /// it to go back to from the Versions page.
 const KEEP: usize = 2;
 
 /// The Noelcraft versions to remove once `kept` is installed: all but the [`KEEP`] newest, never
-/// `kept`, and never a Horizon build.
-fn stale(installed: &[String], kept: &str) -> Vec<String> {
+/// `kept` nor the one Play uses (`used`), and never a Horizon build.
+fn stale(installed: &[String], kept: &str, used: Option<&str>) -> Vec<String> {
     let mut channel: Vec<&String> = installed
         .iter()
         .filter(|tag| published_tag(tag).is_some())
@@ -563,7 +616,7 @@ fn stale(installed: &[String], kept: &str) -> Vec<String> {
     channel
         .into_iter()
         .skip(KEEP)
-        .filter(|tag| *tag != kept)
+        .filter(|tag| *tag != kept && Some(tag.as_str()) != used)
         .cloned()
         .collect()
 }
@@ -577,7 +630,10 @@ pub fn prune(kept: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut gone = Vec::new();
-    for tag in stale(&super::installed(), kept) {
+    let installed = super::installed();
+    let choice = choice();
+    let used = in_use(choice.as_deref(), &installed).map(str::to_owned);
+    for tag in stale(&installed, kept, used.as_deref()) {
         if super::in_use(&tag) {
             eprintln!("Keeping old Noelcraft version {tag}: the game is running from it.");
             continue;
@@ -700,14 +756,46 @@ mod tests {
             "noelcraft-v1.0.1",
         ]);
         assert_eq!(
-            stale(&installed, "noelcraft-v1.0.10"),
+            stale(&installed, "noelcraft-v1.0.10", None),
             tags(&["noelcraft-v1.0.2", "noelcraft-v1.0.1"])
         );
-        // A build installed by hand stays even when it is older.
+        // A build installed by hand stays even when it is older, and so does the one Play uses.
         assert_eq!(
-            stale(&installed, "noelcraft-v1.0.1"),
+            stale(&installed, "noelcraft-v1.0.1", None),
             tags(&["noelcraft-v1.0.2"])
         );
+        assert_eq!(
+            stale(&installed, "noelcraft-v1.0.10", Some("noelcraft-v1.0.1")),
+            tags(&["noelcraft-v1.0.2"])
+        );
+    }
+
+    /// The version Play uses is the one last installed or chosen, read back from disk after a
+    /// restart; once it is gone, the newest installed one.
+    #[test]
+    fn the_version_play_uses_is_kept_across_restarts() {
+        let data = tempfile::tempdir().unwrap();
+        let installed = tags(&["noelcraft-v1.0.2", "noelcraft-v1.0.1", "v0.2.97"]);
+        assert_eq!(choice_in(data.path()), None);
+        assert_eq!(in_use(None, &installed), Some("noelcraft-v1.0.2"));
+
+        choose_in(data.path(), "noelcraft-v1.0.1").unwrap();
+        let chosen = choice_in(data.path());
+        assert_eq!(chosen.as_deref(), Some("noelcraft-v1.0.1"));
+        assert_eq!(
+            in_use(chosen.as_deref(), &installed),
+            Some("noelcraft-v1.0.1")
+        );
+
+        let removed = tags(&["noelcraft-v1.0.2", "v0.2.97"]);
+        assert_eq!(
+            in_use(chosen.as_deref(), &removed),
+            Some("noelcraft-v1.0.2")
+        );
+        // Never a Horizon build, from the file or as a choice.
+        assert!(choose_in(data.path(), "v0.2.97").is_err());
+        fs::write(data.path().join(CHOICE), "v0.2.97").unwrap();
+        assert_eq!(choice_in(data.path()), None);
     }
 
     /// The shared player folder takes over the one the player used last, files and all.

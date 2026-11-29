@@ -123,6 +123,7 @@ impl Launcher {
             bar: (0., 0.),
             releases: Load::Loading,
             noelcraft: Load::Loading,
+            noelcraft_choice: backend::noelcraft_choice(),
             installed,
             installing: None,
             removing: Vec::new(),

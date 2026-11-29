@@ -325,6 +325,9 @@ struct Launcher {
     releases: Load<Vec<Release>>,
     /// The signed Noelcraft catalogue, listed under Horizon's on the Versions page.
     noelcraft: Load<Vec<Release>>,
+    /// The Noelcraft version recorded as the one Play uses (`backend::noelcraft_choice`), read
+    /// from disk at start and again when an install or Use changes it.
+    noelcraft_choice: Option<String>,
     installed: Vec<String>,
     installing: Option<(String, f32)>,
     /// The versions being deleted on background threads. Each is already out of `installed`, so

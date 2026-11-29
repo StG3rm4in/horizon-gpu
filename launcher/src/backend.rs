@@ -768,6 +768,22 @@ pub fn newest_noelcraft(installed: &[String]) -> Option<&str> {
     noelcraft_channel::newest(installed)
 }
 
+/// The Noelcraft version recorded as the one Play uses (an install or Use writes it).
+pub fn noelcraft_choice() -> Option<String> {
+    noelcraft_channel::choice()
+}
+
+/// Records `tag` as the Noelcraft version Play uses, kept across restarts.
+pub fn choose_noelcraft(tag: &str) -> Result<(), String> {
+    noelcraft_channel::choose(tag)
+}
+
+/// The Noelcraft version Play uses among `installed`: the recorded `choice` while it is
+/// installed, else the newest one.
+pub fn noelcraft_in_use<'a>(choice: Option<&str>, installed: &'a [String]) -> Option<&'a str> {
+    noelcraft_channel::in_use(choice, installed)
+}
+
 /// Orders two Noelcraft tags by version ([`compare_versions`] reads them all as equal).
 pub fn compare_noelcraft(a: &str, b: &str) -> std::cmp::Ordering {
     noelcraft_channel::compare(a, b)
@@ -4647,6 +4663,12 @@ pub fn prepare_command(cmd: Command) -> Result<(Command, RuntimeGuard), String> 
 /// Spawn a terminal-attached game through the same lifetime protocol as GUI launches.
 pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     crate::run_leases::spawn(cmd, false)
+}
+
+/// Spawn a game the way [`spawn`] does, its input and output piped (the holder takes the same
+/// pipes), for a caller that reads them itself.
+pub fn spawn_piped(cmd: &mut Command) -> Result<Child, String> {
+    play_log::spawn(cmd)
 }
 
 pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String> {

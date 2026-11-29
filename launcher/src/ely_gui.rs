@@ -8,9 +8,6 @@ use std::{
 };
 
 const STORE_ERROR: &str = "Impossible d’accéder au compte Ely.by dans le coffre du système.";
-const MISSING_GAME: &str = "Fichiers de Minecraft 26.3 introuvables ou incomplets. \
-    Lancez une fois l’instance Noelcraft (ou Minecraft 26.3) dans Prism Launcher \
-    ou dans le lanceur officiel, puis réessayez.";
 const SERVER_ERROR: &str = "Adresse du serveur Noelcraft absente ou invalide dans noelcraft.json.";
 
 type Notice = &'static str;
@@ -99,6 +96,8 @@ enum PlayResult {
     Done,
     Error(String),
     MissingGame(Option<PathBuf>),
+    /// The stored Ely.by session is gone or refused: the panel offers to sign in again.
+    SignIn,
     /// A newer launcher replaced this one: restart into it and play from there.
     Restart,
 }
@@ -122,6 +121,10 @@ pub(super) struct ElyUi {
     account_error: Option<Notice>,
     pub(super) play_error: Option<String>,
     prism: Option<PathBuf>,
+    /// Play stopped on the Ely.by session: the panel offers "Se reconnecter".
+    offer_reconnect: bool,
+    /// "Se reconnecter" signed the stale account out: the form opens once that is done.
+    reconnecting: bool,
     /// A launcher update replaced this binary: `Launcher::drain` restarts into it and plays.
     pub(super) restart: bool,
     /// What the update before playing is doing, written by the thread that plays.
@@ -131,6 +134,10 @@ pub(super) struct ElyUi {
     /// A play ended, and it may have installed or removed Noelcraft versions: `Launcher::drain`
     /// reads the installed versions again for the Versions page.
     pub(super) installed_changed: bool,
+    /// What Play learned for the Versions page, written by the thread that plays.
+    learned: SharedLearned,
+    /// The signed catalogue Play read, for `Launcher::drain` to show on the Versions page.
+    pub(super) catalogue: Option<Vec<Release>>,
 }
 
 impl ElyUi {
@@ -151,10 +158,14 @@ impl ElyUi {
             account_error: None,
             play_error: None,
             prism: None,
+            offer_reconnect: false,
+            reconnecting: false,
             restart: false,
             progress: SharedProgress::default(),
             shown: Progress::default(),
             installed_changed: false,
+            learned: SharedLearned::default(),
+            catalogue: None,
         };
         state.start(|| Answer::Status(ely::status()));
         state
@@ -232,7 +243,17 @@ impl ElyUi {
             .unwrap_or_default();
         let moved = progress != self.shown;
         self.shown = progress;
-        self.poll_answer() || moved
+        let (catalogue, installed) = self
+            .learned
+            .lock()
+            .map(|mut learned| learned.take())
+            .unwrap_or_default();
+        let learned = catalogue.is_some() || installed;
+        if catalogue.is_some() {
+            self.catalogue = catalogue;
+        }
+        self.installed_changed |= installed;
+        self.poll_answer() || moved || learned
     }
 
     fn poll_answer(&mut self) -> bool {
@@ -257,6 +278,10 @@ impl ElyUi {
                 self.profile = None;
                 self.selected = false;
                 self.account_error = None;
+                // "Se reconnecter": the form opens on Settings, where the window already is.
+                if std::mem::take(&mut self.reconnecting) {
+                    self.form.open = true;
+                }
             }
             Some(Answer::Status(Err(_)) | Answer::SignedOut(Err(_))) => {
                 self.account_error = Some(STORE_ERROR);
@@ -268,8 +293,12 @@ impl ElyUi {
                     PlayResult::Done => {}
                     PlayResult::Error(error) => self.play_error = Some(error),
                     PlayResult::MissingGame(prism) => {
-                        self.play_error = Some(MISSING_GAME.into());
+                        self.play_error = Some(ely::PlayError::MissingGame.to_string());
                         self.prism = prism;
+                    }
+                    PlayResult::SignIn => {
+                        self.play_error = Some(ely::PlayError::SignIn.to_string());
+                        self.offer_reconnect = true;
                     }
                     // A new launcher is in place: the window quits and the new one plays.
                     PlayResult::Restart => self.restart = true,
@@ -300,16 +329,23 @@ fn launcher_folder() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_owned))
 }
 
-/// The folder the launcher runs from when it is an extracted Noelcraft client, which plays when
-/// no version is installed yet (offline, or a launcher without the release key).
-fn launcher_bundle() -> Option<PathBuf> {
+/// The folder the launcher runs from when it is an extracted Noelcraft client.
+fn launcher_client() -> Option<PathBuf> {
     launcher_folder().filter(|folder| ely::is_client_folder(folder))
 }
 
-/// The folder of the Noelcraft version to play: the newest one the launcher installed, else the
-/// extracted client the launcher runs from.
+/// The extracted client the launcher runs from when the game can start from it as it is, which
+/// plays when no version is installed yet (offline, or a launcher without the release key).
+fn launcher_bundle() -> Option<PathBuf> {
+    launcher_client().filter(|folder| ely::leasable_in_place(folder))
+}
+
+/// The folder of the Noelcraft version to play: the one Play uses (the last installed or chosen
+/// with Use, else the newest), else the extracted client the launcher runs from.
 fn play_folder() -> Option<PathBuf> {
-    backend::newest_noelcraft(&backend::installed())
+    let installed = backend::installed();
+    let choice = backend::noelcraft_choice();
+    backend::noelcraft_in_use(choice.as_deref(), &installed)
         .map(backend::version_dir)
         .or_else(launcher_bundle)
 }
@@ -325,6 +361,30 @@ pub(super) struct Progress {
 }
 
 type SharedProgress = std::sync::Arc<std::sync::Mutex<Progress>>;
+
+/// What Play learned for the Versions page, which the window takes once (`ElyUi::poll`): the
+/// signed catalogue it read, which lists a release published since the window read its own, and
+/// whether it installed or removed Noelcraft versions.
+#[derive(Default)]
+pub(super) struct Learned {
+    catalogue: Option<Vec<Release>>,
+    installed: bool,
+}
+
+impl Learned {
+    /// What changed since the last time, each change once.
+    fn take(&mut self) -> (Option<Vec<Release>>, bool) {
+        (self.catalogue.take(), std::mem::take(&mut self.installed))
+    }
+}
+
+type SharedLearned = std::sync::Arc<std::sync::Mutex<Learned>>;
+
+fn learn(learned: &SharedLearned, change: impl FnOnce(&mut Learned)) {
+    if let Ok(mut learned) = learned.lock() {
+        change(&mut learned);
+    }
+}
 
 fn set_step(progress: &SharedProgress, step: Option<(&'static str, f32)>) {
     if let Ok(mut shown) = progress.lock() {
@@ -345,7 +405,7 @@ fn set_notice(progress: &SharedProgress, notice: String) {
 /// plays as it is; a failed update leaves it in place and says why beside Play, and only stops
 /// the game when nothing is here to play. `Ok(true)` means a new launcher took this one's place:
 /// the window restarts into it, and its own code installs the game.
-fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
+fn bring_up_to_date(progress: &SharedProgress, learned: &SharedLearned) -> Result<bool, String> {
     let installed = backend::installed();
     let newest = backend::newest_noelcraft(&installed);
     let fallback = newest.is_some() || launcher_bundle().is_some();
@@ -357,6 +417,9 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
         }
         Err(error) => return Err(error),
     };
+    learn(learned, |learned| {
+        learned.catalogue = Some(releases.clone())
+    });
     let Some(release) = releases.iter().find(|r| r.asset.is_some()) else {
         return Ok(false);
     };
@@ -389,8 +452,13 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
         match installed {
             // Older builds go while the game starts; the two newest stay.
             Ok(()) => {
-                let kept = release.tag.clone();
-                std::thread::spawn(move || backend::prune_noelcraft(&kept));
+                learn(learned, |learned| learned.installed = true);
+                let (kept, learned) = (release.tag.clone(), learned.clone());
+                std::thread::spawn(move || {
+                    if !backend::prune_noelcraft(&kept).is_empty() {
+                        learn(&learned, |learned| learned.installed = true);
+                    }
+                });
             }
             // The server says whether the build here is still welcome.
             Err(error) if fallback => set_notice(
@@ -404,6 +472,25 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
         }
     }
     Ok(false)
+}
+
+/// What "Se connecter" does where nobody plays.
+#[derive(Debug, PartialEq, Eq)]
+enum SignInAction {
+    /// An Ely.by account is stored: it plays.
+    PlayStored,
+    /// Ely.by's sign-in form opens.
+    OpenForm,
+    /// The stored account is still being read: nothing yet.
+    Wait,
+}
+
+fn sign_in_action(stored: bool, reading: bool) -> SignInAction {
+    match (stored, reading) {
+        (true, _) => SignInAction::PlayStored,
+        (false, true) => SignInAction::Wait,
+        (false, false) => SignInAction::OpenForm,
+    }
 }
 
 /// The arguments the launcher restarts with after an update: its own, and [`PLAY_ELY`] once.
@@ -430,8 +517,8 @@ pub(super) fn restart_after_update() -> Result<(), String> {
         })
 }
 
-fn play_bundle(progress: &SharedProgress) -> PlayResult {
-    match bring_up_to_date(progress) {
+fn play_bundle(progress: &SharedProgress, learned: &SharedLearned) -> PlayResult {
+    match bring_up_to_date(progress, learned) {
         Ok(false) => {}
         // A launcher replaced itself on disk: this process still runs the old code, so it hands
         // over to the new one, which plays once started (`play_after_start`).
@@ -454,12 +541,34 @@ fn play_bundle(progress: &SharedProgress) -> PlayResult {
         Ok(server) => server,
         Err(error) => return PlayResult::Error(error.into()),
     };
-    let player = backend::noelcraft_player_dir(launcher_bundle().as_deref());
-    match ely::play_in(&bundle, None, None, None, &server, &player) {
+    let player = backend::noelcraft_player_dir(launcher_client().as_deref());
+    // The preparation's progress, gone once it is done and the game starts.
+    let preparing = |done: f32| {
+        let step = (done < 1.0).then(|| (tr("Préparation de Noelcraft…"), done));
+        set_step(progress, step);
+    };
+    let played = ely::play_in(
+        &bundle,
+        None,
+        None,
+        None,
+        &server,
+        &player,
+        Some(&preparing),
+    );
+    set_step(progress, None);
+    match played {
         Ok(0) => PlayResult::Done,
-        Ok(code) => PlayResult::Error(format!("Noelcraft s’est arrêté avec le code {code}.")),
-        Err(error) if ely::is_missing_game(&error) => PlayResult::MissingGame(prism_executable()),
-        Err(error) => PlayResult::Error(format!("Impossible de lancer Noelcraft.\n{error}")),
+        Ok(code) => PlayResult::Error(trf(
+            "Noelcraft s’est arrêté avec le code {code}.",
+            &[("code", &code.to_string())],
+        )),
+        Err(ely::PlayError::MissingGame) => PlayResult::MissingGame(prism_executable()),
+        Err(ely::PlayError::SignIn) => PlayResult::SignIn,
+        Err(error) => PlayResult::Error(trf(
+            "Impossible de lancer Noelcraft.\n{error}",
+            &[("error", &error.to_string())],
+        )),
     }
 }
 
@@ -564,13 +673,15 @@ impl Launcher {
         if self.ely_can_start() && self.ely_ui.profile.is_some() {
             self.ely_ui.play_error = None;
             self.ely_ui.prism = None;
+            self.ely_ui.offer_reconnect = false;
             self.ely_ui.playing = true;
             if let Ok(mut progress) = self.ely_ui.progress.lock() {
                 *progress = Progress::default();
             }
             let progress = self.ely_ui.progress.clone();
+            let learned = self.ely_ui.learned.clone();
             self.ely_ui
-                .start(move || Answer::Play(play_bundle(&progress)));
+                .start(move || Answer::Play(play_bundle(&progress, &learned)));
         }
     }
 
@@ -615,6 +726,16 @@ impl Launcher {
                     .clone()
                     .map(|error| div().text_color(t.danger).whitespace_normal().child(error)),
             )
+            .children(self.ely_ui.offer_reconnect.then(|| {
+                div().flex().child(
+                    button("ely-reconnect", "Se reconnecter", Kind::Secondary, &t).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.reconnect_ely();
+                            cx.notify();
+                        }),
+                    ),
+                )
+            }))
             .children(self.ely_ui.prism.clone().map(|path| {
                 div().flex().child(
                     button(
@@ -633,7 +754,9 @@ impl Launcher {
                                 }
                                 Err(_) => {
                                     this.ely_ui.play_error = Some(format!(
-                                        "{MISSING_GAME}\nImpossible d’ouvrir Prism Launcher."
+                                        "{}\n{}",
+                                        ely::PlayError::MissingGame,
+                                        tr("Impossible d’ouvrir Prism Launcher.")
                                     ));
                                 }
                             }
@@ -755,6 +878,47 @@ impl Launcher {
             )
     }
 
+    /// "Se connecter" where nobody plays (the top bar, the Play page's rows): Ely.by's form, on
+    /// Settings where it is drawn, or the Ely.by account already stored plays. Never Microsoft:
+    /// its sign-in stays in Settings and the account menu.
+    pub(super) fn sign_in_ely(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match sign_in_action(self.ely_ui.profile.is_some(), self.ely_ui.pending.is_some()) {
+            SignInAction::PlayStored => self.ely_ui.selected = true,
+            SignInAction::OpenForm => {
+                self.go(Page::Settings);
+                self.open_ely_form(window, cx);
+            }
+            SignInAction::Wait => {}
+        }
+    }
+
+    /// The secondary "Se connecter" button, which runs [`Self::sign_in_ely`].
+    pub(super) fn ely_sign_in_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        button(id, "Se connecter", Kind::Secondary, &self.theme).on_click(cx.listener(
+            |this, _: &ClickEvent, window, cx| {
+                this.sign_in_ely(window, cx);
+                cx.notify();
+            },
+        ))
+    }
+
+    /// "Se reconnecter" after Play stopped on a refused session: the stale account is signed
+    /// out, and its form opens on Settings once that is done.
+    fn reconnect_ely(&mut self) {
+        if self.ely_ui.pending.is_some() {
+            return;
+        }
+        self.ely_ui.offer_reconnect = false;
+        self.ely_ui.play_error = None;
+        self.ely_ui.reconnecting = true;
+        self.ely_ui.start(|| Answer::SignedOut(ely::sign_out()));
+        self.go(Page::Settings);
+    }
+
     pub(super) fn open_ely_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ely_ui.pending.is_none() && self.ely_ui.profile.is_none() {
             self.ely_ui.account_error = None;
@@ -854,6 +1018,27 @@ mod tests {
         form.refused(SignInAttempt::new().ok(), SignInError::TotpRequired);
         assert!(form.challenge.is_none());
         assert!(form.error.is_none());
+    }
+
+    /// The catalogue Play read reaches the Versions page once, and so does an install: the
+    /// window shows what Play installed without reading the catalogue again, nor in a loop.
+    #[test]
+    fn what_play_learned_reaches_the_window_once() {
+        let mut learned = Learned::default();
+        assert!(matches!(learned.take(), (None, false)));
+        learned.catalogue = Some(Vec::new());
+        learned.installed = true;
+        assert!(matches!(learned.take(), (Some(_), true)));
+        assert!(matches!(learned.take(), (None, false)));
+    }
+
+    /// "Se connecter" opens Ely.by's form, or plays the Ely.by account already stored: never a
+    /// Microsoft sign-in.
+    #[test]
+    fn sign_in_opens_the_ely_form_or_plays_the_stored_account() {
+        assert_eq!(sign_in_action(false, false), SignInAction::OpenForm);
+        assert_eq!(sign_in_action(true, false), SignInAction::PlayStored);
+        assert_eq!(sign_in_action(false, true), SignInAction::Wait);
     }
 
     /// A launcher restarted after an update that updates again keeps one `--play-ely`.

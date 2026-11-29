@@ -36,10 +36,21 @@ impl Launcher {
         let t = self.theme;
         let confirming = self.confirm_remove.as_deref() == Some(tag);
         let (t1, t2) = (tag.to_string(), tag.to_string());
+        let chosen = tag.to_string();
         div()
             .flex()
             .items_center()
             .gap(px(4.))
+            .children((self.offers_noelcraft_use(tag) && !confirming).then(|| {
+                button(format!("use-{tag}"), "Use", Kind::Ghost, &t)
+                    .tooltip(crate::glass_ui::tip(tr(
+                        "Play this Noelcraft version from now on.",
+                    )))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.use_noelcraft(&chosen);
+                        cx.notify();
+                    }))
+            }))
             .children(
                 self.use_version_action(tag)
                     .filter(|_| !confirming)
@@ -336,7 +347,14 @@ impl Launcher {
                             .child(version_tag(&name).text_color(t.ink))
                             .child(caps(meta.join("  ·  ")).text_color(t.muted)),
                     )
-                    .children(installed.then(|| caps(tr("Installed")).text_color(t.ink_soft)))
+                    .children(installed.then(|| {
+                        caps(if self.noelcraft_used() == Some(tag.as_str()) {
+                            tr("In use")
+                        } else {
+                            tr("Installed")
+                        })
+                        .text_color(t.ink_soft)
+                    }))
                     .child(
                         div()
                             .flex()

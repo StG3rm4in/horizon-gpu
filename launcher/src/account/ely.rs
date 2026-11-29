@@ -11,7 +11,7 @@ use std::{
 
 #[path = "ely_local.rs"]
 mod local;
-pub use local::{is_client_folder, is_missing_game, play, play_in, server_address};
+pub use local::{is_client_folder, leasable_in_place, play, play_in, server_address, PlayError};
 
 // Microsoft account operations look up Secrets by profile UUID.
 const ENTRY: &str = "noelcraft-ely-v1";
@@ -361,6 +361,17 @@ pub fn sign_out() -> Result<(), String> {
     let store = keychain_or_why()?;
     let _operation = session::lock(store.as_ref())?;
     store.delete(ENTRY)
+}
+
+/// Whether `error`, from [`refresh`], means the stored session is missing or refused, which
+/// signing in again fixes (not Ely.by being out of reach).
+fn needs_sign_in(error: &str) -> bool {
+    [
+        tr("Run ely-account sign-in first"),
+        tr("Ely.by session expired. Run ely-account sign-in again."),
+        tr("Ely.by credential is invalid. Run ely-account sign-in again."),
+    ]
+    .contains(&error)
 }
 
 fn refresh() -> Result<Credential, String> {

@@ -7,6 +7,12 @@ impl Launcher {
         // Play may have installed a Noelcraft version, or removed old ones.
         if std::mem::take(&mut self.ely_ui.installed_changed) {
             self.installed = backend::installed();
+            self.noelcraft_choice = backend::noelcraft_choice();
+        }
+        // The catalogue Play just read lists what it installed, even a release published after
+        // this window read its own at start: no second download for it.
+        if let Some(list) = self.ely_ui.catalogue.take() {
+            self.noelcraft = Load::Ready(list);
         }
         if std::mem::take(&mut self.ely_ui.restart) {
             match ely_gui::restart_after_update() {
@@ -223,6 +229,8 @@ impl Launcher {
                         // A Noelcraft build plays from the Ely.by panel: Horizon's selection
                         // stays where it is, and only Noelcraft's own builds are pruned.
                         Ok(()) if backend::is_channel_tag(&tag) => {
+                            // The install recorded it as the version Play uses.
+                            self.noelcraft_choice = backend::noelcraft_choice();
                             let tx = self.tx.clone();
                             std::thread::spawn(move || {
                                 let _ = tx.send(Msg::Pruned(backend::prune_noelcraft(&tag)));

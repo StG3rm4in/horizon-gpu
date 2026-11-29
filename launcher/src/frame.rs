@@ -1079,7 +1079,8 @@ impl Launcher {
             .child(keyboard(chip, &t))
             .children(self.glass_account_menu(cx));
 
-        // Signing in with Microsoft, while nobody is: the mockup's button.
+        // Signing in, while nobody plays: Ely.by's form (Microsoft's sign-in stays in Settings
+        // and the account menu).
         let sign_in = (!self.ely_ui.selected && self.accounts.selected().is_none()).then(|| {
             keyboard(
                 div()
@@ -1094,16 +1095,15 @@ impl Launcher {
                     .bg(white(fill::BUTTON))
                     .hover(|s| s.bg(white(fill::BUTTON_HOVER)))
                     .cursor_pointer()
-                    .child(microsoft::logo(16.))
+                    .child(ui::icon("user", 16., white(ink::FULL)))
                     .when(!tight, |d| {
                         d.child(
-                            ui::text(14., FontWeight::MEDIUM, ink::FULL)
-                                .child(tr("Sign in with Microsoft")),
+                            ui::text(14., FontWeight::MEDIUM, ink::FULL).child(tr("Se connecter")),
                         )
                     })
-                    .when(tight, |d| d.tooltip(ui::tip(tr("Sign in with Microsoft"))))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_sign_in();
+                    .when(tight, |d| d.tooltip(ui::tip(tr("Se connecter"))))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.sign_in_ely(window, cx);
                         cx.notify();
                     })),
                 &t,

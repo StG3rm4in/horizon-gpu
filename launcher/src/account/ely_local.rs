@@ -13,9 +13,51 @@ const VERSION: &str = "26.3";
 const JAVA_MAJOR: u64 = 25;
 const STORE_RUNTIME: &str =
     "Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/runtime";
-const MISSING_GAME: &str = "Fichiers de Minecraft 26.3 introuvables ou incomplets. \
-    Lancez Minecraft 26.3 une fois dans Prism Launcher ou dans le lanceur officiel, \
-    puis relancez ely-play.";
+const MISSING_GAME: &str = "Minecraft 26.3 est introuvable sur cet ordinateur. Lancez-le une \
+    fois avec le lanceur officiel ou Prism Launcher, puis appuyez sur Jouer : la préparation \
+    reprend d’elle-même.";
+
+/// Why the Ely.by Play could not start Noelcraft, so the Play panel can say what to do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlayError {
+    /// No copy of Minecraft 26.3 here to prepare from, and nothing prepared before.
+    MissingGame,
+    /// horizon-prepare failed: its own last words (`{"error": …}` of `--progress json`), or
+    /// how it ended.
+    Prepare(String),
+    /// The stored Ely.by session is gone or refused: signing in again fixes it.
+    SignIn,
+    /// Anything else, in its own words.
+    Other(String),
+}
+
+impl std::fmt::Display for PlayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingGame => f.write_str(tr(MISSING_GAME)),
+            Self::Prepare(error) => f.write_str(&trf(
+                "La préparation de Noelcraft a échoué : {error} Appuyez sur Jouer pour réessayer.",
+                &[("error", error)],
+            )),
+            Self::SignIn => f.write_str(tr(
+                "Votre session Ely.by a expiré ou n’est plus enregistrée. Reconnectez-vous, puis appuyez sur Jouer.",
+            )),
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
+impl From<String> for PlayError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<&str> for PlayError {
+    fn from(error: &str) -> Self {
+        Self::Other(error.to_owned())
+    }
+}
 
 fn metadata(path: &Path) -> Value {
     fs::read(path)
@@ -177,7 +219,7 @@ fn game_sources(
     prism: Option<&Path>,
     official: Option<&Path>,
     appdata: Option<&Path>,
-) -> Result<Vec<Source>, String> {
+) -> Result<Vec<Source>, PlayError> {
     let mut sources = Vec::new();
     if let Some(path) = prism {
         sources.extend(
@@ -214,7 +256,7 @@ fn game_sources(
         );
     }
     if sources.is_empty() {
-        return Err(tr(MISSING_GAME).into());
+        return Err(PlayError::MissingGame);
     }
     Ok(sources)
 }
@@ -344,26 +386,109 @@ fn client_command(program: &Path, bundle: &Path, java: Option<&Path>, server: &s
     command
 }
 
+/// Prepares from the first of `sources` that works. Every one failing is a preparation error,
+/// in horizon-prepare's own words: the game files are there, so they are not what is missing.
 fn prepare_first<T>(
     sources: &[Source],
     mut prepare: impl FnMut(&Source) -> Result<T, String>,
-) -> Result<T, String> {
+) -> Result<T, PlayError> {
     let mut failures = Vec::new();
     for source in sources {
         match prepare(source) {
             Ok(result) => return Ok(result),
-            Err(error) => failures.push(format!("{}: {error}", source.prepare_arg().1.display())),
+            Err(error) => failures.push((source.prepare_arg().1.display().to_string(), error)),
         }
     }
-    let hint = trf(
-        "Échec de la préparation locale. {hint} Vérifiez aussi Java.",
-        &[("hint", tr(MISSING_GAME))],
-    );
-    Err(format!("{hint}\n{}", failures.join("\n")))
+    Err(PlayError::Prepare(match failures.as_slice() {
+        [(_, error)] => error.clone(),
+        _ => failures
+            .iter()
+            .map(|(source, error)| format!("{source}: {error}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }))
 }
 
-pub fn is_missing_game(error: &str) -> bool {
-    error == tr(MISSING_GAME)
+/// Whether `bundle`'s resources are complete and current for its preparer (`horizon-prepare
+/// --check`: no Java, no game files, the freshness stamp the last preparation wrote). Then Play
+/// starts the game at once; a new version has its own, empty resources and always prepares.
+fn prepared(prepare: &Path, bundle: &Path, resources: &Path) -> bool {
+    let mut command = local_command(prepare, bundle, None);
+    command
+        .args(["--check", "--root"])
+        .arg(bundle)
+        .arg("--output")
+        .arg(resources)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::process::hide_console(&mut command);
+    command.status().is_ok_and(|status| status.success())
+}
+
+/// Runs horizon-prepare's `command`. With `progress` it reads `--progress json`: each fraction
+/// goes to `progress`, its messages to the launcher's error output, and a failure is its last
+/// `error`; without, it writes to the terminal as it is.
+fn run_prepare(mut command: Command, progress: Option<&dyn Fn(f32)>) -> Result<(), String> {
+    let started = |e: std::io::Error| {
+        trf(
+            "Could not start horizon-prepare: {error}",
+            &[("error", &e.to_string())],
+        )
+    };
+    let Some(progress) = progress else {
+        let status = command.status().map_err(started)?;
+        return match status.success() {
+            true => Ok(()),
+            false => Err(format!("horizon-prepare ({status})")),
+        };
+    };
+    command.args(["--progress", "json"]).stdout(Stdio::piped());
+    crate::process::hide_console(&mut command);
+    let mut child = command.spawn().map_err(started)?;
+    let mut error = None;
+    if let Some(out) = child.stdout.take() {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if let Some(fraction) = value["fraction"].as_f64() {
+                progress(fraction as f32);
+            } else if let Some(text) = value["error"].as_str() {
+                error = Some(text.to_owned());
+            } else if let Some(text) = value["message"].as_str() {
+                eprintln!("horizon-prepare: {text}");
+            } else {
+                eprintln!("{line}");
+            }
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    match status.success() {
+        true => Ok(()),
+        false => Err(error.unwrap_or_else(|| format!("horizon-prepare ({status})"))),
+    }
+}
+
+/// Makes `bundle`'s resources ready: nothing when [`prepared`] says they are, else a preparation
+/// from the first of `sources` that works. Returns the Java the client is given (`java_for`, for
+/// the source it prepared from, or the first one when nothing had to be prepared).
+fn ensure_prepared(
+    prepare: &Path,
+    bundle: &Path,
+    resources: &Path,
+    sources: Result<Vec<Source>, PlayError>,
+    java_for: impl Fn(Option<&Source>) -> Option<PathBuf>,
+    progress: Option<&dyn Fn(f32)>,
+) -> Result<Option<PathBuf>, PlayError> {
+    if prepared(prepare, bundle, resources) {
+        return Ok(java_for(sources.ok().as_ref().and_then(|s| s.first())));
+    }
+    prepare_first(&sources?, |source| {
+        let java = java_for(Some(source));
+        let command = prepare_command(prepare, bundle, resources, source, java.as_deref());
+        run_prepare(command, progress)?;
+        Ok(java)
+    })
 }
 
 pub fn server_address(text: &str) -> Result<String, String> {
@@ -406,7 +531,9 @@ pub fn play(
         java_override,
         server,
         &game_dir,
+        None,
     )
+    .map_err(|error| error.to_string())
 }
 
 /// Whether `dir` holds a Noelcraft client [`play_in`] can start: its two programs and its
@@ -419,7 +546,8 @@ pub fn is_client_folder(dir: &Path) -> bool {
 }
 
 /// [`play`] on an already resolved folder: a Noelcraft version the launcher installed
-/// (`noelcraft-vX.Y.Z`), played with the same handoff, its game files in `game_dir`.
+/// (`noelcraft-vX.Y.Z`), played with the same handoff, its game files in `game_dir`. With
+/// `progress`, a preparation reports how far it is, and its failure in its own words.
 pub fn play_in(
     bundle: &Path,
     prism_instance: Option<&Path>,
@@ -427,7 +555,8 @@ pub fn play_in(
     java_override: Option<&Path>,
     server: &str,
     game_dir: &Path,
-) -> Result<i32, String> {
+    progress: Option<&dyn Fn(f32)>,
+) -> Result<i32, PlayError> {
     let suffix = env::consts::EXE_SUFFIX;
     let prepare = bundle.join(format!("horizon-prepare{suffix}"));
     let client = bundle.join(format!("horizon-client{suffix}"));
@@ -447,29 +576,29 @@ pub fn play_in(
     let localappdata = env::var_os("LOCALAPPDATA")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let sources = game_sources(prism_instance, minecraft, appdata.as_deref())?;
+    let sources = game_sources(prism_instance, minecraft, appdata.as_deref());
     let java_override = java_override.map(checked_java_home).transpose()?;
     let resources = bundle.join(".local/ely-resources");
-    let java = prepare_first(&sources, |source| {
-        let java = java_override
-            .clone()
-            .or_else(|| discover_java(source, appdata.as_deref(), localappdata.as_deref()));
-        let status = prepare_command(&prepare, bundle, &resources, source, java.as_deref())
-            .status()
-            .map_err(|e| {
-                trf(
-                    "Could not start horizon-prepare: {error}",
-                    &[("error", &e.to_string())],
-                )
-            })?;
-        if !status.success() {
-            return Err(format!("horizon-prepare ({status})"));
-        }
-        Ok(java)
-    })?;
+    let java = ensure_prepared(
+        &prepare,
+        bundle,
+        &resources,
+        sources,
+        |source| {
+            java_override
+                .clone()
+                .or_else(|| discover_java(source?, appdata.as_deref(), localappdata.as_deref()))
+        },
+        progress,
+    )?;
     fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
 
-    let session = super::refresh()?.game_session();
+    let session = super::refresh()
+        .map_err(|error| match super::needs_sign_in(&error) {
+            true => PlayError::SignIn,
+            false => PlayError::Other(error),
+        })?
+        .game_session();
     let mut command = client_command(&client, bundle, java.as_deref(), server);
     command
         .arg("--session-stdin")
@@ -480,38 +609,106 @@ pub fn play_in(
         .arg("--home")
         .arg(game_dir)
         .arg("--server")
-        .arg(server)
-        .stdin(Stdio::piped());
-    // The game leases its folders from the launcher and refuses to start when it can't
-    // (`holder::acquire`, exit 78): it must be marked as Horizon's own, and the guard has to live
-    // as long as the game runs.
+        .arg(server);
+    Ok(run_client(command, bundle, &session)?)
+}
+
+/// Whether the game in `dir` can lease its own folder where it is. On Unix the holder leases a
+/// game folder outside the launcher's data only once it is marked complete (`.installed`, which
+/// an install writes); Windows starts the game from a staged copy instead.
+pub fn leasable_in_place(dir: &Path) -> bool {
+    cfg!(not(unix)) || dir.join(".installed").is_file()
+}
+
+/// `command`, Horizon's own game from `bundle`, made ready the way the ordinary Play makes it
+/// (`backend::client_command`, `launch::wrap`, `backend::spawn`): marked as Horizon's, its own
+/// command recorded before anything wraps it (`run_leases::snapshot`), and its folders leased.
+/// Without the record `run_leases::spawn` starts it outside the holder, unregistered, and the
+/// game refuses with exit 78 (`holder::acquire`). The guard has to live until the game ends.
+fn launchable(
+    mut command: Command,
+    bundle: &Path,
+) -> Result<(Command, crate::backend::RuntimeGuard), String> {
     crate::run_leases::mark(&mut command, bundle);
-    let (mut command, _leases) = crate::backend::prepare_command(command)?;
-    // The game takes its folders through the holder, which `run_leases::spawn` sets up: a bare
-    // `Command::spawn` would run it unregistered and it would refuse with exit 78. Same protocol
-    // as the ordinary Play (backend::spawn): its own process group, no console, and the launch
-    // log.
+    let command = crate::launch::wrap(command, &crate::launch::Launch::default())?;
+    let (mut command, leases) = crate::backend::prepare_command(command)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     crate::process::hide_console(&mut command);
-    let mut game = crate::backend::spawn_attached(&mut command).map_err(|e| {
-        trf(
-            "Could not start Noelcraft: {error}",
-            &[("error", &e.to_string())],
-        )
-    })?;
-    let mut stdin = game.stdin.take().expect("piped input");
-    let result = serde_json::to_writer(&mut stdin, &session);
-    drop(stdin);
-    if result.is_err() {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok((command, leases))
+}
+
+/// What a refusing game printed last (`Horizon: …` on its error output, `holder::acquire`).
+const REFUSAL_PREFIX: &str = "Horizon: ";
+
+/// Starts the client `command` from `bundle` (see [`launchable`]), hands it `session` on its
+/// input and waits for it. Its output goes to the launcher's error output; when it refuses its
+/// folders (exit 78) the error is the refusal it printed, which says what to do.
+fn run_client(
+    command: Command,
+    bundle: &Path,
+    session: &impl serde::Serialize,
+) -> Result<i32, String> {
+    let (mut command, _leases) = launchable(command, bundle)?;
+    let direct = crate::refusals::runs_horizon_directly(&command);
+    let mut game = crate::backend::spawn_piped(&mut command)?;
+    let refusal = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let readers: Vec<_> = [
+        game.stdout
+            .take()
+            .map(|out| Box::new(out) as Box<dyn std::io::Read + Send>),
+        game.stderr
+            .take()
+            .map(|err| Box::new(err) as Box<dyn std::io::Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|stream| {
+        let refusal = refusal.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stream)
+                .lines()
+                .map_while(Result::ok)
+            {
+                eprintln!("{line}");
+                if let Some(text) = line.strip_prefix(REFUSAL_PREFIX) {
+                    if let Ok(mut last) = refusal.lock() {
+                        *last = Some(text.to_owned());
+                    }
+                }
+            }
+        })
+    })
+    .collect();
+    let sent = game
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        .and_then(|mut stdin| serde_json::to_writer(&mut stdin, session).map_err(Into::into));
+    if sent.is_err() {
         let _ = game.kill();
         let _ = game.wait();
         return Err(tr("Could not send the Ely.by session to Noelcraft").into());
     }
     let status = game.wait().map_err(|e| e.to_string())?;
+    for reader in readers {
+        let _ = reader.join();
+    }
+    if !status.success() {
+        let exit = crate::refusals::exit_error(direct, status);
+        if exit.leases_refused {
+            let printed = refusal.lock().ok().and_then(|mut last| last.take());
+            return Err(printed.unwrap_or(exit.text));
+        }
+    }
     #[cfg(unix)]
     {
         crate::process::supervisor::exit_code(status).map_err(|e| e.to_string())
@@ -593,9 +790,10 @@ mod tests {
             game_sources(None, None, Some(&appdata)).unwrap(),
             vec![Source::Official(official)]
         );
-        assert!(game_sources(Some(&instance), None, Some(&appdata))
-            .unwrap_err()
-            .contains("Lancez Minecraft 26.3 une fois"));
+        assert_eq!(
+            game_sources(Some(&instance), None, Some(&appdata)),
+            Err(PlayError::MissingGame)
+        );
     }
 
     #[test]
@@ -718,6 +916,154 @@ mod tests {
             Err::<(), _>("fixture preparation failed".into())
         })
         .unwrap_err();
-        assert!(error.contains("fixture preparation failed"));
+        assert_eq!(
+            error,
+            PlayError::Prepare("fixture preparation failed".into())
+        );
+    }
+
+    /// A stand-in for `horizon-client` in `bundle`: a script that exits `code` after printing
+    /// `printed` on its error output, or 3 when it was not started as Horizon's own game from its
+    /// folder, or did not get the session on its input.
+    #[cfg(unix)]
+    fn fake_client(bundle: &Path, code: i32, printed: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let client = bundle.join("horizon-client");
+        let script = format!(
+            "#!/bin/sh\n\
+             [ \"$HORIZON_RUNTIME_SOURCE\" = \"{bundle}\" ] || exit 3\n\
+             [ \"$(pwd -P)\" = \"{bundle}\" ] || exit 3\n\
+             grep -q '\"fixture-session\"' || exit 3\n\
+             printf '%s\\n' '{printed}' >&2\n\
+             exit {code}\n",
+            bundle = bundle.display()
+        );
+        fs::write(&client, script).unwrap();
+        fs::set_permissions(&client, fs::Permissions::from_mode(0o755)).unwrap();
+        client
+    }
+
+    /// A stand-in for `horizon-prepare` in `bundle`: `--check` passes once `ready` is there;
+    /// a preparation writes `ready` and reports its progress, or fails as `failure` says.
+    #[cfg(unix)]
+    fn fake_preparer(bundle: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let prepare = bundle.join("horizon-prepare");
+        let script = format!(
+            "#!/bin/sh\n\
+             dir=\"{bundle}\"\n\
+             if [ \"$1\" = --check ]; then [ -f \"$dir/ready\" ]; exit $?; fi\n\
+             echo prepared >> \"$dir/runs\"\n\
+             if [ -f \"$dir/failure\" ]; then printf '{{\"error\": \"%s\"}}\\n' \"$(cat \"$dir/failure\")\"; exit 1; fi\n\
+             echo '{{\"message\": \"Exporting\"}}'\n\
+             echo '{{\"fraction\": 0.500}}'\n\
+             touch \"$dir/ready\"\n\
+             echo '{{\"fraction\": 1.000}}'\n",
+            bundle = bundle.display()
+        );
+        fs::write(&prepare, script).unwrap();
+        fs::set_permissions(&prepare, fs::Permissions::from_mode(0o755)).unwrap();
+        prepare
+    }
+
+    /// Play prepares only when `--check` says the resources are not ready, shows how far the
+    /// preparation is, and says why it failed in the preparer's words. With nothing prepared and
+    /// no Minecraft here, the game is what is missing.
+    #[cfg(unix)]
+    #[test]
+    fn play_prepares_only_when_the_check_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().canonicalize().unwrap();
+        let prepare = fake_preparer(&bundle);
+        let resources = bundle.join(".local/ely-resources");
+        let source = || Ok(vec![Source::Official(bundle.join(".minecraft"))]);
+        let runs = || {
+            fs::read_to_string(bundle.join("runs"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let fractions = std::cell::RefCell::new(Vec::new());
+        let progress = |done: f32| fractions.borrow_mut().push(done);
+
+        assert_eq!(
+            ensure_prepared(
+                &prepare,
+                &bundle,
+                &resources,
+                Err(PlayError::MissingGame),
+                |_| None,
+                Some(&progress)
+            ),
+            Err(PlayError::MissingGame)
+        );
+        fs::write(bundle.join("failure"), "no Java 25").unwrap();
+        assert_eq!(
+            ensure_prepared(
+                &prepare,
+                &bundle,
+                &resources,
+                source(),
+                |_| None,
+                Some(&progress)
+            ),
+            Err(PlayError::Prepare("no Java 25".into()))
+        );
+        fs::remove_file(bundle.join("failure")).unwrap();
+        assert_eq!(
+            ensure_prepared(
+                &prepare,
+                &bundle,
+                &resources,
+                source(),
+                |_| None,
+                Some(&progress)
+            ),
+            Ok(None)
+        );
+        assert_eq!(runs(), 2);
+        assert_eq!(*fractions.borrow(), [0.5, 1.0]);
+
+        // Ready: the next Play starts without preparing, even with the game gone from here.
+        let java = bundle.join("java");
+        assert_eq!(
+            ensure_prepared(
+                &prepare,
+                &bundle,
+                &resources,
+                Err(PlayError::MissingGame),
+                |_| Some(java.clone()),
+                Some(&progress)
+            ),
+            Ok(Some(java))
+        );
+        assert_eq!(runs(), 2);
+    }
+
+    /// The Ely.by Play starts the client as the ordinary Play does: marked as Horizon's own game
+    /// from its folder, its command recorded for the holder, the session on its input. A lease
+    /// refusal (exit 78) reads as what the game printed, which says what to do.
+    #[cfg(unix)]
+    #[test]
+    fn the_client_starts_as_horizon_and_a_refusal_reads_as_printed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().canonicalize().unwrap();
+        let session = serde_json::json!({"accessToken": "fixture-session"});
+
+        let client = fake_client(&bundle, 0, "started");
+        let (prepared, _leases) =
+            launchable(local_command(&client, &bundle, None), &bundle).unwrap();
+        assert!(crate::refusals::runs_horizon_directly(&prepared));
+        assert_eq!(
+            run_client(local_command(&client, &bundle, None), &bundle, &session),
+            Ok(0)
+        );
+
+        let refusal = "/data/noelcraft-player is being cleaned up by the launcher. Wait for it to finish, then start Horizon again.";
+        let client = fake_client(&bundle, 78, &format!("Horizon: {refusal}"));
+        assert_eq!(
+            run_client(local_command(&client, &bundle, None), &bundle, &session),
+            Err(refusal.to_owned())
+        );
     }
 }

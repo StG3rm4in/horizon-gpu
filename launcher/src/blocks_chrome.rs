@@ -70,8 +70,15 @@ impl Launcher {
                             .child(how),
                     ),
             )
-            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 if this.closed_by_this_press(event) {
+                    return;
+                }
+                // Nobody plays: the chip is "Se connecter" and opens Ely.by's form; the menu of
+                // accounts (Microsoft's among them) is for once someone plays.
+                if !this.ely_ui.selected && this.accounts.selected().is_none() {
+                    this.sign_in_ely(window, cx);
+                    cx.notify();
                     return;
                 }
                 this.account_menu = !this.account_menu;

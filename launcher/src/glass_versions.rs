@@ -224,7 +224,13 @@ impl Launcher {
                                             .truncate()
                                             .child(name),
                                     )
-                                    .when(installed, |d| d.child(badge(Tone::Off, "Installed"))),
+                                    .when(installed, |d| {
+                                        d.child(if self.noelcraft_used() == Some(tag.as_str()) {
+                                            badge(Tone::Live, "In use")
+                                        } else {
+                                            badge(Tone::Off, "Installed")
+                                        })
+                                    }),
                             )
                             .child(
                                 ui::text(13., FontWeight::NORMAL, 0.6)
@@ -251,8 +257,12 @@ impl Launcher {
         }
     }
 
-    /// The action Versions offers for this build on the instance Play starts.
+    /// The action Versions offers for this build on the instance Play starts. Never for a
+    /// Noelcraft build, which the Ely.by Play uses instead ([`Self::offers_noelcraft_use`]).
     pub(super) fn use_version_action(&self, tag: &str) -> Option<(String, String)> {
+        if backend::is_channel_tag(tag) {
+            return None;
+        }
         let instance = self.selected_instance().filter(|i| i.java.is_none())?;
         let latest = horizon_launcher::nightly::latest_for(
             instance.channel,
@@ -275,6 +285,28 @@ impl Launcher {
             };
             (instance.id.clone(), tip)
         })
+    }
+
+    /// The Noelcraft version the Ely.by Play uses: the last one installed or chosen with Use
+    /// while it is installed, else the newest.
+    pub(crate) fn noelcraft_used(&self) -> Option<&str> {
+        backend::noelcraft_in_use(self.noelcraft_choice.as_deref(), &self.installed)
+    }
+
+    /// Whether Versions offers Use for Noelcraft build `tag`: it is installed and Play uses
+    /// another one.
+    pub(super) fn offers_noelcraft_use(&self, tag: &str) -> bool {
+        backend::is_channel_tag(tag)
+            && self.installed.iter().any(|t| t == tag)
+            && self.noelcraft_used() != Some(tag)
+    }
+
+    /// Makes Noelcraft build `tag` the one Play uses, kept across restarts.
+    pub(super) fn use_noelcraft(&mut self, tag: &str) {
+        match backend::choose_noelcraft(tag) {
+            Ok(()) => self.noelcraft_choice = Some(tag.to_owned()),
+            Err(e) => self.install_error = Some((tag.to_owned(), e)),
+        }
     }
 
     /// The names of the Horizon instances that play `tag`.
@@ -765,6 +797,17 @@ impl Launcher {
                         },
                     )),
                 );
+        }
+        if self.offers_noelcraft_use(tag) {
+            let chosen = tag.to_string();
+            d = d.child(
+                ui::quiet(SharedString::from(format!("use-{tag}")), tr("Use"), 36., &t)
+                    .tooltip(ui::tip(tr("Play this Noelcraft version from now on.")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.use_noelcraft(&chosen);
+                        cx.notify();
+                    })),
+            );
         }
         if let Some((id, tip)) = self.use_version_action(tag) {
             d = d.child(
