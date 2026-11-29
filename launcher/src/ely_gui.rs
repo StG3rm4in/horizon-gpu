@@ -40,11 +40,11 @@ impl Form {
 
 fn sign_in_error(error: &SignInError, retry: bool) -> Notice {
     match error {
-        SignInError::TotpRequired => "Ely.by demande un code à six chiffres. Ressaisissez votre mot de passe et entrez le code.",
-        SignInError::InvalidTotp => "Entrez un code Ely.by valide à six chiffres.",
-        SignInError::Rejected if retry => "Mot de passe ou code Ely.by incorrect.",
-        SignInError::Rejected => "Pseudo, adresse e-mail ou mot de passe Ely.by incorrect.",
-        SignInError::Unavailable => "Impossible de joindre Ely.by. Réessayez dans un instant.",
+        SignInError::TotpRequired => tr("Ely.by demande un code à six chiffres. Ressaisissez votre mot de passe et entrez le code."),
+        SignInError::InvalidTotp => tr("Entrez un code Ely.by valide à six chiffres."),
+        SignInError::Rejected if retry => tr("Mot de passe ou code Ely.by incorrect."),
+        SignInError::Rejected => tr("Pseudo, adresse e-mail ou mot de passe Ely.by incorrect."),
+        SignInError::Unavailable => tr("Impossible de joindre Ely.by. Réessayez dans un instant."),
         SignInError::CredentialStore(_) => STORE_ERROR,
     }
 }
@@ -59,9 +59,9 @@ enum Field {
 impl Field {
     fn label(self) -> &'static str {
         match self {
-            Self::Name => "Pseudo ou e-mail",
-            Self::Password => "Mot de passe",
-            Self::Code => "Code à six chiffres",
+            Self::Name => tr("Pseudo ou e-mail"),
+            Self::Password => tr("Mot de passe"),
+            Self::Code => tr("Code à six chiffres"),
         }
     }
 
@@ -188,13 +188,16 @@ impl ElyUi {
         let password = self.fields[Field::Password as usize].take();
         let code = self.fields[Field::Code as usize].take();
         if username.is_empty() || password.is_empty() {
-            self.form.error = Some("Entrez votre pseudo ou e-mail et votre mot de passe Ely.by.");
+            self.form.error = Some(tr(
+                "Entrez votre pseudo ou e-mail et votre mot de passe Ely.by.",
+            ));
             return;
         }
         let retry = self.form.needs_totp();
         if retry && (code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit())) {
-            self.form.error =
-                Some("Entrez le code Ely.by à six chiffres et ressaisissez votre mot de passe.");
+            self.form.error = Some(tr(
+                "Entrez le code Ely.by à six chiffres et ressaisissez votre mot de passe.",
+            ));
             return;
         }
         let attempt = self.form.challenge.take();
@@ -269,9 +272,9 @@ impl ElyUi {
             None if self.playing => {
                 self.playing = false;
                 self.installed_changed = true;
-                self.play_error = Some("Le lancement de Noelcraft a été interrompu.".into());
+                self.play_error = Some(tr("Le lancement de Noelcraft a été interrompu.").into());
             }
-            None => self.account_error = Some("L’opération Ely.by a été interrompue."),
+            None => self.account_error = Some(tr("L’opération Ely.by a été interrompue.")),
         }
         true
     }
@@ -355,7 +358,7 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
     // launcher report another version than the release's, it would hand over forever.
     if !plays_after_start() {
         let updated = backend::update_launcher(release, |done| {
-            set_step(progress, Some(("Mise à jour du launcher…", done)))
+            set_step(progress, Some((tr("Mise à jour du launcher…"), done)))
         });
         set_step(progress, None);
         match updated {
@@ -363,7 +366,10 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
             Ok(false) => {}
             Err(error) => set_notice(
                 progress,
-                format!("Mise à jour du launcher impossible, il reste tel quel.\n{error}"),
+                trf(
+                    "Mise à jour du launcher impossible, il reste tel quel.\n{error}",
+                    &[("error", &error)],
+                ),
             ),
         }
     }
@@ -371,7 +377,7 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
         newest.is_some_and(|tag| backend::compare_noelcraft(tag, &release.tag).is_ge());
     if !up_to_date {
         let installed = backend::install_noelcraft(release, |done| {
-            set_step(progress, Some(("Téléchargement de Noelcraft…", done)))
+            set_step(progress, Some((tr("Téléchargement de Noelcraft…"), done)))
         });
         set_step(progress, None);
         match installed {
@@ -383,7 +389,10 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
             // The server says whether the build here is still welcome.
             Err(error) if fallback => set_notice(
                 progress,
-                format!("Mise à jour de Noelcraft impossible, la version déjà installée est lancée.\n{error}"),
+                trf(
+                    "Mise à jour de Noelcraft impossible, la version déjà installée est lancée.\n{error}",
+                    &[("error", &error)],
+                ),
             ),
             Err(error) => return Err(error),
         }
@@ -407,7 +416,12 @@ pub(super) fn restart_after_update() -> Result<(), String> {
         .args(restart_arguments(env::args_os().skip(1)))
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Launcher mis à jour, mais impossible de le relancer : {e}"))
+        .map_err(|e| {
+            trf(
+                "Launcher mis à jour, mais impossible de le relancer : {error}",
+                &[("error", &e.to_string())],
+            )
+        })
 }
 
 fn play_bundle(progress: &SharedProgress) -> PlayResult {
@@ -417,11 +431,14 @@ fn play_bundle(progress: &SharedProgress) -> PlayResult {
         // over to the new one, which plays once started (`play_after_start`).
         Ok(true) => return PlayResult::Restart,
         Err(error) => {
-            return PlayResult::Error(format!("Mise à jour de Noelcraft impossible.\n{error}"))
+            return PlayResult::Error(trf(
+                "Mise à jour de Noelcraft impossible.\n{error}",
+                &[("error", &error)],
+            ))
         }
     }
     let Some(bundle) = play_folder() else {
-        return PlayResult::Error("Dossier de Noelcraft introuvable.".into());
+        return PlayResult::Error(tr("Dossier de Noelcraft introuvable.").into());
     };
     let server = match preset_server(&bundle).or_else(|_| {
         launcher_folder()
@@ -556,11 +573,11 @@ impl Launcher {
         let play = if self.ely_ui.playing {
             let status = match self.ely_ui.shown.step {
                 Some((step, percent)) => format!("{step} {percent} %"),
-                None => "Noelcraft en cours de lancement ou ouvert…".into(),
+                None => tr("Noelcraft en cours de lancement ou ouvert…").into(),
             };
             div().child(status).into_any_element()
         } else if self.ely_can_start() {
-            button("ely-play", "Jouer", Kind::Primary, &t)
+            button("ely-play", tr("Jouer"), Kind::Primary, &t)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.play();
                     cx.notify();
@@ -568,7 +585,7 @@ impl Launcher {
                 .into_any_element()
         } else {
             div()
-                .child("Une opération est en cours…")
+                .child(tr("Une opération est en cours…"))
                 .into_any_element()
         };
         div()
@@ -576,7 +593,7 @@ impl Launcher {
             .flex_col()
             .gap(px(12.))
             .p(px(20.))
-            .child("Noelcraft · Minecraft 26.3")
+            .child(tr("Noelcraft · Minecraft 26.3"))
             .child(self.ely_ui.profile.clone().unwrap_or_default())
             .child(div().flex().child(play))
             .children(
@@ -596,7 +613,7 @@ impl Launcher {
                 div().flex().child(
                     button(
                         "ely-open-prism",
-                        "Ouvrir Prism Launcher",
+                        tr("Ouvrir Prism Launcher"),
                         Kind::Secondary,
                         &t,
                     )
@@ -637,14 +654,14 @@ impl Launcher {
         if let Some(name) = self.ely_ui.profile.clone() {
             card = card.child(div().child(name));
             if self.ely_ui.selected {
-                card = card.child("Compte sélectionné pour Noelcraft");
+                card = card.child(tr("Compte sélectionné pour Noelcraft"));
             }
             if !busy {
                 let select = if self.ely_ui.selected {
                     Some(
                         button(
                             "ely-use-microsoft",
-                            "Revenir au compte Microsoft",
+                            tr("Revenir au compte Microsoft"),
                             Kind::Ghost,
                             &t,
                         )
@@ -657,20 +674,19 @@ impl Launcher {
                     )
                 } else if self.ely_can_start() {
                     Some(
-                        button("ely-select", "Jouer en tant que", Kind::Secondary, &t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                        button("ely-select", tr("Jouer en tant que"), Kind::Secondary, &t)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 if this.ely_can_start() && this.ely_ui.profile.is_some() {
                                     this.ely_ui.selected = true;
                                 }
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     )
                 } else {
                     None
                 };
                 card = card.children(select).child(
-                    button("ely-sign-out", "Se déconnecter", Kind::Ghost, &t).on_click(
+                    button("ely-sign-out", tr("Se déconnecter"), Kind::Ghost, &t).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             if this.ely_ui.pending.is_none() {
                                 this.ely_ui.start(|| Answer::SignedOut(ely::sign_out()));
@@ -687,32 +703,33 @@ impl Launcher {
             if self.ely_ui.form.needs_totp() {
                 card = card.child(self.ely_field(Field::Code, cx));
             }
-            card =
-                card.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .child(
-                            button("ely-submit", "Se connecter", Kind::Primary, &t).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.ely_ui.submit();
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(button("ely-cancel", "Annuler", Kind::Ghost, &t).on_click(
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        button("ely-submit", tr("Se connecter"), Kind::Primary, &t).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.ely_ui.close_form();
+                                this.ely_ui.submit();
                                 cx.notify();
                             }),
+                        ),
+                    )
+                    .child(
+                        button("ely-cancel", tr("Annuler"), Kind::Ghost, &t).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.ely_ui.close_form();
+                                cx.notify();
+                            },
                         )),
-                );
+                    ),
+            );
         } else if !busy {
             card = card.child(
                 button(
                     "ely-open-form",
-                    "Se connecter avec Ely.by",
+                    tr("Se connecter avec Ely.by"),
                     Kind::Secondary,
                     &t,
                 )
@@ -722,7 +739,7 @@ impl Launcher {
                 })),
             );
         }
-        card.children(busy.then(|| div().child("Opération Ely.by en cours…")))
+        card.children(busy.then(|| div().child(tr("Opération Ely.by en cours…"))))
             .children(
                 self.ely_ui
                     .form
