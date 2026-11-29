@@ -1367,6 +1367,13 @@ impl Game<'_> {
             return false;
         }
 
+        if equipment_slot == HEAD
+            && horizon_client::item_sync::equippable(stack, self.res.items())
+                .is_some_and(|e| e.slot == "head" && e.asset_id.is_some())
+        {
+            return false;
+        }
+
         let held = equipment_slot != HEAD;
         let off_hand = equipment_slot == OFFHAND;
         let mut owner = super::item_draw::owner_at(

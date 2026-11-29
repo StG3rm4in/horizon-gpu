@@ -59,7 +59,9 @@ the drawing through the shared draw boundary.
 For a living renderer, `draw.equipment(EquipmentSlot::MainHand, ItemDisplayContext::ThirdPersonRightHand)`
 draws the current mob's main-hand stack with that model display transform. Place the draw pose at the
 hand first. Use `OffHand` for the other stack or `Head` with `ItemDisplayContext::Head` at the head's
-attachment point. The call returns false when it submits no item geometry.
+attachment point for a non-armor head item. The call returns false when it submits no item geometry.
+Native renderers can override `EntityRenderer::submit_living` to draw items by physical arm and
+attach the mob's worn armor to their own bones.
 
 A later registration for a type replaces the earlier one, whichever mod made it, as in NeoForge. When
 resources load, a registration for a type the game does not know is logged with the type's id and left

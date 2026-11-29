@@ -385,9 +385,10 @@ pub trait BlockEntityDrawContext {
     /// Draws the current living renderer's item from `slot`, centred on the pose's
     /// origin as [`item`](Self::item) is, with the model transform for `display`.
     /// Use the hand or head pose of your model, as `ItemInHandLayer` and
-    /// `CustomHeadLayer` do. Only `MainHand`, `OffHand` and `Head` draw. False when the
-    /// slot is empty or another one, the item has no drawable model, or this context is
-    /// outside a registered living renderer's frame (for example, in a block entity submit).
+    /// `CustomHeadLayer` do. Only `MainHand`, `OffHand` and `Head` draw, and
+    /// `Head` skips helmets that belong to the armor layer. False for an empty or
+    /// unsupported slot, a stack with no drawable item model, or a context outside
+    /// a registered living renderer's frame (for example, a block entity submit).
     fn equipment(&mut self, slot: EquipmentSlot, display: ItemDisplayContext) -> bool {
         false
     }

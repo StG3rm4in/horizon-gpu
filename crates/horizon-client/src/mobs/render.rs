@@ -1413,7 +1413,33 @@ fn draw_normals(
     if poses.is_hidden(part) || p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
         return;
     }
-    let normals = normals.part(p);
+    draw_at(
+        part,
+        m,
+        normals.part(p),
+        poses,
+        uv,
+        scroll,
+        color,
+        light,
+        overlay,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_at(
+    part: &Part,
+    m: glam::Mat4,
+    normals: ModelNormals,
+    poses: &Poses,
+    uv: [f32; 4],
+    scroll: f32,
+    color: u32,
+    light: u32,
+    overlay: u32,
+    out: &mut Vec<Vertex>,
+) {
     // `skips` is a name lookup: ask once per part, not once per polygon. A part
     // hidden this way still draws its children, so only the polygons are gated.
     if !poses.skips(part) {
@@ -1447,6 +1473,35 @@ fn draw_normals(
         draw_normals(c, m, normals, poses, uv, scroll, color, light, overlay, out);
     }
 }
+/// Draws an armor subtree at a supplied bone pivot. Descendants, such as a
+/// helmet's hat, keep the offsets baked into the model.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_armor_bone(
+    model: &Part,
+    name: &str,
+    bone: glam::Mat4,
+    uv: [f32; 4],
+    color: u32,
+    light: u32,
+    overlay: u32,
+    out: &mut Vec<Vertex>,
+) {
+    if let Some(part) = find_part(model, name) {
+        draw_at(
+            part,
+            bone,
+            ModelNormals::new(bone),
+            &Poses::default(),
+            uv,
+            0.0,
+            color,
+            light,
+            overlay,
+            out,
+        );
+    }
+}
+
 /// A part's matrix under `base` for its pose (`ModelPart.translateAndRotate`
 /// and its scale), as `draw` and the GPU path (`super::skin`) both use it.
 pub(super) fn posed(base: glam::Mat4, p: [f32; 9]) -> glam::Mat4 {

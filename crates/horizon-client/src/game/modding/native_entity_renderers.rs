@@ -23,7 +23,10 @@ use horizon_client::{
     mobs::{Mob, MobType},
     projectiles::ThrownType,
 };
-use mod_api::{BlockEntityDrawContext, EntityRenderState, EntityRenderer};
+use mod_api::{
+    BlockEntityDrawContext, EntityRenderState, EntityRenderer, EquipmentArm, EquipmentSlot,
+    HumanoidPart, LivingEntityDrawContext,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
@@ -135,6 +138,92 @@ pub(in crate::game) fn living_renderer(mob: &Mob) -> Option<Arc<Resolved<dyn Ent
     table.as_ref()?.living(mob).cloned()
 }
 
+struct NativeLivingDraw<'a, 'res> {
+    game: &'a Game<'res>,
+    surface: &'a mut BlockEntityDraw,
+    mob: &'a Mob,
+}
+
+impl LivingEntityDrawContext for NativeLivingDraw<'_, '_> {
+    fn with_draw(
+        &mut self,
+        submit: &mut dyn FnMut(&mut dyn BlockEntityDrawContext) -> Result<(), String>,
+    ) -> Result<(), String> {
+        submit(&mut GameBlockEntityDrawContext {
+            game: self.game,
+            surface: self.surface,
+            mob: Some(self.mob),
+        })
+    }
+
+    fn item_in_arm(&mut self, arm: EquipmentArm) -> bool {
+        use horizon_assets::item_model::DisplayContext;
+
+        let (left, display) = match arm {
+            EquipmentArm::Left => (true, DisplayContext::ThirdPersonLeftHand),
+            EquipmentArm::Right => (false, DisplayContext::ThirdPersonRightHand),
+        };
+        let slot = if left == self.mob.main_arm_left() {
+            EquipmentSlot::MainHand
+        } else {
+            EquipmentSlot::OffHand
+        };
+        self.game
+            .native_draw_equipment(self.surface, self.mob, slot, display)
+    }
+
+    fn worn_armor(&mut self, bone: &dyn Fn(HumanoidPart) -> Option<[[f32; 4]; 4]>) -> bool {
+        use horizon_client::mobs::render::{FULL_BRIGHT, draw_armor_bone};
+        use horizon_items::equipment::ARMOR;
+        use mod_api::HumanoidPart::{Body, Head, LeftArm, LeftLeg, RightArm, RightLeg};
+
+        const PARTS: [HumanoidPart; 6] = [Head, Body, RightArm, LeftArm, RightLeg, LeftLeg];
+        const SLOT_BONES: [&[usize]; 4] = [&[0], &[1, 2, 3], &[1, 4, 5], &[4, 5]];
+
+        let worn = ARMOR.map(|slot| {
+            self.mob
+                .extra
+                .slot_stack(slot)
+                .filter(|s| s.count > 0 && &*s.item != "minecraft:air")
+                .map(|s| (&*s.item, Some(s)))
+        });
+        if worn.iter().all(Option::is_none) {
+            return false;
+        }
+
+        // The renderer supplies pivots in its current pose. The cached slot
+        // models supply the inflated cubes, UVs and child offsets.
+        let base = self.surface.pose();
+        let poses = PARTS.map(|part| bone(part).map(|m| base * Mat4::from_cols_array_2d(&m)));
+        let light = self.surface.light();
+        let out = self.surface.vertices_mut();
+        let start = out.len();
+        let enchanted = horizon_client::mobs::gear::ARMOR
+            .map(|slot| horizon_client::mobs::gear::enchanted(self.mob, slot));
+        self.game.visit_armor_layers(
+            worn,
+            enchanted,
+            |slot, model, uv, color, overlay, emissive| {
+                for &index in SLOT_BONES[slot] {
+                    if let Some(pose) = poses[index] {
+                        draw_armor_bone(
+                            model,
+                            PARTS[index].model_name(),
+                            pose,
+                            uv,
+                            color,
+                            if emissive { FULL_BRIGHT } else { light },
+                            overlay,
+                            out,
+                        );
+                    }
+                }
+            },
+        );
+        out.len() > start
+    }
+}
+
 impl Game<'_> {
     /// Resolves the registered renderers against the entity types of the resources now loaded, then
     /// asks for the living renderers' layers: at the first load and on every reload after it. A
@@ -182,8 +271,19 @@ impl Game<'_> {
             pose,
             light,
             out,
-            mob,
-            |draw| resolved.inner.submit(entity, draw),
+            |surface| match mob {
+                Some(mob) => resolved.inner.submit_living(
+                    entity,
+                    &mut NativeLivingDraw {
+                        game: self,
+                        surface,
+                        mob,
+                    },
+                ),
+                None => resolved
+                    .inner
+                    .submit(entity, &mut GameBlockEntityDrawContext::new(self, surface)),
+            },
         )
     }
 
@@ -201,8 +301,7 @@ impl Game<'_> {
         pose: Mat4,
         light: u32,
         out: &mut Vec<Vertex>,
-        mob: Option<&Mob>,
-        submit: impl FnOnce(&mut dyn BlockEntityDrawContext) -> Result<(), String>,
+        submit: impl FnOnce(&mut BlockEntityDraw) -> Result<(), String>,
     ) -> bool {
         if failed.load(Ordering::Relaxed) {
             return false;
@@ -218,14 +317,9 @@ impl Game<'_> {
             std::mem::take(out),
         )
         .animated(self.animation_time());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            submit(&mut GameBlockEntityDrawContext {
-                game: self,
-                surface: &mut surface,
-                mob,
-            })
-        }))
-        .unwrap_or_else(|_| Err("it panicked".into()));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit(&mut surface)))
+                .unwrap_or_else(|_| Err("it panicked".into()));
         *out = surface.into_vertices();
         let Err(error) = result else {
             return true;
