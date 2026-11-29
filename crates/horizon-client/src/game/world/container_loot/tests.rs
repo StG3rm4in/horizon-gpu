@@ -72,6 +72,24 @@ fn with_game(test: impl FnOnce(&mut Game<'_>)) {
             .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
         let table = |item: &str, count: i32, bonus: i32| serde_json::json!({"pools":[{"rolls":1,"bonus_rolls":bonus,"entries":[{"type":"minecraft:item","name":item,"modifier":{"type":"minecraft:set_count","count":count}}]}]});
         let files = [
+            (
+                "loot_table/test:explorer".into(),
+                vec![serde_json::to_vec(&serde_json::json!({
+                    "pools": [{
+                        "rolls": 1,
+                        "entries": [{
+                            "type": "minecraft:item",
+                            "name": "minecraft:map",
+                            "modifier": {
+                                "type": "minecraft:exploration_map",
+                                "destination": "#minecraft:on_ocean_monument_maps",
+                                "decoration": "minecraft:monument",
+                                "skip_existing_chunks": false
+                            }
+                        }]
+                    }]
+                })).unwrap()],
+            ),
             ("loot_table/test:sequence_position".into(), vec![serde_json::to_vec(&serde_json::json!({"random_sequence":"test:seq","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]})).unwrap()]),
             ("loot_table/test:first_access".into(), vec![serde_json::to_vec(&table("minecraft:diamond",1,1)).unwrap()]),
             ("loot_table/test:left".into(), vec![serde_json::to_vec(&table("minecraft:diamond",1,0)).unwrap()]),
@@ -185,6 +203,85 @@ fn player_open_uses_admitted_guest_luck_and_entity() {
         open(g, pos, 0.0);
         consumed(g, pos);
         assert_eq!(count(g, pos, "minecraft:emerald"), 1);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn exploration_map_keeps_the_chest_origin_after_hopper_transfer_and_item_save() {
+    use horizon_client::{
+        structure_blocks,
+        vanillagen::{TerrainResources, VanillaTerrain},
+    };
+    use horizon_items::item_nbt::{item_from_nbt, item_to_nbt_with_items};
+
+    if in_child("exploration_map_keeps_the_chest_origin_after_hopper_transfer_and_item_save") {
+        return;
+    }
+    with_game(|game| {
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let terrain = VanillaTerrain::new(
+            TerrainResources {
+                dir: &root.join("worldgen"),
+                data: Some(&game.pack.data_changes),
+                registry: game.pack.assets.registry,
+                biomes: &game.res.core.biomes,
+                item_data: &game.res.core.item_data,
+            },
+            42,
+        )
+        .unwrap();
+        game.end.set_locator(Some(Arc::new(terrain)));
+
+        place(game, POS, "test:explorer", 37);
+        open(game, POS, 0.0);
+        let opened = game
+            .world
+            .block_entities
+            .get(&POS)
+            .unwrap()
+            .slots()
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .clone();
+        let target = opened
+            .data()
+            .unwrap()
+            .other("minecraft:map_decorations")
+            .unwrap();
+
+        let hopper = (8, 63, 8);
+        assert!(game.run_command("setblock 8 63 8 minecraft:hopper"));
+        assert!(game.run_command("setblock 8 64 8 minecraft:air replace"));
+        place(game, POS, "test:explorer", 37);
+        game.hopper_try_move_items(hopper);
+        consumed(game, POS);
+        let moved = game
+            .world
+            .block_entities
+            .get(&hopper)
+            .unwrap()
+            .slots()
+            .iter()
+            .flatten()
+            .next()
+            .unwrap();
+        assert!(structure_blocks::has_pending_map(moved));
+
+        let saved = item_to_nbt_with_items(moved, game.items());
+        let reloaded = item_from_nbt(&saved).unwrap();
+        assert!(structure_blocks::has_pending_map(&reloaded));
+        game.as_guest(12, |game| {
+            game.player.as_mut().unwrap().position = Vec3::new(40_000.0, 64.0, 40_000.0);
+            game.inventory[0] = Some(reloaded);
+            game.tick_maps();
+            let data = game.inventory[0].as_ref().unwrap().data().unwrap();
+            assert_eq!(data.other("minecraft:map_decorations"), Some(target));
+            assert!(data.map_id.is_some());
+        })
+        .unwrap();
     });
 }
 

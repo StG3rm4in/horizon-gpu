@@ -886,6 +886,47 @@ fn decoration_rotation(nether: bool, game_time: i64, y_rot: f64) -> u8 {
         ((adjusted * 16.0 / 360.0) as i32 & 15) as u8
     }
 }
+const PENDING_MAP_ORIGIN: &str = "horizon:pending_map_origin";
+const CUSTOM_DATA: &str = "minecraft:custom_data";
+
+/// Keep the loot context with the pending item through inventory moves and item saves.
+pub(super) fn set_pending_map_origin(item: &mut ItemStack, dimension: &str, pos: [i32; 3]) {
+    if !horizon_client::structure_blocks::has_pending_map(item) {
+        return;
+    }
+    let origin = Tag::compound([
+        ("dimension", Tag::String(dimension.into())),
+        ("pos", Tag::IntArray(pos.to_vec())),
+    ]);
+    let data = item.data_mut();
+    if let Some((_, custom)) = data.other.iter_mut().find(|(key, _)| key == CUSTOM_DATA) {
+        if let Tag::Compound(fields) = custom {
+            fields.insert(PENDING_MAP_ORIGIN.into(), origin);
+        }
+    } else {
+        data.other.push((
+            CUSTOM_DATA.into(),
+            Tag::compound([(PENDING_MAP_ORIGIN, origin)]),
+        ));
+    }
+}
+
+fn take_pending_map_origin(item: &mut ItemStack) -> Option<(String, [i32; 3])> {
+    let data = item.data_mut();
+    let i = data.other.iter().position(|(key, _)| key == CUSTOM_DATA)?;
+    let Tag::Compound(fields) = &mut data.other[i].1 else {
+        return None;
+    };
+    let origin = fields.remove(&PENDING_MAP_ORIGIN.into())?;
+    if fields.is_empty() {
+        data.other.remove(i);
+    }
+    let Tag::String(dimension) = origin.get("dimension")? else {
+        return None;
+    };
+    Some((dimension.to_string_lossy(), block_pos(origin.get("pos"))?))
+}
+
 impl Game<'_> {
     fn dimension_id(&self) -> &'static str {
         self.dim.id()
@@ -1019,7 +1060,11 @@ impl Game<'_> {
         let Some(map) = horizon_client::structure_blocks::take_pending_map(item) else {
             return true;
         };
-        self.materialize_exploration_map(item, &map, origin)
+        if let Some((dimension, pos)) = take_pending_map_origin(item) {
+            self.materialize_exploration_map_at(item, &map, &dimension, pos)
+        } else {
+            self.materialize_exploration_map(item, &map, origin)
+        }
     }
     /// The existing exploration-map materialization, shared with command modifiers.
     pub(super) fn materialize_exploration_map(
@@ -1028,27 +1073,37 @@ impl Game<'_> {
         map: &horizon_world::loot::ExplorationMap,
         origin: [f64; 3],
     ) -> bool {
+        self.materialize_exploration_map_at(
+            item,
+            map,
+            self.dimension_id(),
+            origin.map(|v| v.floor() as i32),
+        )
+    }
+
+    fn materialize_exploration_map_at(
+        &mut self,
+        item: &mut ItemStack,
+        map: &horizon_world::loot::ExplorationMap,
+        dimension: &str,
+        from: [i32; 3],
+    ) -> bool {
         let names = self.structure_tag(&map.destination);
-        let from = origin.map(|v| v.floor() as i32);
-        let found = self
-            .end
-            .locator()
-            .filter(|_| !names.is_empty())
-            .and_then(|t| {
-                t.locate_for_map(&names, from, map.search_radius, map.skip_existing_chunks)
-            });
-        let Some((_, at)) = found else {
+        if names.is_empty() {
+            return false;
+        }
+        let Some((terrain, zoom)) = self.exploration_map_terrain(dimension) else {
             return false;
         };
-        let mut data = MapData::fresh(
-            f64::from(at[0]),
-            f64::from(at[2]),
-            map.zoom,
-            self.dimension_id(),
-        );
+        let Some((_, at)) =
+            terrain.locate_for_map(&names, from, map.search_radius, map.skip_existing_chunks)
+        else {
+            return false;
+        };
+        let mut data = MapData::fresh(f64::from(at[0]), f64::from(at[2]), map.zoom, dimension);
         data.unlimited = true;
         let id = self.new_map_id(data);
-        self.render_biome_preview(id);
+        self.render_biome_preview_in(id, dimension, &terrain, zoom);
         let d = item.data_mut();
         d.map_id = Some(id);
         d.other.retain(|(k, _)| k != "minecraft:map_decorations");
@@ -1094,7 +1149,16 @@ impl Game<'_> {
             return;
         };
         let dim = self.dimension_id();
-        let zoom = self.streaming.biome_zoom;
+        self.render_biome_preview_in(id, dim, &terrain, self.streaming.biome_zoom);
+    }
+
+    fn render_biome_preview_in(
+        &mut self,
+        id: i32,
+        dim: &str,
+        terrain: &horizon_client::vanillagen::VanillaTerrain,
+        zoom: horizon_core::biome::BiomeZoom,
+    ) {
         let watery_biomes: std::collections::HashSet<String> = self
             .tag_entries("worldgen/biome", "minecraft:water_on_map_outlines")
             .into_iter()
@@ -1350,8 +1414,8 @@ impl Game<'_> {
         let Some(p) = self.player.as_ref().map(|p| p.position) else {
             return;
         };
-        // A generated exploration map that reached the inventory unsearched
-        // (moved out of its chest by a hopper): searched from here.
+        // A hopper can deliver an unsearched map. Its saved loot context
+        // still controls the search after it moves into a player's inventory.
         for i in 0..self.inventory.len() {
             if self.inventory[i]
                 .as_ref()
