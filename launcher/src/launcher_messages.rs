@@ -4,6 +4,15 @@ use super::*;
 impl Launcher {
     pub(crate) fn drain(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
         let mut changed = self.ely_ui.poll();
+        if std::mem::take(&mut self.ely_ui.restart) {
+            match ely_gui::restart_after_update() {
+                Ok(()) => {
+                    crate::shut_down(cx);
+                    return;
+                }
+                Err(error) => self.ely_ui.play_error = Some(error),
+            }
+        }
         // A game said which shader API it serves: the packs judged by the launcher's own line
         // while it was asked are judged again.
         let answers = horizon_launcher::game_shader_api::answers();

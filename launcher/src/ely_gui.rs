@@ -70,10 +70,31 @@ impl Field {
     }
 }
 
+/// The argument the restart after a launcher update carries: play as soon as the window is up.
+pub(super) const PLAY_ELY: &str = "--play-ely";
+
+/// Whether this process was started with [`PLAY_ELY`], read once from the arguments before the
+/// CLI parser sees them (which would refuse it as an unknown subcommand).
+static PLAY_AFTER_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records [`PLAY_ELY`] from the arguments after the program name.
+pub(super) fn note_play_flag(args: impl Iterator<Item = std::ffi::OsString>) {
+    if args.into_iter().any(|a| a == PLAY_ELY) {
+        PLAY_AFTER_START.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether to play as soon as the window is up.
+pub(super) fn plays_after_start() -> bool {
+    PLAY_AFTER_START.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 enum PlayResult {
     Done,
     Error(String),
     MissingGame(Option<PathBuf>),
+    /// A newer launcher replaced this one: restart into it and play from there.
+    Restart,
 }
 
 enum Answer {
@@ -93,8 +114,10 @@ pub(super) struct ElyUi {
     pub(super) selected: bool,
     pub(super) playing: bool,
     account_error: Option<Notice>,
-    play_error: Option<String>,
+    pub(super) play_error: Option<String>,
     prism: Option<PathBuf>,
+    /// A launcher update replaced this binary: `Launcher::drain` restarts into it and plays.
+    pub(super) restart: bool,
 }
 
 impl ElyUi {
@@ -115,6 +138,7 @@ impl ElyUi {
             account_error: None,
             play_error: None,
             prism: None,
+            restart: false,
         };
         state.start(|| Answer::Status(ely::status()));
         state
@@ -215,6 +239,8 @@ impl ElyUi {
                         self.play_error = Some(MISSING_GAME.into());
                         self.prism = prism;
                     }
+                    // A new launcher is in place: the window quits and the new one plays.
+                    PlayResult::Restart => self.restart = true,
                 }
             }
             None if self.playing => {
@@ -249,10 +275,12 @@ fn play_folder() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Brings the client up to date before it plays: the signed catalogue's newest release, installed
-/// when it is newer than the newest one here. Offline, or with no newer release, the newest
-/// installed build plays as it is; a failed install keeps the old one and says why.
-fn bring_up_to_date() -> Result<(), String> {
+/// Brings the client and the launcher up to date before playing: the signed catalogue's newest
+/// release, installed when it is newer than the newest one here, and the launcher it publishes
+/// when that is newer than this one. Offline, or with no newer release, the newest installed
+/// build plays as it is; a failed install keeps the old one and says why. `Ok(true)` means a new
+/// launcher took this one's place, so the window has to restart before the game starts.
+fn bring_up_to_date() -> Result<bool, String> {
     let newest_installed = backend::installed()
         .into_iter()
         .find(|tag| backend::is_channel_tag(tag));
@@ -260,29 +288,48 @@ fn bring_up_to_date() -> Result<(), String> {
         Ok(releases) => releases,
         Err(error) => {
             return match newest_installed {
-                Some(_) => Ok(()),
+                Some(_) => Ok(false),
                 None => Err(error),
             }
         }
     };
     let Some(release) = releases.iter().find(|r| r.asset.is_some()) else {
-        return Ok(());
+        return Ok(false);
     };
+    // The launcher first: a newer game build can then start under the new launcher at once.
+    let launcher = backend::update_launcher(release, |_| {})?;
     let up_to_date = newest_installed
         .as_deref()
         .is_some_and(|installed| backend::compare_versions(installed, &release.tag).is_ge());
-    if up_to_date {
-        return Ok(());
+    if !up_to_date {
+        backend::install_noelcraft(release, |_| {})?;
     }
-    backend::install_noelcraft(release, |_| {})
+    Ok(launcher)
+}
+
+/// A launcher update took this binary's place: this process quits (its own file is already gone)
+/// and the new launcher starts with `--play-ely`, which plays as soon as its window is up.
+pub(super) fn restart_after_update() -> Result<(), String> {
+    std::process::Command::new(backend::update_target())
+        .args(std::env::args_os().skip(1))
+        .arg(PLAY_ELY)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Launcher mis a jour, mais impossible de le relancer : {e}"))
 }
 
 fn play_bundle() -> PlayResult {
-    if let Err(error) = bring_up_to_date() {
-        return PlayResult::Error(format!(
-            "Mise a jour de Noelcraft impossible.
+    match bring_up_to_date() {
+        Ok(false) => {}
+        // A launcher replaced itself on disk: this process still runs the old code, so it hands
+        // over to the new one, which plays once started (`pending_play`).
+        Ok(true) => return PlayResult::Restart,
+        Err(error) => {
+            return PlayResult::Error(format!(
+                "Mise a jour de Noelcraft impossible.
 {error}"
-        ));
+            ))
+        }
     }
     let bundle = play_folder();
     if !bundle.is_dir() {

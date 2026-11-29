@@ -268,6 +268,9 @@ struct QueuedInstall {
 struct Launcher {
     theme: Theme,
     page: Page,
+    /// Started by a launcher that updated itself and handed over: play Noelcraft once the
+    /// window is up (`--play-ely`).
+    play_after_start: bool,
     /// The page under the glass Settings dialog: the last one shown before it opened.
     behind: Page,
     /// How many times the page changed, for the page transition.

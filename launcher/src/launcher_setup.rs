@@ -82,6 +82,7 @@ impl Launcher {
         let mut this = Self {
             theme: crate::theme::from_settings(&settings, window.appearance()),
             page: Page::from_env(),
+            play_after_start: ely_gui::plays_after_start(),
             behind: Page::Play,
             switches: 0,
             content_scroll: Scrollbar::default(),

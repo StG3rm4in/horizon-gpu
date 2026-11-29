@@ -46,6 +46,9 @@ pub struct Release {
     /// When it was published, `HH:MM` UTC (empty if GitHub didn't say).
     pub time: String,
     pub asset: Option<(String, u64)>,
+    /// The launcher archive of the same release, where the channel publishes one beside the game
+    /// (Noelcraft only): it replaces the running launcher before the game starts.
+    pub launcher: Option<(String, u64)>,
     /// Listed and installed by hand, never as an update: a GitHub pre-release of the old Alpha
     /// channel (v0.2.1 on), or a Nightly older than the current one.
     pub prerelease: bool,
@@ -718,6 +721,7 @@ pub(crate) fn parse_releases(
                 .unwrap_or_default()
                 .into(),
             asset: found,
+            launcher: None,
             prerelease: r["prerelease"].as_bool().unwrap_or(false),
             nightly: None,
         });
@@ -740,6 +744,12 @@ pub fn releases() -> Result<Vec<Release>, String> {
 /// The Noelcraft releases this launcher may install, newest first (signed catalogue).
 pub fn noelcraft_releases() -> Result<Vec<Release>, String> {
     noelcraft_channel::releases()
+}
+
+/// Replaces this launcher with the one `release` publishes (signed, staged like a GitHub
+/// launcher update). `Ok(true)` when a new launcher is in place and the window has to restart.
+pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool, String> {
+    noelcraft_channel::update_launcher(release, progress)
 }
 
 /// Installs Noelcraft release `release` as its own version (`noelcraft-vX.Y.Z`).
@@ -4107,6 +4117,31 @@ pub(crate) fn new_stage_folder(work: &Path) -> Result<PathBuf, String> {
     Ok(stage)
 }
 
+/// Downloads a channel launcher archive into `stage` and unpacks the launcher binary inside it, the
+/// way [`fill_stage`] does for a GitHub launcher release: the same `download.zip`, `unpacked/`
+/// layout, so [`place_checked`] checks and places it unchanged. `sha256` is the channel's signed
+/// digest of the archive.
+pub(crate) fn stage_channel_launcher(
+    stage: &Path,
+    tag: &str,
+    url: &str,
+    size: u64,
+    sha256: &str,
+    progress: &impl Fn(f32),
+) -> Result<Staged, String> {
+    let archive = stage.join("download.zip");
+    download(url, size, sha256, &archive, progress)?;
+    let unpacked = stage.join(UNPACKED);
+    unpack(&archive, url, &unpacked)?;
+    let binary =
+        find_file(&unpacked, LAUNCHER_BINARY).ok_or("The download has no launcher binary.")?;
+    Ok(Staged {
+        tag: tag.to_owned(),
+        payload: binary,
+        sha256: sha256.to_owned(),
+    })
+}
+
 /// The stage folder directly under `work` that holds `payload`. None for a path anywhere else,
 /// which is not an update a launcher staged, and which nothing may delete or install.
 pub fn stage_folder(work: &Path, payload: &Path) -> Option<PathBuf> {
@@ -6195,6 +6230,7 @@ pub fn {f}("
             date: String::new(),
             time: String::new(),
             asset: Some(("u".into(), 1)),
+            launcher: None,
             prerelease: false,
             nightly: None,
         };
@@ -6215,6 +6251,7 @@ pub fn {f}("
             date: String::new(),
             time: String::new(),
             asset: Some(("u".into(), 1)),
+            launcher: None,
             prerelease: false,
             nightly: Some("nightly".into()),
         };
@@ -6270,6 +6307,7 @@ pub fn {f}("
             date: String::new(),
             time: String::new(),
             asset: Some(("u".into(), 1)),
+            launcher: None,
             prerelease: false,
             nightly: None,
         };
@@ -6704,6 +6742,7 @@ pub fn {f}("
             date: String::new(),
             time: String::new(),
             asset: Some(("u".into(), 1)),
+            launcher: None,
             prerelease: false,
             nightly: None,
         };
@@ -7159,6 +7198,7 @@ pub fn {f}("
             date: String::new(),
             time: String::new(),
             asset: Some(("u".into(), 1)),
+            launcher: None,
             prerelease: false,
             nightly: None,
         };
@@ -8060,6 +8100,7 @@ pub fn {f}("
                 date: String::new(),
                 time: String::new(),
                 asset: Some(("fixture".into(), 1)),
+                launcher: None,
                 prerelease: false,
                 nightly: None,
             };

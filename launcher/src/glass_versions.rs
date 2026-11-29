@@ -435,11 +435,10 @@ impl Launcher {
                 &|tag| {
                     !native_mods::is_native(tag)
                         && !build_import::is_imported(tag)
+                        && !backend::is_channel_tag(tag)
                         && !listed.contains(&tag)
                 },
-                Some(tr(
-                    "Not in Horizon's version list right now. You can still play or remove them.",
-                )),
+                None,
                 on_disk,
                 cx,
             ));
@@ -478,17 +477,14 @@ impl Launcher {
                 return page.child(state_card(said, true, cx));
             }
             Load::Ready(r) if r.is_empty() => {
-                // With Noelcraft builds below, the empty Horizon list is only worth a line.
-                return page.child(match has_noelcraft {
-                    true => ui::text(13., FontWeight::NORMAL, ink::QUIET)
-                        .mb(px(16.))
-                        .child(tr("Horizon's version list came back empty.")),
-                    false => state_card(
+                return match has_noelcraft {
+                    true => page,
+                    false => page.child(state_card(
                         tr("Horizon's version list came back empty.").into(),
                         true,
                         cx,
-                    ),
-                });
+                    )),
+                };
             }
             Load::Ready(r) => r,
         };
@@ -1117,6 +1113,7 @@ mod tests {
             date: "2026-11-07".into(),
             time: "14:32".into(),
             asset: None,
+            launcher: None,
             prerelease: true,
             nightly: Some("nightly".into()),
         };

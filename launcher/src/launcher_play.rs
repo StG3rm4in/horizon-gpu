@@ -813,6 +813,7 @@ mod tests {
             date: String::new(),
             time: String::new(),
             asset: Some(("fixture".into(), 1)),
+            launcher: None,
             prerelease: false,
             nightly: None,
         };

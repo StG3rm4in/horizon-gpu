@@ -53,6 +53,9 @@ pub(super) fn add_fonts(cx: &mut App) {
 }
 
 fn run_launcher() {
+    // Taken out of the arguments before anything parses them: a restart after a launcher update
+    // carries it, and no command line knows it.
+    crate::ely_gui::note_play_flag(std::env::args_os().skip(1));
     // First, before any other thread reads the environment.
     horizon_launcher::update_handoff::take_min_restarted_env();
     horizon_platform::mod_package::holder::retain_capability();

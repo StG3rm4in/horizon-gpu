@@ -3202,6 +3202,7 @@ mod tests {
                 date: String::new(),
                 time: String::new(),
                 asset: Some((url, archive.len() as u64)),
+                launcher: None,
                 prerelease: false,
                 nightly: None,
             };

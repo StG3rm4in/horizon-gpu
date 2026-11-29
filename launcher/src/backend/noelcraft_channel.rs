@@ -49,6 +49,21 @@ fn platform() -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The launcher archive of this platform, published beside the game in each release: the whole
+/// launcher, which replaces this one in place (the game ZIP's own copy is not needed for that).
+fn launcher_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("horizon-launcher-windows-x64.zip"),
+        ("linux", "x86_64") => Some("horizon-launcher-linux-x86_64.tar.gz"),
+        _ => None,
+    }
+}
+
+/// A release's launcher archive, once the catalogue found one.
+pub fn launcher_of(release: &Release) -> Option<(String, u64)> {
+    release.launcher.clone()
+}
+
 fn keys() -> Result<Vec<PublicKey>, String> {
     let keys = parse_keys(option_env!("NOELCRAFT_RELEASE_PUBLIC_KEY").unwrap_or(""))?;
     if keys.is_empty() {
@@ -142,14 +157,19 @@ pub fn releases() -> Result<Vec<Release>, String> {
         if published_tag(&channel_tag).is_none() {
             continue;
         }
-        let found = r["assets"].as_array().into_iter().flatten().find_map(|a| {
-            let name = a["name"].as_str()?;
-            (name == asset).then(|| {
-                Some((
-                    format!("{ORIGIN}/download/{tag}/{asset}"),
-                    a["size"].as_u64()?,
-                ))
-            })?
+        let sizes: std::collections::HashMap<&str, u64> = r["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| Some((a["name"].as_str()?, a["size"].as_u64()?)))
+            .collect();
+        let found = sizes
+            .get(asset)
+            .map(|size| (format!("{ORIGIN}/download/{tag}/{asset}"), *size));
+        let launcher = launcher_asset().and_then(|name| {
+            sizes
+                .get(name)
+                .map(|size| (format!("{ORIGIN}/download/{tag}/{name}"), *size))
         });
         out.push(Release {
             tag: channel_tag,
@@ -167,6 +187,7 @@ pub fn releases() -> Result<Vec<Release>, String> {
                 .unwrap_or_default()
                 .into(),
             asset: found,
+            launcher,
             prerelease: false,
             nightly: None,
         });
@@ -303,6 +324,54 @@ fn safe_component(part: &str) -> bool {
         .strip_prefix("COM")
         .or_else(|| stem.strip_prefix("LPT"))
         .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+}
+
+/// Replaces this launcher with the one `release` publishes, through the launcher's own staged
+/// update (signed SHA-256 checked again just before the file goes in). The running window keeps
+/// working; a restart starts the new one. No newer launcher in the release, or a launcher that
+/// may not replace itself (a development build, `HORIZON_LAUNCHER_NO_SELF_UPDATE`), does nothing.
+///
+/// `Ok(true)` means a new launcher is now in place.
+pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool, String> {
+    if !super::self_update_allowed() || super::cannot_replace_itself() {
+        return Ok(false);
+    }
+    let Some((url, size)) = launcher_of(release) else {
+        return Ok(false);
+    };
+    let published = published_tag(&release.tag)
+        .ok_or_else(|| format!("{} is not a Noelcraft version.", release.tag))?;
+    let asset = launcher_asset().ok_or("Noelcraft has no launcher for this system.")?;
+    // The launcher in place, when it reports a version (a release build does; a development one
+    // often doesn't, and is then left alone by `self_update_allowed` above). A channel release
+    // carries its launcher under the same version: when the one in place is already that version
+    // or newer, there is nothing to download.
+    if let Some(in_place) = super::installed_launcher_version(&super::update_target()) {
+        if super::compare_launcher_versions(&in_place, &release.tag).is_ge() {
+            return Ok(false);
+        }
+    }
+    let expected = {
+        let agent = agent();
+        signed(&agent, published, asset, &keys()?)?
+    };
+    let work = super::update_work_dir();
+    let stage = super::new_stage_folder(&work)?;
+    let staged =
+        super::stage_channel_launcher(&stage, &release.tag, &url, size, &expected, &progress);
+    let staged = match staged {
+        Ok(staged) => staged,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+    let placed = super::lock_update(&super::update_lock_file(&super::update_target()))
+        .and_then(|_lock| super::place_checked(&work, &staged, super::place_staged));
+    super::remove_stage(&work, &staged.payload);
+    placed?;
+    progress(1.0);
+    Ok(true)
 }
 
 /// The game folder of a Noelcraft version: the launcher keeps it beside the version's own files.
