@@ -331,6 +331,20 @@ player's play packets by id and direction, for the whole server;
 `player.take_packet_counts(host)` returns one player's counts since the last call
 and clears them. Both switches return `false` on a client.
 
+## Batched block and sky light
+
+`host.read_light(dimension, &[[x, y, z], ...])` on a `ServerHost` reads up to
+65,536 positions of the level being ticked. The result follows input order and
+contains `Some((block_light, sky_light))` for each loaded position inside build
+height, or `None` for an unavailable position. Both layers range from 0 to 15.
+The sky value is the stored value before time and weather darkening. The call
+loads no chunks and reads the light already stored when it runs. A client,
+another dimension, or an oversized batch gets `Err` for the whole call.
+
+For a surface edit, use `read_columns` to find the candidate cells and
+`read_light` to check them in one batch. Snow formation checks block light
+below 10 at the cell where the layer would go.
+
 ## World mutation: chunks, blocks shown and placed as a player
 
 For mods that write blocks by other means (an editor's own section writes, a schematic) and then have to make the game and the client agree. Server only. Each method returns `Result` and names every refusal; a refusal changes nothing.
