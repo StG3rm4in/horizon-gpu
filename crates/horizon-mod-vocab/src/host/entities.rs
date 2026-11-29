@@ -921,8 +921,9 @@ pub trait EntitiesBackendMut {
     /// Players and mobs can ride a mob, boat, minecart or generic seat entity
     /// (an armor stand, display, marker or interaction). Returns false for
     /// unsupported entity pairs, stale or held-out handles, a full stored
-    /// vehicle, a cycle, or a canceled mount or dismount. Mob vehicle capacity
-    /// follows its species; minecarts store one passenger and boats store one
+    /// vehicle, a cycle, or a canceled mount or dismount. A nonempty list of declared
+    /// attachments sets a mod mob's capacity, including for forced boarding. Otherwise mob
+    /// admission follows the species. Minecarts store one passenger and boats store one
     /// mob and up to two passengers in total. Generic seats admit one passenger unless forced.
     /// `force` bypasses normal admission checks, not these storage limits.
     /// Player boarding cooldown and the strider's

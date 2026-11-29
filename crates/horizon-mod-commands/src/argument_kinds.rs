@@ -1,10 +1,12 @@
 //! The argument kinds a native command usage names: the built-in ones, each a Brigadier
 //! parser, and the types mods registered, with the dispatcher type each node parses as.
 
-use super::{ArgType, Text, TryIntoEngine};
-use horizon_client::command::{
-    CommandError, Dispatcher, NodeKind, Range, Reader, args::Coordinates, snbt,
+use horizon_client_core::text::Text;
+use horizon_command::{
+    ArgType, CommandError, CustomArgument, CustomArgumentKind, CustomSuggestion, Dispatcher,
+    NodeKind, Range, Reader, Registries, args::Coordinates, snbt,
 };
+use mod_vocab as mod_api;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -13,7 +15,7 @@ use std::{
 
 /// The argument kinds a native usage may name, each with a [`parser`]; `resource:<registry>`
 /// and `mod_id` come on top.
-pub(super) const KINDS: [&str; 19] = [
+pub const KINDS: [&str; 19] = [
     "word",
     "text",
     "integer",
@@ -41,15 +43,11 @@ pub(super) const UNCENTERED: &str = "uncentered";
 
 /// The custom argument types the mods registered, by namespaced id, for the command tree being
 /// built and its server dispatcher.
-pub(in super::super) type CommandArguments = HashMap<String, Arc<dyn mod_api::CommandArgumentType>>;
+pub type CommandArguments = HashMap<String, Arc<dyn mod_api::CommandArgumentType>>;
 
 /// The argument types the installed mods registered at startup, and the built-in `mod_id`:
 /// NeoForge's `ModIdArgument`, one of the loaded package ids, delivered as a string.
-pub(in super::super) fn command_arguments() -> CommandArguments {
-    let mod_ids = mod_api::__private::loaded_mods()
-        .ids()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+pub fn command_arguments(mod_ids: impl IntoIterator<Item = impl Into<String>>) -> CommandArguments {
     let mod_id: Arc<dyn mod_api::CommandArgumentType> =
         Arc::new(mod_api::ChoiceArgument::new(mod_ids));
     mod_api::__private::command_argument_types()
@@ -60,7 +58,7 @@ pub(in super::super) fn command_arguments() -> CommandArguments {
 
 /// The built-in kind whose value is a loaded package id. Mods' kinds are namespaced, so it
 /// never meets one.
-pub(super) const MOD_ID: &str = "mod_id";
+pub const MOD_ID: &str = "mod_id";
 
 /// The most distinct registries native usages may name. Vanilla has about a hundred, so this
 /// leaves mods room while keeping the names kept for the game's life bounded.
@@ -111,7 +109,7 @@ fn registry_in(names: &mut HashSet<&'static str>, name: &str) -> Result<&'static
 
 /// What a mod receives for a custom argument: `mod_id` as the plain package id, a mod's own type
 /// with its id.
-pub(super) fn custom_value(kind: &str, value: String) -> mod_api::CommandArgumentValue {
+pub fn custom_value(kind: &str, value: String) -> mod_api::CommandArgumentValue {
     if kind == MOD_ID {
         mod_api::CommandArgumentValue::String(value)
     } else {
@@ -139,7 +137,7 @@ pub(super) fn command_word(word: &str, first: bool) -> bool {
 
 /// The brigadier parser of a built-in argument kind, its properties and its dispatcher type.
 /// `EntityArgument.entity` / `entities` / `player` / `players` share the vanilla parser.
-pub(super) fn parser(kind: &str) -> Option<(&'static str, Value, ArgType)> {
+pub fn parser(kind: &str) -> Option<(&'static str, Value, ArgType)> {
     Some(match kind {
         "word" => ("brigadier:string", json!({"type": "word"}), ArgType::Word),
         "text" => (
@@ -211,7 +209,7 @@ pub(super) fn parser(kind: &str) -> Option<(&'static str, Value, ArgType)> {
 
 /// The type of the argument node that parsed `range`: the parsed node, not the value, says which
 /// kind a position, id or string is.
-pub(super) fn parsed_type(
+pub fn parsed_type(
     dispatcher: &Dispatcher,
     parsed_nodes: &[(usize, Range)],
     range: Range,
@@ -229,7 +227,7 @@ pub(super) fn parsed_type(
 
 /// What a `vec3`, `vec3_uncentered`, `column_pos`, `rotation` or `block_pos` argument delivers:
 /// `position` is `coordinates` resolved against the source, `rotation` the source's yaw and pitch.
-pub(super) fn positional_value(
+pub fn positional_value(
     ty: Option<&ArgType>,
     coordinates: &Coordinates,
     position: [f64; 3],
@@ -248,7 +246,7 @@ pub(super) fn positional_value(
 
 /// `DimensionArgument.getDimension`: the level of a dimension the world has loaded, or
 /// `argument.dimension.invalid`.
-pub(super) fn dimension_value(
+pub fn dimension_value(
     id: &str,
     level: impl FnOnce(&str) -> Option<mod_api::LevelRef>,
 ) -> Result<mod_api::CommandArgumentValue, CommandError> {
@@ -258,20 +256,9 @@ pub(super) fn dimension_value(
 }
 
 /// An `nbt` argument's compound, from the SNBT the dispatcher accepted.
-pub(super) fn nbt_value(text: &str) -> Result<mod_api::CommandArgumentValue, CommandError> {
+pub fn nbt_value(text: &str) -> Result<mod_api::CommandArgumentValue, CommandError> {
     let mut reader = Reader::new(text);
     snbt::parse_compound_argument(&mut reader).map(mod_api::CommandArgumentValue::Nbt)
-}
-
-/// The message a mod's argument parser refused with, as the engine's text. A text the
-/// boundary cannot carry is reported as its own diagnostic: the refusal still fails the
-/// argument, never silently passing it.
-fn refused_argument_text(error: mod_api::CommandArgumentError) -> Text {
-    let message: mod_api::Text = error.into();
-    match message.try_into_engine(&()) {
-        Ok(text) => text,
-        Err(error) => Text::literal(error.to_string()),
-    }
 }
 
 /// Why a mod's suggestion cannot replace part of the text `prefix` being typed: it names the
@@ -296,7 +283,11 @@ fn suggestion_refusal(
 
 /// The dispatcher type of one validated tree node: a vanilla kind, or the mod's registered
 /// argument type with its parser and suggestions.
-pub(super) fn argument_type(node: &Value, arguments: &CommandArguments) -> ArgType {
+pub(super) fn argument_type(
+    node: &Value,
+    arguments: &CommandArguments,
+    refusal_text: fn(mod_api::Text) -> Text,
+) -> ArgType {
     if node["parser"] == "minecraft:resource_key" {
         let registry = node["properties"]["registry"].as_str().unwrap_or_default();
         return ArgType::Res(
@@ -312,19 +303,19 @@ pub(super) fn argument_type(node: &Value, arguments: &CommandArguments) -> ArgTy
         let kind_id = id.to_owned();
         // Use the validated tree property rather than calling mod code again.
         let kind = if node["properties"]["type"] == "greedy" {
-            horizon_client::command::CustomArgumentKind::Greedy
+            CustomArgumentKind::Greedy
         } else {
-            horizon_client::command::CustomArgumentKind::Word
+            CustomArgumentKind::Word
         };
-        return ArgType::Custom(horizon_client::command::CustomArgument::new(
+        return ArgType::Custom(CustomArgument::new(
             id,
             kind,
             move |input| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse.parse(input)))
                     .map_err(|_| Text::tr("commands.generic.failed", &[]))?
-                    .map_err(refused_argument_text)
+                    .map_err(|error| refusal_text(error.into()))
             },
-            move |reg: &horizon_client::command::Registries, prefix: &str| {
+            move |reg: &Registries, prefix: &str| {
                 // The mod's provider decides what this sender may complete; the game keeps
                 // its answer as it comes (`CommandSender::suggest`).
                 let sender = reg.sender.as_ref().map(|sender| {
@@ -368,7 +359,7 @@ pub(super) fn argument_type(node: &Value, arguments: &CommandArguments) -> ArgTy
                             eprintln!("{refusal}");
                             return None;
                         }
-                        Some(horizon_client::command::CustomSuggestion {
+                        Some(CustomSuggestion {
                             text: suggestion.text,
                             tooltip: suggestion.tooltip,
                             replace_start: suggestion.replace_start,
@@ -381,21 +372,21 @@ pub(super) fn argument_type(node: &Value, arguments: &CommandArguments) -> ArgTy
     // `player_name` asks the server for its completions (`usage_nodes`): names only, since the
     // mod gets a name and the vanilla selector completion would offer `@p` and the like.
     if node["parser"] == "minecraft:game_profile" {
-        return ArgType::Custom(horizon_client::command::CustomArgument::new(
+        return ArgType::Custom(CustomArgument::new(
             MOD_ID,
-            horizon_client::command::CustomArgumentKind::Word,
+            CustomArgumentKind::Word,
             |input| {
                 if input.starts_with('@') {
                     return Err(Text::tr("argument.entity.notfound.player", &[]));
                 }
                 Ok(input.to_owned())
             },
-            |reg: &horizon_client::command::Registries, prefix: &str| {
+            |reg: &Registries, prefix: &str| {
                 let typed = prefix.to_lowercase();
                 reg.players
                     .iter()
                     .filter(|name| name.to_lowercase().starts_with(&typed))
-                    .map(|name| horizon_client::command::CustomSuggestion {
+                    .map(|name| CustomSuggestion {
                         text: name.clone(),
                         tooltip: None,
                         replace_start: None,

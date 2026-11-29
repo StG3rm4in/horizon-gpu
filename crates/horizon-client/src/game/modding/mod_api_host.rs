@@ -6,9 +6,50 @@ use {
     horizon_world::level::Ticks,
 };
 
+fn block_attachment_chunk(
+    world: &horizon_client::world::World,
+    pos: (i32, i32, i32),
+) -> Result<(), mod_api::AttachmentError> {
+    let (x, _, z) = pos;
+    let chunk = world
+        .chunks
+        .get(&(x >> 4, z >> 4))
+        .ok_or(mod_api::AttachmentError::MissingHolder)?;
+    attachment_compound(
+        chunk
+            .saved
+            .as_ref()
+            .and_then(|e| e.block_entity_sources.iter().find(|(p, _)| *p == pos))
+            .and_then(|(_, tag)| tag.get(ATTACHMENTS_KEY)),
+    )?;
+    Ok(())
+}
+
+fn world_attachments_read(
+    world: &horizon_client::world::World,
+    holder: mod_api::Holder,
+) -> Result<Option<&mod_api::Attachments>, mod_api::AttachmentError> {
+    use mod_api::{AttachmentError, Holder};
+    match holder {
+        Holder::Level => Ok(Some(&world.attachments)),
+        Holder::Chunk([x, z]) => world.chunks.attachments(&(x, z)),
+        Holder::BlockEntity([x, y, z]) => {
+            let pos = (x, y, z);
+            block_attachment_chunk(world, pos)?;
+            world
+                .block_entities
+                .get(&pos)
+                .ok_or(AttachmentError::MissingHolder)?;
+            Ok(world.block_entities.attachments(pos))
+        }
+        _ => Err(AttachmentError::MissingHolder),
+    }
+}
+
 fn world_attachments(
     world: &mut horizon_client::world::World,
     holder: mod_api::Holder,
+    access: AttachmentAccess,
 ) -> Result<&mut mod_api::Attachments, mod_api::AttachmentError> {
     use mod_api::{AttachmentError, Holder};
     if holder == Holder::Level {
@@ -16,29 +57,24 @@ fn world_attachments(
     }
     if let Holder::BlockEntity([x, y, z]) = holder {
         let pos = (x, y, z);
-        let chunk = world
-            .chunks
-            .get(&(x >> 4, z >> 4))
-            .ok_or(AttachmentError::MissingHolder)?;
-        attachment_compound(
-            chunk
-                .saved
-                .as_ref()
-                .and_then(|e| e.block_entity_sources.iter().find(|(p, _)| *p == pos))
-                .and_then(|(_, tag)| tag.get(ATTACHMENTS_KEY)),
-        )?;
+        block_attachment_chunk(world, pos)?;
         let map = world
             .block_entities
             .attachments_mut(pos)
             .ok_or(AttachmentError::MissingHolder)?;
-        world.modified.insert((x >> 4, z >> 4));
+        // A decoded saved value changes nothing to save.
+        if access != AttachmentAccess::Decode {
+            world.modified.insert((x >> 4, z >> 4));
+        }
         return Ok(map);
     }
     let Holder::Chunk([x, z]) = holder else {
         return Err(AttachmentError::MissingHolder);
     };
     let map = world.chunks.attachments_mut(&(x, z))?;
-    world.modified.insert((x, z));
+    if access != AttachmentAccess::Decode {
+        world.modified.insert((x, z));
+    }
     Ok(map)
 }
 
@@ -196,6 +232,65 @@ impl Game<'_> {
         Ok(())
     }
 
+    fn validate_entity_attachment_holder(
+        &mut self,
+        holder: mod_api::Holder,
+        id: u32,
+    ) -> Result<(), mod_api::AttachmentError> {
+        use mod_api::AttachmentError;
+        if self.entity_initialization.active != Some(holder) {
+            use super::entity_residency::SlotAccess;
+            use horizon_client::join_seq::residency::Kind;
+            let id = std::num::NonZeroU32::new(id).ok_or(AttachmentError::MissingHolder)?;
+            match self.with_resident_slot(&self.dim.key(), id, |_| ()) {
+                SlotAccess::Done(()) => {}
+                SlotAccess::Taken => return Err(AttachmentError::HolderBusy),
+                SlotAccess::Missing => return Err(AttachmentError::MissingHolder),
+                SlotAccess::UnsupportedKind(kind) => {
+                    let name = match kind {
+                        Kind::Mob => "mob",
+                        Kind::Item => "item",
+                        Kind::Orb => "orb",
+                        Kind::Projectile => "projectile",
+                        Kind::Stand => "armorstand",
+                        Kind::Frame => "itemframe",
+                        Kind::Painting => "painting",
+                        Kind::Boat => "boat",
+                        Kind::Cart => "minecart",
+                        Kind::Other => "other",
+                        Kind::Fangs => "fangs",
+                        Kind::Crystal => "crystal",
+                        Kind::Dragon => "dragon",
+                        Kind::Tnt => "tnt",
+                        Kind::Falling => "falling",
+                        Kind::Rocket => "rocket",
+                        Kind::Trident => "trident",
+                        Kind::Spawner => "spawner",
+                        Kind::Cloud => "cloud",
+                        Kind::Cushion => "cushion",
+                        Kind::Knot => "knot",
+                        Kind::Player => "player",
+                        Kind::Hook => "hook",
+                        Kind::General => "general",
+                        Kind::DragonPart => "dragonpart",
+                    };
+                    return Err(AttachmentError::UnsupportedHolder(name));
+                }
+            }
+        }
+        if self.entity_initialization.active != Some(holder) && !self.attachment_entity_exists(id) {
+            return Err(AttachmentError::MissingHolder);
+        }
+        self.initialize_entity_on_access(holder);
+        attachment_compound(
+            self.persist
+                .raw
+                .get(&id)
+                .and_then(|tag| tag.get(ATTACHMENTS_KEY)),
+        )?;
+        Ok(())
+    }
+
     /// Where `holder`'s attachment map lives now: an entity's by its object ID, a player's where
     /// their state is (swapped in for a guest's turn, or kept beside), the world's others.
     pub(super) fn attachment_slot(
@@ -205,58 +300,7 @@ impl Game<'_> {
     ) -> Result<&mut mod_api::Attachments, mod_api::AttachmentError> {
         use mod_api::AttachmentError;
         if let mod_api::Holder::Entity(id) = holder {
-            if self.entity_initialization.active != Some(holder) {
-                use super::entity_residency::SlotAccess;
-                use horizon_client::join_seq::residency::Kind;
-                let id = std::num::NonZeroU32::new(id).ok_or(AttachmentError::MissingHolder)?;
-                match self.with_resident_slot(&self.dim.key(), id, |_| ()) {
-                    SlotAccess::Done(()) => {}
-                    SlotAccess::Taken => return Err(AttachmentError::HolderBusy),
-                    SlotAccess::Missing => return Err(AttachmentError::MissingHolder),
-                    SlotAccess::UnsupportedKind(kind) => {
-                        let name = match kind {
-                            Kind::Mob => "mob",
-                            Kind::Item => "item",
-                            Kind::Orb => "orb",
-                            Kind::Projectile => "projectile",
-                            Kind::Stand => "armorstand",
-                            Kind::Frame => "itemframe",
-                            Kind::Painting => "painting",
-                            Kind::Boat => "boat",
-                            Kind::Cart => "minecart",
-                            Kind::Other => "other",
-                            Kind::Fangs => "fangs",
-                            Kind::Crystal => "crystal",
-                            Kind::Dragon => "dragon",
-                            Kind::Tnt => "tnt",
-                            Kind::Falling => "falling",
-                            Kind::Rocket => "rocket",
-                            Kind::Trident => "trident",
-                            Kind::Spawner => "spawner",
-                            Kind::Cloud => "cloud",
-                            Kind::Cushion => "cushion",
-                            Kind::Knot => "knot",
-                            Kind::Player => "player",
-                            Kind::Hook => "hook",
-                            Kind::General => "general",
-                            Kind::DragonPart => "dragonpart",
-                        };
-                        return Err(AttachmentError::UnsupportedHolder(name));
-                    }
-                }
-            }
-            if self.entity_initialization.active != Some(holder)
-                && !self.attachment_entity_exists(id)
-            {
-                return Err(AttachmentError::MissingHolder);
-            }
-            self.initialize_entity_on_access(holder);
-            attachment_compound(
-                self.persist
-                    .raw
-                    .get(&id)
-                    .and_then(|tag| tag.get(ATTACHMENTS_KEY)),
-            )?;
+            self.validate_entity_attachment_holder(holder, id)?;
             if access == AttachmentAccess::Store
                 && self
                     .persist
@@ -333,7 +377,7 @@ impl Game<'_> {
                 .and_then(|host| host.hub.guests.attachments_mut(conn))
                 .ok_or(AttachmentError::MissingHolder)?);
         }
-        world_attachments(&mut self.world, holder)
+        world_attachments(&mut self.world, holder, access)
     }
 }
 
@@ -480,6 +524,35 @@ impl mod_api::LevelHost for super::GameLevel<'_> {
 }
 
 impl mod_api::AttachmentHost for Game<'_> {
+    fn attachments_read(
+        &mut self,
+        holder: mod_api::Holder,
+    ) -> Result<Option<&mod_api::Attachments>, mod_api::AttachmentError> {
+        use mod_api::{AttachmentError, Holder};
+        if matches!(holder, Holder::OriginalPlayer(_)) {
+            return self
+                .attachment_slot(holder, AttachmentAccess::Existing)
+                .map(|map| Some(&*map));
+        }
+        if self.client_attachment_entity_exists(holder) {
+            self.initialize_entity_on_access(holder);
+        }
+        if !self.native_authoritative() {
+            let remote = self.remote.as_ref().ok_or(AttachmentError::MissingHolder)?;
+            return Ok(remote.attachments.get(&holder).map(|resident| &**resident));
+        }
+        match holder {
+            Holder::Entity(id) => {
+                self.validate_entity_attachment_holder(holder, id)?;
+                Ok(self.entity_attachments.get(&id))
+            }
+            Holder::Player(_) => self
+                .attachment_slot(holder, AttachmentAccess::Existing)
+                .map(|map| Some(&*map)),
+            _ => world_attachments_read(&self.world, holder),
+        }
+    }
+
     fn attachments(
         &mut self,
         holder: mod_api::Holder,
@@ -490,16 +563,28 @@ impl mod_api::AttachmentHost for Game<'_> {
 }
 
 impl mod_api::AttachmentHost for super::GameLevel<'_> {
+    fn attachments_read(
+        &mut self,
+        holder: mod_api::Holder,
+    ) -> Result<Option<&mod_api::Attachments>, mod_api::AttachmentError> {
+        if !self.native_authoritative {
+            return Err(mod_api::AttachmentError::MissingHolder);
+        }
+        world_attachments_read(self.world, holder)
+    }
+
     fn attachments(
         &mut self,
         holder: mod_api::Holder,
-        _: AttachmentAccess,
+        access: AttachmentAccess,
     ) -> Result<&mut mod_api::Attachments, mod_api::AttachmentError> {
         if !self.native_authoritative {
             return Err(mod_api::AttachmentError::MissingHolder);
         }
-        self.world.attachment_syncs.insert(holder);
-        world_attachments(self.world, holder)
+        if access != AttachmentAccess::Decode {
+            self.world.attachment_syncs.insert(holder);
+        }
+        world_attachments(self.world, holder, access)
     }
 }
 
@@ -799,6 +884,59 @@ mod attachment_membership_tests {
     use crate::game::{commands::Target, native_entity_refs::tests::with_game};
     use horizon_client::{join_seq::Joined, mobs::Mob};
     use horizon_core::geometry::Vec3;
+
+    #[test]
+    #[ignore = "daily"]
+    fn chunk_attachment_probes_leave_save_extras_and_sync_untouched() {
+        use horizon_client::chunk::Chunk;
+        use horizon_core::nbt::Tag;
+        use mod_api::{AttachmentType, Holder};
+        use std::sync::Arc;
+
+        let key = AttachmentType {
+            namespace: "test",
+            name: "season",
+            default: || 0i32,
+            codec: Some(horizon_mod_runtime::attachments::AttachmentCodec {
+                encode: |value| Ok([("season".into(), Tag::Int(*value))].into()),
+                decode: |tag| match tag.get(&"season".into()) {
+                    Some(Tag::Int(value)) => Ok(*value),
+                    _ => Err(mod_api::AttachmentError::Decode),
+                },
+            }),
+            copy_on_death: false,
+            sync: true,
+        };
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let pos = (0, 0);
+            let holder = Holder::Chunk([0, 0]);
+            let mut saved = mod_api::Attachments::default();
+            key.set(&mut saved, Holder::Level, 7).unwrap();
+            let mut marked = Chunk::empty(0, 0);
+            Arc::make_mut(marked.saved.get_or_insert_default()).attachments =
+                mod_api::Attachments::from_nbt(saved.to_nbt());
+            let marked = Arc::new(marked);
+            game.world.chunks.insert(pos, Arc::clone(&marked));
+            game.world
+                .chunks
+                .insert((1, 0), Arc::new(Chunk::empty(1, 0)));
+            game.world.modified.clear();
+            game.world.attachment_syncs.clear();
+
+            assert_eq!(key.get_existing(game, holder), Ok(Some(7)));
+            assert_eq!(key.get_existing(game, Holder::Chunk([1, 0])), Ok(None));
+            assert!(Arc::ptr_eq(&marked, &game.world.chunks[&pos]));
+            assert!(game.world.chunks[&(1, 0)].saved.is_none());
+            assert!(game.world.modified.is_empty());
+            assert!(game.world.attachment_syncs.is_empty());
+
+            key.set(game, holder, 8).unwrap();
+            assert!(game.world.modified.contains(&pos));
+            assert!(game.world.attachment_syncs.contains(&holder));
+            assert_eq!(key.get_existing(game, holder), Ok(Some(8)));
+        });
+    }
 
     fn old_membership(game: &Game<'_>, id: u32) -> bool {
         use crate::game::entity::{Entity as _, entity_lists_of, for_each_entity};

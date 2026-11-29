@@ -87,6 +87,72 @@ impl EntityRenderer for Equipped {
     }
 }
 
+struct Armored;
+
+impl EntityRenderer for Armored {
+    fn submit(
+        &self,
+        _: &EntityRenderState,
+        _: &mut dyn BlockEntityDrawContext,
+    ) -> Result<(), String> {
+        Err("expected a living draw context".into())
+    }
+
+    fn submit_living(
+        &self,
+        _: &EntityRenderState,
+        draw: &mut dyn mod_api::LivingEntityDrawContext,
+    ) -> Result<(), String> {
+        use mod_api::{EquipmentArm, EquipmentSlot, HumanoidPart, ItemDisplayContext};
+
+        draw.with_draw(&mut |surface| {
+            surface.push();
+            surface.translate([0.0, 100.0, 0.0]);
+            Ok(())
+        })?;
+        assert!(draw.item_in_arm(EquipmentArm::Left));
+        draw.with_draw(&mut |surface| {
+            surface.pop();
+            Ok(())
+        })?;
+        assert!(!draw.item_in_arm(EquipmentArm::Right));
+
+        draw.with_draw(&mut |surface| {
+            surface.push();
+            surface.translate([0.0, 200.0, 0.0]);
+            assert!(!surface.equipment(EquipmentSlot::Head, ItemDisplayContext::Head));
+            surface.pop();
+
+            surface.push();
+            surface.translate([0.0, 300.0, 0.0]);
+            assert!(surface.equipment(
+                EquipmentSlot::MainHand,
+                ItemDisplayContext::ThirdPersonLeftHand
+            ));
+            surface.pop();
+            Ok(())
+        })?;
+
+        draw.worn_armor(&|part| {
+            let index = match part {
+                HumanoidPart::Head => 0,
+                HumanoidPart::Body => 1,
+                HumanoidPart::RightArm => 2,
+                HumanoidPart::LeftArm => 3,
+                HumanoidPart::RightLeg => 4,
+                HumanoidPart::LeftLeg => 5,
+                _ => panic!("unexpected armor part"),
+            };
+            Some(
+                (glam::Mat4::from_translation(glam::Vec3::Y * (400.0 + 10.0 * index as f32))
+                    * glam::Mat4::from_scale(glam::Vec3::splat(0.5)))
+                .to_cols_array_2d(),
+            )
+        });
+        Ok(())
+    }
+}
+
 /// The skeleton's renderer: refuses its first call with an `Err`, then draws a quad 400 blocks
 /// up; `calls` counts the calls.
 #[derive(Default)]
@@ -147,6 +213,9 @@ impl Hooks for Scene {
         event
             .renderers
             .register("minecraft:husk".into(), Arc::new(Equipped));
+        event
+            .renderers
+            .register("minecraft:drowned".into(), Arc::new(Armored));
         let skeleton = self.skeleton.clone();
         event
             .renderers
@@ -299,6 +368,135 @@ fn equipment_draws_the_current_mobs_sword_and_pumpkin() {
             ));
             assert!(!block.equipment(EquipmentSlot::Head, ItemDisplayContext::Head));
             assert!(surface.into_vertices().is_empty());
+        },
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn physical_hand_and_worn_armor_follow_the_custom_model() {
+    use horizon_client::{items::ItemStack, mobs::render::ARMOR_GLINT};
+    use horizon_items::equipment::{ARMOR, CHEST, FEET, HEAD, LEGS, MAINHAND};
+
+    in_scene(
+        "physical_hand_and_worn_armor_follow_the_custom_model",
+        |game, _, _| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:drowned")
+                .unwrap()
+                .clone();
+            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+            let mut mob = Mob::new(102, kind, at, 0.0);
+            mob.extra.left_handed = true;
+            mob.extra
+                .set_slot_stack(MAINHAND, Some(ItemStack::new("minecraft:iron_sword", 1)));
+            let mut chest = ItemStack::new("minecraft:leather_chestplate", 1);
+            chest.data_mut().dyed_color = Some(0x1E_90FF);
+            let mut boots = ItemStack::new("minecraft:iron_boots", 1);
+            boots.enchant("minecraft:protection", 1);
+            boots.data_mut().trim = Some(("minecraft:gold".into(), "minecraft:coast".into()));
+            for (slot, stack) in [
+                (HEAD, ItemStack::new("minecraft:diamond_helmet", 1)),
+                (CHEST, chest),
+                (LEGS, ItemStack::new("minecraft:golden_leggings", 1)),
+                (FEET, boots),
+            ] {
+                mob.extra.set_slot_stack(slot, Some(stack));
+            }
+            game.mobs.push(mob);
+            game.prepare_trims();
+            let mut mob = game.mobs.pop().unwrap();
+
+            let mut vertices = Vec::new();
+            assert!(game.mod_living_renderer_geometry(&mob, 1.0, CAMERA, 0xF0F0, &mut vertices));
+            let hand = |y: f32| {
+                vertices
+                    .iter()
+                    .filter(|v| (above(v) - y).abs() < 2.0)
+                    .collect::<Vec<_>>()
+            };
+            let (left, reference) = (hand(100.0), hand(300.0));
+            assert!(!left.is_empty());
+            assert_eq!(left.len(), reference.len());
+            for (actual, expected) in left.iter().zip(reference) {
+                assert_eq!(actual.uv, expected.uv);
+                assert_eq!(actual.pos[0], expected.pos[0]);
+                assert_eq!(actual.pos[2], expected.pos[2]);
+                assert!((actual.pos[1] + 200.0 - expected.pos[1]).abs() < 0.001);
+            }
+            assert!(vertices.iter().all(|v| above(v) > 95.0));
+            assert!(hand(200.0).is_empty());
+
+            let sprites = &game.gui.atlas.sprites;
+            let (trim, _) = sprites
+                .iter()
+                .find(|(name, _)| name.starts_with("horizon/trim/") && name.contains("/coast/"))
+                .expect("prepared coast trim");
+            for (texture, heights, color, overlay) in [
+                (
+                    "entity/equipment/humanoid/diamond",
+                    &[400.0][..],
+                    0xFFFF_FFFF,
+                    0,
+                ),
+                (
+                    "entity/equipment/humanoid/leather",
+                    &[410.0, 420.0, 430.0],
+                    0xFFFF_901E,
+                    0,
+                ),
+                (
+                    "entity/equipment/humanoid/leather_overlay",
+                    &[410.0, 420.0, 430.0],
+                    0xFFFF_FFFF,
+                    0,
+                ),
+                (
+                    "entity/equipment/humanoid_leggings/gold",
+                    &[410.0, 440.0, 450.0],
+                    0xFFFF_FFFF,
+                    0,
+                ),
+                (
+                    "entity/equipment/humanoid/iron",
+                    &[440.0, 450.0],
+                    0xFFFF_FFFF,
+                    ARMOR_GLINT,
+                ),
+                (trim.as_str(), &[440.0, 450.0], 0xFFFF_FFFF, ARMOR_GLINT),
+            ] {
+                let rect = sprites.get(texture).unwrap();
+                let hits: Vec<_> = vertices
+                    .iter()
+                    .filter(|v| {
+                        above(v) > 395.0
+                            && (rect.u0..=rect.u1).contains(&v.uv[0])
+                            && (rect.v0..=rect.v1).contains(&v.uv[1])
+                    })
+                    .collect();
+                assert!(
+                    heights
+                        .iter()
+                        .all(|y| hits.iter().any(|v| (above(v) - y).abs() < 0.5))
+                );
+                assert!(hits.iter().all(|v| {
+                    heights.iter().any(|y| (above(v) - y).abs() < 0.5)
+                        && v.color == color
+                        && v.layer == overlay
+                }));
+                if overlay == ARMOR_GLINT {
+                    assert!(hits.iter().any(|v| v.glint_uv != [0.0; 2]));
+                }
+            }
+
+            for slot in ARMOR {
+                mob.extra.set_slot_stack(slot, None);
+            }
+            vertices.clear();
+            assert!(game.mod_living_renderer_geometry(&mob, 1.0, CAMERA, 0xF0F0, &mut vertices));
+            assert!(vertices.iter().all(|v| above(v) < 395.0));
         },
     );
 }

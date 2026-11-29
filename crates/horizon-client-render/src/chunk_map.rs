@@ -329,6 +329,23 @@ impl ChunkMap {
         Some(out)
     }
 
+    /// The resident map without creating or taking ownership of save extras.
+    pub fn attachments(&self, key: &Key) -> Result<Option<&Attachments>, AttachmentError> {
+        let chunk = self.get(key).ok_or(AttachmentError::MissingHolder)?;
+        let Some(saved) = &chunk.saved else {
+            return Ok(None);
+        };
+        let raw = saved.root.iter().find_map(|(key, tag)| {
+            key.0
+                .iter()
+                .copied()
+                .eq(ATTACHMENTS_KEY.encode_utf16())
+                .then_some(tag)
+        });
+        attachment_compound(raw)?;
+        Ok(Some(&saved.attachments))
+    }
+
     /// The live map, rebound after extras COW but never merely for lighting COW.
     pub fn attachments_mut(&mut self, key: &Key) -> Result<&mut Attachments, AttachmentError> {
         let chunk = self

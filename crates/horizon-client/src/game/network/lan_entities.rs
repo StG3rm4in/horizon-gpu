@@ -213,6 +213,29 @@ impl Game<'_> {
                 pass.insert(0, d);
             }
         }
+        // A mod's declared seats: clients seat the passengers in this order, so it must be the
+        // server's own seating order (`seated_passengers`), players and mobs as they boarded.
+        // Vehicles without declared seats keep the order above.
+        let declared: Vec<u32> = riding
+            .passengers
+            .keys()
+            .filter_map(|&vehicle| {
+                let mob = self.mobs.iter().find(|m| m.id as i32 == vehicle)?;
+                horizon_client::mobs::riders::declared_passenger_capacity(mob).map(|_| mob.id)
+            })
+            .collect();
+        for vehicle in declared {
+            let order: Vec<i32> = self
+                .seated_passengers(vehicle)
+                .into_iter()
+                .map(|(_, id, _)| id as i32)
+                .collect();
+            if let Some(pass) = riding.passengers.get_mut(&(vehicle as i32))
+                && pass.len() == order.len()
+            {
+                *pass = order;
+            }
+        }
     }
 
     /// Boats, minecarts, armor stands, item frames, paintings and the

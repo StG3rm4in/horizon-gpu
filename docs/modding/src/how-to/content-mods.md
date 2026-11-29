@@ -1106,8 +1106,13 @@ radius. `kernel_size` 0 is none.
 An entity type can set `passenger_attachments` to seat offsets relative to its feet.
 A list of exactly three plain numbers is **one** `[x, y, z]` point, not three heights.
 For multiple seats use nested points, for example `[[1, 2, 3], [-1, 4, 5]]`.
-Seats follow passenger order; extra passengers use the last point. Offsets scale with
-the entity and rotate with its yaw.
+In a native mod, call `registrar.declare_living_entity("sleigh", "minecraft:wandering_trader", &points)`
+from `Hooks::register`, where `points` is a list of `[f32; 3]` offsets. The mod must load on
+both sides. The engine scales each offset with the entity and rotates it with its yaw.
+
+A nonempty list gives a mod living type one seat per point. Forced boarding still checks
+that capacity. An empty list keeps the template capacity and placement. The first
+passenger can steer when the template permits it.
 
 ### Custom block-state definition types
 

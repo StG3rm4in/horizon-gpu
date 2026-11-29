@@ -128,6 +128,24 @@ pub enum GeneralEntityRegistrationError {
     UnknownDependency,
 }
 
+/// A living type declared in code, before the content registry resolves its template.
+#[derive(Clone, Debug)]
+pub struct LivingEntityTypeDeclaration {
+    /// The owning mod.
+    pub mod_id: String,
+    /// The new type's namespaced id.
+    pub id: String,
+    /// The vanilla living type to copy.
+    pub template: String,
+    /// The ordered seat offsets in model space.
+    pub passenger_attachments: Vec<[f32; 3]>,
+}
+
+/// The living entity types mods declared.
+pub fn living_entity_type_declarations() -> &'static [LivingEntityTypeDeclaration] {
+    installed().map_or(&[], |installed| &installed.living_entity_types)
+}
+
 /// The general entity types mods declared.
 pub fn general_entity_type_declarations() -> &'static [GeneralEntityTypeDeclaration] {
     installed().map_or(&[], |installed| &installed.general_entity_types)
@@ -136,6 +154,19 @@ pub fn general_entity_type_declarations() -> &'static [GeneralEntityTypeDeclarat
 /// Registration of general entity types: one frozen registry of
 /// namespaced types, filled before worlds or connections open.
 pub trait GeneralTypesRegistrar {
+    /// Declare a living type in this mod's namespace, copied from a supported vanilla
+    /// living template. Both the server and client must load this declaration.
+    ///
+    /// Each finite `[x, y, z]` point is one seat in unscaled blocks, relative to the
+    /// vehicle's feet. Points follow passenger order. An empty list keeps the template seats.
+    /// The content registry checks the template when it builds.
+    fn declare_living_entity(
+        &mut self,
+        path: &str,
+        template: &str,
+        passenger_attachments: &[[f32; 3]],
+    ) -> Result<(), String>;
+
     /// Declare a general entity type of the mod's own (vanilla's
     /// `EntityType` builder, NeoForge's `RegisterEvent`): `path` in the mod's
     /// namespace (`robot` of `mymod` is `mymod:robot`), its category, its

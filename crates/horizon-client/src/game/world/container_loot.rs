@@ -200,11 +200,24 @@ impl Game<'_> {
             &mut random,
             &mut sequences,
             self.level.seed,
-            context,
+            ContainerRoll {
+                context,
+                dimension: self.dim.id(),
+                pos: [pos.0, pos.1, pos.2],
+            },
             |items| self.container_fill_hook(&table, target, origin, player, items),
         );
         self.world.random = random;
         self.rand_sequences = sequences;
+        if player.is_some() {
+            for slot in &mut slots {
+                if let Some(item) = slot
+                    && !self.resolve_pending_map(item, origin)
+                {
+                    *slot = None;
+                }
+            }
+        }
         match target {
             LootTarget::Block(key) => {
                 if let Some(e) = self.world.block_entities.get_mut(&key) {
@@ -273,6 +286,13 @@ pub(super) fn take_block_pending(
     pending
 }
 
+#[derive(Default)]
+struct ContainerRoll<'a> {
+    context: horizon_world::loot::ContainerLootContext<'a>,
+    dimension: &'a str,
+    pos: [i32; 3],
+}
+
 /// Vanilla LootContext.Builder: explicit seed, named sequence, then level random.
 fn fill_with_random(
     pending: &PendingContainerLoot,
@@ -281,7 +301,7 @@ fn fill_with_random(
     level_random: &mut LegacyRandom,
     sequences: &mut horizon_client::random_sequences::RandomSequences,
     world_seed: i64,
-    context: horizon_world::loot::ContainerLootContext<'_>,
+    roll: ContainerRoll<'_>,
     mut hook: impl FnMut(&mut Vec<horizon_world::loot::LootStack>),
 ) {
     if let Some(seed) = pending.seed_value().filter(|seed| *seed != 0) {
@@ -290,7 +310,7 @@ fn fill_with_random(
             slots,
             loot,
             &mut LegacyRandom::new(seed),
-            context,
+            roll,
             &mut hook,
         );
     } else if let Some(id) = loot.random_sequence(&pending.table_id()) {
@@ -299,11 +319,11 @@ fn fill_with_random(
             slots,
             loot,
             sequences.get(id, world_seed),
-            context,
+            roll,
             &mut hook,
         );
     } else {
-        unpack_slots(pending, slots, loot, level_random, context, &mut hook);
+        unpack_slots(pending, slots, loot, level_random, roll, &mut hook);
     }
 }
 
@@ -313,12 +333,13 @@ fn unpack_slots<R: RandomSource + Clone>(
     slots: &mut [Option<horizon_client::items::ItemStack>],
     loot: &horizon_world::loot::LootData,
     random: &mut R,
-    context: horizon_world::loot::ContainerLootContext<'_>,
+    roll: ContainerRoll<'_>,
     mut hook: impl FnMut(&mut Vec<horizon_world::loot::LootStack>),
 ) {
     // Entry points discard a pre-existing mixed state. Items added by the
     // player's advancement rewards keep their slots while this roll fills free ones.
-    let Some(mut items) = loot.roll_container_with(&pending.table_id(), random, context) else {
+    let Some(mut items) = loot.roll_container_with(&pending.table_id(), random, roll.context)
+    else {
         return;
     };
     hook(&mut items);
@@ -331,9 +352,9 @@ fn unpack_slots<R: RandomSource + Clone>(
     loot.place_container_loot(items, &mut placed, free, random);
     for (slot, stack) in slots.iter_mut().zip(placed) {
         if let Some(stack) = stack {
-            *slot = Some(horizon_client::structure_blocks::loot_item_with_components(
-                &stack,
-            ));
+            let mut item = horizon_client::structure_blocks::loot_item_with_components(&stack);
+            super::maps::set_pending_map_origin(&mut item, roll.dimension, roll.pos);
+            *slot = Some(item);
         }
     }
 }
@@ -379,9 +400,13 @@ impl super::GameLevel<'_> {
                 &mut random,
                 &mut sequences,
                 self.seed,
-                horizon_world::loot::ContainerLootContext {
-                    biome: biome.as_deref(),
-                    ..Default::default()
+                ContainerRoll {
+                    context: horizon_world::loot::ContainerLootContext {
+                        biome: biome.as_deref(),
+                        ..Default::default()
+                    },
+                    dimension: self.dimension.key().id(),
+                    pos: [pos.0, pos.1, pos.2],
                 },
                 |items| {
                     self.container_fill_hook(
@@ -433,9 +458,13 @@ impl super::GameLevel<'_> {
             &mut random,
             &mut sequences,
             self.seed,
-            horizon_world::loot::ContainerLootContext {
-                biome: biome.as_deref(),
-                ..Default::default()
+            ContainerRoll {
+                context: horizon_world::loot::ContainerLootContext {
+                    biome: biome.as_deref(),
+                    ..Default::default()
+                },
+                dimension: self.dimension.key().id(),
+                pos: [key.0, key.1, key.2],
             },
             |items| {
                 self.container_fill_hook(

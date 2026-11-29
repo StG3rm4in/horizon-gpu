@@ -1,6 +1,9 @@
 //! Test support with API-owned registration and vocabulary-owned fakes.
 pub use mod_vocab::testing::*;
 
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+pub mod commands;
+
 /// Run with these mods and their controller and pose registrations on this thread.
 /// Nested scopes and unwinding restore the preceding immutable lookup tables and Parts snapshot.
 pub fn with_mods<R>(mods: crate::Mods, f: impl FnOnce() -> R) -> R {

@@ -1,0 +1,1 @@
+horizon-client game::container_loot::tests::exploration_map_keeps_the_chest_origin_after_hopper_transfer_and_item_save lib daily child-process

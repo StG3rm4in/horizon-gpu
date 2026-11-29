@@ -4,6 +4,7 @@
 //! line naming a mod command parses with no hub; a hub, once there is one, takes that same tree.
 
 use super::{CommandArguments, Game, command_arguments, command_tree, register_dispatcher};
+use horizon_mod_commands::{denied_for, denied_texts};
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -41,25 +42,12 @@ impl NativeCommandState {
         self.registered.as_ref()?.levels.get(name).copied()
     }
 
-    /// The text a player below the level of `line`'s root is answered with, when a usage of that
-    /// root set one (`Command::denied_message`); `None` keeps vanilla's unknown-command answer.
-    pub(in crate::game) fn denied(&self, line: &str) -> Option<&str> {
-        let name = line.split(' ').next().unwrap_or_default();
-        self.registered
-            .as_ref()?
-            .denied
-            .get(name)
-            .map(String::as_str)
-    }
-
     /// The denied text for a player of `permission` typing `line`: only when the player is below
     /// the root's traversal level, which is its lowest usage level. A player who reaches the root
     /// is refused further in by the dispatcher, with vanilla's answer.
     pub(in crate::game) fn denied_for(&self, line: &str, permission: u8) -> Option<&str> {
-        if permission >= self.level(line)? {
-            return None;
-        }
-        self.denied(line)
+        let commands = self.registered.as_ref()?;
+        denied_for(&commands.levels, &commands.denied, line, permission)
     }
 }
 
@@ -154,19 +142,6 @@ impl Game<'_> {
             );
         }
     }
-}
-/// The root of each usage that sets a denied text: the first usage of a root that sets one
-/// answers for it, so a usage's own level still decides who runs the command.
-fn denied_texts(usages: &[mod_api::Command]) -> HashMap<String, String> {
-    let mut texts = HashMap::new();
-    for usage in usages {
-        let Some(text) = &usage.denied else {
-            continue;
-        };
-        let root = usage.usage.split(' ').next().unwrap_or_default();
-        texts.entry(root.to_owned()).or_insert_with(|| text.clone());
-    }
-    texts
 }
 
 impl Game<'_> {

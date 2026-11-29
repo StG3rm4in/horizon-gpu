@@ -747,6 +747,23 @@ impl Levels {
 }
 
 impl Game<'_> {
+    /// Use the origin level's generator without swapping the player's live level.
+    pub(super) fn exploration_map_terrain(
+        &self,
+        dimension: &str,
+    ) -> Option<(Arc<VanillaTerrain>, horizon_core::biome::BiomeZoom)> {
+        if dimension == self.dim.id() {
+            return Some((self.end.locator()?, self.streaming.biome_zoom));
+        }
+        if let Some(level) = self.levels.parked_of(dimension) {
+            return Some((level.locator.clone()?, level.streaming.biome_zoom));
+        }
+        // A pending item may outlive a closed dimension or a server restart.
+        let dim = Dim::all().into_iter().find(|dim| dim.id() == dimension)?;
+        let level = self.open_level(dim).ok()?;
+        Some((level.locator?, level.streaming.biome_zoom))
+    }
+
     /// A new level for `dim`, opened from the save (`MinecraftServer.createLevels`).
     pub(super) fn open_level(&self, dim: Dim) -> Result<Parked> {
         // A level a mod opened has the seed and generator it asked for.

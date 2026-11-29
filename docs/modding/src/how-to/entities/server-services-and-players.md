@@ -347,6 +347,13 @@ below 10 at the cell where the layer would go.
 
 ## World mutation: chunks, blocks shown and placed as a player
 
+Use `host.chunk_block_change_recipients(chunk)` to budget the resends caused by
+`edit_blocks`. It counts network recipients that already hold the chunk,
+including the far ring and clients viewing the level from elsewhere.
+`chunk.watchers(host)` lists only near trackers in that level.
+For a loaded chunk with no recipients the count is `Some(0)`. An unloaded chunk
+or a stale handle gives `None`.
+
 For mods that write blocks by other means (an editor's own section writes, a schematic) and then have to make the game and the client agree. Server only. Each method returns `Result` and names every refusal; a refusal changes nothing.
 
 | Method | Behavior |

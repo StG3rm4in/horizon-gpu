@@ -1399,7 +1399,17 @@ pub(super) mod tests {
         root: std::path::PathBuf,
         test: impl FnOnce(&mut super::Game<'_>),
     ) {
-        with_game_role(
+        with_game_root(
+            horizon_assets::resource_source::ResourceRoot::directory(root),
+            test,
+        );
+    }
+
+    pub(in crate::game) fn with_game_root(
+        root: horizon_assets::resource_source::ResourceRoot,
+        test: impl FnOnce(&mut super::Game<'_>),
+    ) {
+        with_game_role_root(
             root,
             super::super::execution_role::ExecutionRole::IntegratedServer,
             test,
@@ -1434,9 +1444,22 @@ pub(super) mod tests {
         role: super::super::execution_role::ExecutionRole,
         test: impl FnOnce(&mut super::Game<'_>),
     ) {
+        with_game_role_root(
+            horizon_assets::resource_source::ResourceRoot::directory(root),
+            role,
+            test,
+        );
+    }
+
+    fn with_game_role_root(
+        resources: horizon_assets::resource_source::ResourceRoot,
+        role: super::super::execution_role::ExecutionRole,
+        test: impl FnOnce(&mut super::Game<'_>),
+    ) {
         use super::super::{Audio, Game, Options, Progress, Settings, load_resources};
         use mod_api::Authority;
 
+        let root = resources.prepared().to_owned();
         // Parts registration replaces its metadata snapshot. Finish registration before
         // loading the resource graph, whose registry retains one immutable worker snapshot.
         let (registry, _) = horizon_world::level::data::load_registry_with_flags(&root).unwrap();
@@ -1455,14 +1478,11 @@ pub(super) mod tests {
         super::super::mods::register_iterated_registries(&root).unwrap();
         // Parts registration also clears particle keys. Restore the load-owned
         // providers as content_root does, rather than relying on a prior test.
-        super::super::mods::resolve_particle_providers(
-            &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
-        )
-        .unwrap();
+        super::super::mods::resolve_particle_providers(resources.source()).unwrap();
         let saves = tempfile::tempdir().unwrap();
         let settings = Settings::default();
         let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            resources,
             Vec::new(),
             None,
             &root,

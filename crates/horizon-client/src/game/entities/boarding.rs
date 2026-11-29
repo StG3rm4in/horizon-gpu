@@ -97,13 +97,49 @@ impl Game<'_> {
     }
     /// `addPassenger` for the acting guest, now in `vehicle`.
     pub(in crate::game) fn seat_acting_player(&mut self, vehicle: u32) {
-        let (Some(conn), Some(me)) = (self.lan_acting, self.lan_acting_entity) else {
-            return;
-        };
-        let order = self.boarding_order(vehicle, me, true);
-        if let Some(host) = self.lan.as_mut() {
-            host.hub.update_guest(conn, |g| g.vehicle_order = order);
+        if let (Some(conn), Some(me)) = (self.lan_acting, self.lan_acting_entity) {
+            let order = self.boarding_order(vehicle, me, true);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.update_guest(conn, |g| g.vehicle_order = order);
+            }
         }
+        let _ = self.position_declared_player_rider(vehicle, true);
+    }
+
+    pub(in crate::game) fn declared_player_seat_index(&self, vehicle: u32) -> usize {
+        if let Some(remote) = &self.remote {
+            return remote.passenger_index;
+        }
+        self.lan_acting_entity
+            .and_then(|me| {
+                self.seated_passengers(vehicle)
+                    .iter()
+                    .position(|&(_, id, _)| id == me)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Position the acting player using the same type attachment as a mob rider.
+    pub(in crate::game) fn position_declared_player_rider(
+        &mut self,
+        vehicle: u32,
+        boarding: bool,
+    ) -> Option<horizon_core::geometry::Vec3> {
+        use horizon_client::{mobs::riders, pose::Pose};
+
+        let mob = self.mobs.iter().find(|mob| mob.id == vehicle)?;
+        riders::declared_passenger_capacity(mob)?;
+        let index = self.declared_player_seat_index(vehicle);
+        let player = self.player.as_mut()?;
+        let scale = player.dimensions.width / Pose::Standing.dimensions(1.0).width;
+        let attachment = riders::passenger_attachment_at(mob, index);
+        let seat = riders::seat(attachment, 0.6 * f64::from(scale), mob.position, mob.yaw);
+        self.previous_position = if boarding { seat } else { player.position };
+        player.position = seat;
+        player.velocity = horizon_core::geometry::Vec3::ZERO;
+        player.fall_distance = 0.0;
+        player.teleported |= boarding && self.remote.is_none();
+        Some(seat)
     }
 
     /// A rider link changed on `vehicle` (`sendEventAndTriggers`). Every

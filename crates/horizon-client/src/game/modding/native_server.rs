@@ -7,8 +7,6 @@
 //! player's plain items: count, take, give. They act on the server's own
 //! players (the hub's: a dedicated server's, a LAN host's, single player's
 //! server thread's), never on a client's.
-#[path = "native_server/argument_kinds.rs"]
-mod argument_kinds;
 #[path = "native_server/registered_commands.rs"]
 mod registered_commands;
 #[cfg(test)]
@@ -21,11 +19,10 @@ mod wasm_selector_tests;
 use super::api_values::{TryIntoApi, TryIntoEngine};
 use super::{Dim, Game, commands::execute, respawn_anchor::RespawnConfig};
 use crate::game::level_control_hooks::LevelControl;
-pub(super) use argument_kinds::{CommandArguments, command_arguments};
-use argument_kinds::{
-    UNCENTERED, argument_type, custom_value, dimension_value, nbt_value, parsed_type, parser,
-    positional_value, resource_parser,
-};
+#[cfg(test)]
+use horizon_mod_commands::argument_kinds::{self, custom_value, nbt_value, parsed_type};
+use horizon_mod_commands::argument_kinds::{dimension_value, positional_value};
+pub(super) use horizon_mod_commands::{argument_kinds::CommandArguments, command_tree};
 use mod_api::__private::game::*;
 pub(super) use registered_commands::NativeCommandState;
 // Their old home, for mixin code that names them here.
@@ -43,12 +40,16 @@ use mod_api::{
     ActionOutcome, ActionRefused, FakeEffect, GameMode, GlobalPos, Identifier, PlayerAction,
     PlayerActionSetup, PlayerFood, PlayerRef, PlayerRespawnConfig, ScopedActionResult,
 };
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::sync::{
     Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 /// A sidebar a server mod shows one player (`native_sidebar`): its title and
 /// up to 15 lines, top first, each a text on the left and, where the score's
@@ -68,261 +69,22 @@ pub(super) const SIDEBAR_OBJECTIVE: &str = "horizon native sidebar";
 /// personal one so the two calls never remove or recreate each other's.
 pub(super) const SENT_SIDEBAR_OBJECTIVE: &str = "horizon native sent sidebar";
 
-/// The report's name of an operator level (`commands.json`'s
-/// `permissions`).
-const LEVELS: [&str; 5] = ["", "moderators", "gamemasters", "admins", "owners"];
-
-/// One parsed word of a usage: its key in the tree and its node, without
-/// children.
-fn usage_nodes(
-    usage: &str,
-    custom: &CommandArguments,
-) -> Result<Vec<(String, Value, bool)>, String> {
-    let mut out = Vec::new();
-    let mut optional_seen = false;
-    let mut greedy_seen = false;
-    for (index, word) in usage.split_whitespace().enumerate() {
-        if greedy_seen {
-            return Err(format!("`{usage}`: a text argument must be last"));
-        }
-        let (inner, optional) = if let Some(w) = word.strip_prefix('<') {
-            (w.strip_suffix('>'), false)
-        } else if let Some(w) = word.strip_prefix('[') {
-            (w.strip_suffix(']'), true)
-        } else {
-            if optional_seen {
-                return Err(format!("`{usage}`: `{word}` follows an optional argument"));
-            }
-            if !argument_kinds::command_word(word, index == 0) {
-                return Err(format!("`{usage}`: `{word}` is not a command word"));
-            }
-            out.push((word.to_owned(), json!({"type": "literal"}), false));
-            continue;
-        };
-        let Some((name, kind)) = inner.and_then(|w| w.split_once(':')) else {
-            return Err(format!("`{usage}`: `{word}` is not `<name:kind>`"));
-        };
-        if optional_seen && !optional {
-            return Err(format!("`{usage}`: `{word}` follows an optional argument"));
-        }
-        let resource = kind
-            .strip_prefix("resource:")
-            .map(|registry| resource_parser(registry).map_err(|e| format!("`{usage}`: {e}")))
-            .transpose()?;
-        let builtin =
-            resource.or_else(|| parser(kind).map(|(parser, properties, _)| (parser, properties)));
-        let (parser, properties, greedy, custom) = match builtin {
-            Some((parser, properties)) => (parser, properties, kind == "text", None),
-            None => {
-                let Some(argument) = custom.get(kind) else {
-                    return Err(format!("`{usage}`: unknown kind `{kind}`"));
-                };
-                let (properties, greedy) = match std::panic::catch_unwind(
-                    std::panic::AssertUnwindSafe(|| argument.kind()),
-                )
-                .map_err(|_| format!("`{usage}`: argument type `{kind}` panicked"))?
-                {
-                    mod_api::CommandArgumentKind::Word => (json!({"type": "word"}), false),
-                    mod_api::CommandArgumentKind::Greedy => (json!({"type": "greedy"}), true),
-                    _ => {
-                        return Err(format!(
-                            "`{usage}`: argument type `{kind}` uses a kind this build cannot read"
-                        ));
-                    }
-                };
-                ("brigadier:string", properties, greedy, Some(kind))
-            }
-        };
-        optional_seen |= optional;
-        greedy_seen |= greedy;
-        let mut node = json!({"type": "argument", "parser": parser});
-        if !properties.is_null() {
-            node["properties"] = properties;
-        }
-        if kind == "vec3_uncentered" {
-            node[UNCENTERED] = true.into();
-        }
-        // A registered type goes out as a Brigadier string an unmodded client can read; it, the
-        // free `id`, which has no list of its own, and `player_name`, which completes names but no
-        // selectors, ask the server (the mods' `tab_complete`).
-        if custom.is_some() || kind == "id" || kind == "player_name" {
-            if let Some(id) = custom {
-                node["custom_argument"] = id.into();
-            }
-            node["suggestions"] = "minecraft:ask_server".into();
-        }
-        out.push((name.to_owned(), node, optional));
-    }
-    if out.first().is_none_or(|n| n.1["type"] != "literal") {
-        return Err(format!("`{usage}`: a command starts with its name"));
-    }
-    Ok(out)
+pub(super) fn command_arguments() -> CommandArguments {
+    horizon_mod_commands::argument_kinds::command_arguments(mod_api::__private::loaded_mods().ids())
 }
 
-/// Native mods' commands as a root in the commands report's format
-/// (`lan::commands`, which sends each player what their level allows), and
-/// each command's traversal level: the lowest of its usages. A node is runnable where
-/// only optional arguments follow it, at the lowest level of those executable usages.
-/// A command vanilla has (`vanilla`
-/// answers) or a usage that doesn't parse is left out, with why.
-pub(super) fn command_tree(
-    commands: &[mod_api::Command],
-    vanilla: impl Fn(&str) -> bool,
-    custom: &CommandArguments,
-) -> (Value, HashMap<String, u8>, Vec<String>) {
-    let mut root: Map<String, Value> = Map::new();
-    let mut levels: HashMap<String, u8> = HashMap::new();
-    let mut problems = Vec::new();
-    for command in commands {
-        let nodes = match usage_nodes(&command.usage, custom) {
-            Ok(n) => n,
-            Err(e) => {
-                problems.push(e);
-                continue;
-            }
-        };
-        if vanilla(&nodes[0].0) {
-            problems.push(format!("`{}`: vanilla has /{}", command.usage, nodes[0].0));
-            continue;
-        }
-        // A rejected usage must not open an earlier executable prefix or lower its level.
-        let mut children = &root;
-        let mut conflict = None;
-        for (name, node, _) in &nodes {
-            let Some(entry) = children.get(name) else {
-                break;
-            };
-            // `word` and `text` share a parser; their properties tell them apart, and a custom
-            // kind shares the word (or greedy) properties with them.
-            if entry["type"] != node["type"]
-                || entry["parser"] != node["parser"]
-                || entry["properties"] != node["properties"]
-                || entry["custom_argument"] != node["custom_argument"]
-                || entry[UNCENTERED] != node[UNCENTERED]
-            {
-                conflict = Some(name);
-                break;
-            }
-            children = entry["children"]
-                .as_object()
-                .expect("working tree children");
-        }
-        if let Some(name) = conflict {
-            problems.push(format!(
-                "`{}`: `{name}` is another kind in an earlier usage",
-                command.usage
-            ));
-            continue;
-        }
-        let mut children = &mut root;
-        for (i, (name, node, _)) in nodes.iter().enumerate() {
-            let runnable = nodes.get(i + 1).is_none_or(|n| n.2);
-            let entry = children.entry(name.clone()).or_insert_with(|| {
-                let mut n = node.clone();
-                n["executable"] = false.into();
-                n["level"] = 4.into();
-                n
-            });
-            if runnable {
-                entry["executable"] = true.into();
-                let level = entry["execution_level"]
-                    .as_u64()
-                    .unwrap_or(4)
-                    .min(command.level.into());
-                entry["execution_level"] = level.into();
-            }
-            let level = entry["level"]
-                .as_u64()
-                .unwrap_or(4)
-                .min(command.level.into());
-            entry["level"] = level.into();
-            if !entry["children"].is_object() {
-                entry["children"] = Value::Object(Map::new());
-            }
-            children = entry["children"].as_object_mut().expect("made above");
-        }
-        let level = levels.entry(nodes[0].0.clone()).or_insert(4);
-        *level = (*level).min(command.level);
-    }
-    let mut root = Value::Object(root);
-    finish(&mut root);
-    let tree = if levels.is_empty() {
-        Value::Null
-    } else {
-        json!({"type": "root", "children": root})
-    };
-    (tree, levels, problems)
-}
-
-/// Turns the working `level` into the report's `permissions`, and drops
-/// empty child lists.
-fn finish(children: &mut Value) {
-    let Some(map) = children.as_object_mut() else {
-        return;
-    };
-    for node in map.values_mut() {
-        let level = node["level"].as_u64().unwrap_or(0) as usize;
-        let object = node.as_object_mut().expect("a node");
-        object.remove("level");
-        if level > 0 {
-            object.insert(
-                "permissions".into(),
-                json!({"type": "require", "permission": {"level": LEVELS[level.min(4)]}}),
-            );
-        }
-        if object
-            .get("children")
-            .is_some_and(|c| c.as_object().is_some_and(Map::is_empty))
-        {
-            object.remove("children");
-        } else if let Some(c) = object.get_mut("children") {
-            finish(c);
-        }
-    }
-}
-
-/// Add the already validated native report tree to the server's dispatcher.
 pub(super) fn register_dispatcher(
     dispatcher: &mut Dispatcher,
-    tree: &Value,
+    tree: &serde_json::Value,
     handler: &'static str,
     arguments: &CommandArguments,
 ) {
-    fn add(
-        dispatcher: &mut Dispatcher,
-        parent: usize,
-        children: &Map<String, Value>,
-        handler: &'static str,
-        arguments: &CommandArguments,
-    ) {
-        for (name, node) in children {
-            let id = if node["type"] == "literal" {
-                dispatcher.literal(parent, name)
-            } else {
-                dispatcher.argument(parent, name, argument_type(node, arguments))
-            };
-            let level = node["permissions"]["permission"]["level"]
-                .as_str()
-                .and_then(|level| LEVELS.iter().position(|known| *known == level))
-                .unwrap_or(0) as u8;
-            dispatcher.requires(id, level);
-            if node["executable"] == true {
-                dispatcher.executes(id, handler);
-                dispatcher.requires_execution(
-                    id,
-                    node["execution_level"]
-                        .as_u64()
-                        .expect("runnable usage level") as u8,
-                );
-            }
-            if let Some(children) = node["children"].as_object() {
-                add(dispatcher, id, children, handler, arguments);
-            }
+    horizon_mod_commands::register_dispatcher(dispatcher, tree, handler, arguments, |message| {
+        match message.try_into_engine(&()) {
+            Ok(text) => text,
+            Err(error) => Text::literal(error.to_string()),
         }
-    }
-    if let Some(children) = tree["children"].as_object() {
-        add(dispatcher, 0, children, handler, arguments);
-    }
+    });
 }
 
 /// The live player body, or a guest record outside a player swap.
@@ -1862,7 +1624,10 @@ impl Game<'_> {
         };
         self.native_command_filter = filter;
         self.command_source = outer;
-        (result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)), lines)
+        (
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            lines,
+        )
     }
     /// The open world's folder (`world/`, beside its `level.dat`): a server
     /// mod keeps its data in a folder of its own there, so the world's
@@ -2138,7 +1903,6 @@ impl Game<'_> {
 
     /// The shared command-node executor, also reached by functions and `execute`.
     pub(super) fn run_native_command(&mut self, context: Context) -> super::commands::R<i32> {
-        use super::commands::err;
         let start = context.range.0;
         let command = self.resolve_native_command(context)?;
         let raw = self
@@ -2148,18 +1912,14 @@ impl Game<'_> {
             .and_then(|input| input.get(start..))
             .map(str::to_owned);
         let origin = self.native_command_origin(self.ui.registries.permission)?;
-        let mut ran = false;
         let outer = std::mem::replace(&mut self.exec.native_command_raw, raw);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.native_run_mod_command(&origin, &command, &mut ran)
+            horizon_mod_commands::run_handler(|ran| {
+                self.native_run_mod_command(&origin, &command, ran);
+            })
         }));
         self.exec.native_command_raw = outer;
-        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        if ran {
-            Ok(1)
-        } else {
-            Err(err("command.unknown.command", &[]))
-        }
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     fn native_command_player_target(&self, target: super::commands::Target) -> Option<PlayerRef> {
@@ -2192,39 +1952,16 @@ impl Game<'_> {
         context: Context,
     ) -> Result<mod_api::CommandInvocation, horizon_client::command::CommandError> {
         use super::commands::err;
-        use mod_api::{CommandArgument, CommandArgumentValue as Value};
-        let mut arguments = Vec::with_capacity(context.args.len());
-        for argument in context.args {
-            let ty = parsed_type(&self.ui.dispatcher.0, &context.nodes, argument.range);
-            let value = match argument.value {
-                Arg::Str(text) if matches!(ty, Some(ArgType::Nbt)) => nbt_value(&text)?,
-                // A `player_name` argument takes a name, never a selector.
-                Arg::Entity(_) if matches!(ty, Some(ArgType::GameProfile)) => {
-                    return Err(err("argument.entity.notfound.player", &[]));
-                }
-                Arg::Str(value) => Value::String(value),
-                Arg::Int(value) => Value::Integer(value),
-                Arg::Double(value) => Value::Number(value),
-                Arg::Bool(value) => Value::Boolean(value),
+        use mod_api::CommandArgumentValue as Value;
+        let dispatcher = self.ui.dispatcher.0.clone();
+        let resolve_world = |value, ty| {
+            let value = match value {
                 Arg::Entity(selector) => {
                     // The parsed node, not its name, determines cardinality: usages may
                     // repeat an argument name or use different kinds on separate branches.
-                    let (single, players) = context
-                        .nodes
-                        .iter()
-                        .find_map(|(node, range)| {
-                            if *range != argument.range {
-                                return None;
-                            }
-                            match &self.ui.dispatcher.0.nodes[*node].kind {
-                                horizon_client::command::NodeKind::Argument {
-                                    ty: ArgType::Entity { single, players },
-                                    ..
-                                } => Some((*single, *players)),
-                                _ => None,
-                            }
-                        })
-                        .expect("parsed entity argument has its dispatcher node");
+                    let Some(ArgType::Entity { single, players }) = ty else {
+                        unreachable!("parsed entity argument has its dispatcher node");
+                    };
                     let targets = self.resolve_entity_argument(&selector, players)?;
                     if single && targets.len() > 1 {
                         return Err(err(
@@ -2282,21 +2019,20 @@ impl Game<'_> {
                 Arg::Resource(id) if matches!(ty, Some(ArgType::Dimension)) => {
                     dimension_value(&id, |dimension| self.level(dimension))?
                 }
-                Arg::Resource(id) => Value::Id(
-                    mod_api::Identifier::parse(&id).map_err(|_| err("command.failed", &[]))?,
-                ),
-                Arg::Custom { kind, value } => custom_value(&kind, value),
                 _ => unreachable!("the native tree contains only registered native argument kinds"),
             };
-            arguments.push(CommandArgument::new(argument.name, value));
-        }
-        Ok(self.native_invocation(context.literals, arguments))
+            Ok(value)
+        };
+        let (literals, arguments) =
+            horizon_mod_commands::resolve_arguments(&dispatcher, context, resolve_world)?;
+        Ok(self.native_invocation(literals, arguments))
     }
 
     /// `ServerHost::mod_command_raw`: the leaf text of the mod command whose
     /// `run_mod_command` listeners are running, None outside them.
     pub(super) fn mod_command_raw(&self) -> Option<String> {
-        mod_api::content::crash::current_native_call().filter(|call| call.hook == "run_mod_command")?;
+        mod_api::content::crash::current_native_call()
+            .filter(|call| call.hook == "run_mod_command")?;
         self.exec.native_command_raw.clone()
     }
 
@@ -3085,7 +2821,7 @@ mod tests {
             let ty = parsed_type(&dispatcher, &context.nodes, range);
             assert_eq!(
                 format!("{ty:?}"),
-                format!("{:?}", Some(parser(kind).unwrap().2)),
+                format!("{:?}", Some(argument_kinds::parser(kind).unwrap().2)),
                 "{name}: the type comes from the parsed node"
             );
             positional_value(
@@ -3137,7 +2873,7 @@ mod tests {
         assert!(
             argument_kinds::KINDS
                 .into_iter()
-                .all(|kind| parser(kind).is_some())
+                .all(|kind| argument_kinds::parser(kind).is_some())
         );
     }
 
@@ -3980,7 +3716,11 @@ mod tests {
 
         let opened = Arc::new(AtomicBool::new(false));
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("menus", Box::new(Menus(opened.clone())))].into(),
+            vec![mod_api::ModEntry::new(
+                "menus",
+                Box::new(Menus(opened.clone())),
+            )]
+            .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
                     game.build_registries();
@@ -4009,7 +3749,9 @@ mod tests {
                 _: &mut dyn mod_api::ServerHost,
                 event: &mut mod_api::RegisterCommandsEvent<'_>,
             ) {
-                event.commands.push(mod_api::Command::new("scoped <message:text>"));
+                event
+                    .commands
+                    .push(mod_api::Command::new("scoped <message:text>"));
             }
 
             fn run_mod_command(
@@ -4045,7 +3787,11 @@ mod tests {
         }
 
         mod_platform::testing::with_mods(
-            vec![mod_api::ModEntry::new("scoped_commands", Box::new(Commands))].into(),
+            vec![mod_api::ModEntry::new(
+                "scoped_commands",
+                Box::new(Commands),
+            )]
+            .into(),
             || {
                 super::super::native_guest_turn_tests::with_guests(|game| {
                     game.build_registries();
@@ -4059,7 +3805,8 @@ mod tests {
                         parameters: Vec::new(),
                     };
                     assert_eq!(
-                        game.run_function(&function, None, game.server_source()).unwrap(),
+                        game.run_function(&function, None, game.server_source())
+                            .unwrap(),
                         Outcome::Value(1)
                     );
                     assert!(game.exec.functions.is_empty());
@@ -4693,7 +4440,10 @@ mod tests {
         let (t, levels, problems) = tree(&[mod_api::Command::new("cu callItemClear")]);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(levels.keys().collect::<Vec<_>>(), ["cu"]);
-        assert_eq!(t["children"]["cu"]["children"]["callItemClear"]["type"], "literal");
+        assert_eq!(
+            t["children"]["cu"]["children"]["callItemClear"]["type"],
+            "literal"
+        );
         let arguments = command_arguments();
         let mut dispatcher = Dispatcher::new();
         register_dispatcher(&mut dispatcher, &t, "native_mod_command", &arguments);

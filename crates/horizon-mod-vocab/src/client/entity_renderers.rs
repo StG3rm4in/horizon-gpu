@@ -4,8 +4,8 @@
 //! A renderer draws every entity of one entity type, named by its id (`mymod:bolt`). The game
 //! keeps the registrations from start and resolves each type's renderer on every resource load, so
 //! a frame hands an entity to the renderer of its type's slot and to no other mod.
-use crate::BlockEntityDrawContext;
 use crate::wire::{Reader, Wire, WireError, Writer};
+use crate::{BlockEntityDrawContext, HumanoidPart};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// One entity's frame, as `EntityRenderer.extractRenderState` fills an `EntityRenderState`:
@@ -70,6 +70,37 @@ pub struct LivingRenderState {
     pub bed_orientation: Option<crate::Direction>,
 }
 
+/// The physical arm holding an item, independent of the entity's main hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EquipmentArm {
+    /// The entity's right arm.
+    Right,
+    /// The entity's left arm.
+    Left,
+}
+
+/// Drawing capabilities supplied to a native living renderer for one submit.
+pub trait LivingEntityDrawContext {
+    /// Uses the same pose stack and helpers as `EntityRenderer::submit`.
+    /// Pose changes remain in effect after the callback returns.
+    fn with_draw(
+        &mut self,
+        submit: &mut dyn FnMut(&mut dyn BlockEntityDrawContext) -> Result<(), String>,
+    ) -> Result<(), String>;
+
+    /// Draws the held item at the current pose, using the arm's third-person
+    /// display transform. Returns false if the arm has no drawable item.
+    fn item_in_arm(&mut self, arm: EquipmentArm) -> bool;
+
+    /// Draws the worn armor using transforms relative to the current pose.
+    /// Each column-major matrix places the named vanilla armor part's pivot
+    /// and axes at the corresponding bone. Use blocks for translations and
+    /// include any part-specific scale. Returning `None` omits that part.
+    /// The callback is asked for the head, body, arms and legs.
+    /// Returns true if any armor geometry was drawn.
+    fn worn_armor(&mut self, bone: &dyn Fn(HumanoidPart) -> Option<[[f32; 4]; 4]>) -> bool;
+}
+
 /// A mod's entity renderer: NeoForge's `EntityRenderer`, held by the game for every entity of the
 /// type it is registered for. Entities of a type share one renderer, so what differs between them
 /// comes from [`EntityRenderState`].
@@ -95,6 +126,18 @@ pub trait EntityRenderer: Send + Sync + 'static {
         entity: &EntityRenderState,
         draw: &mut dyn BlockEntityDrawContext,
     ) -> Result<(), String>;
+
+    /// Draws a living entity with access to its physical arms and worn armor.
+    /// The default draws through [`Self::submit`].
+    /// Not on wasm: this context is a native drawing capability.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_living(
+        &self,
+        entity: &EntityRenderState,
+        draw: &mut dyn LivingEntityDrawContext,
+    ) -> Result<(), String> {
+        draw.with_draw(&mut |surface| self.submit(entity, surface))
+    }
 }
 
 crate::wire::wire_handlers::handler!(dyn EntityRenderer, "EntityRenderer");

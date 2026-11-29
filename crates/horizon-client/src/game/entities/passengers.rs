@@ -96,6 +96,13 @@ impl Game<'_> {
     /// decides (`canAddPassenger` and the boarding cooldown): false when the
     /// mob did not board.
     pub(super) fn start_riding_mob(&mut self, rider: u32, vehicle: u32) -> bool {
+        // The low-level mob list does not contain guest players or retained objects.
+        if let Some(mob) = self.mobs.iter().find(|mob| mob.id == vehicle)
+            && let Some(capacity) = riders::declared_passenger_capacity(mob)
+            && self.seated_passengers(vehicle).len() >= capacity
+        {
+            return false;
+        }
         if !horizon_client::mobs::riders::start_riding(&mut self.mobs, rider, vehicle) {
             return false;
         }
@@ -247,7 +254,9 @@ impl Game<'_> {
         seat: usize,
         count: usize,
     ) -> [f64; 3] {
-        if horizon_client::mobs::camel::is_camel(vehicle.species()) {
+        if riders::declared_passenger_capacity(vehicle).is_some() {
+            riders::passenger_attachment_at(vehicle, seat)
+        } else if horizon_client::mobs::camel::is_camel(vehicle.species()) {
             horizon_client::mobs::camel::passenger_attachment_at(
                 vehicle,
                 seat,

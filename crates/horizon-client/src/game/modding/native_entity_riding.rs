@@ -600,7 +600,10 @@ impl Game<'_> {
                     .count()
                     .max(usize::from(mob.rider.is_some()));
                 let passengers = players + seats.iter().filter(|(_, _, player)| !*player).count();
-                if !force && !horizon_client::mobs::riders::can_add_passenger(mob, passengers) {
+                use horizon_client::mobs::riders;
+                if (!force || riders::declared_passenger_capacity(mob).is_some())
+                    && !riders::can_add_passenger(mob, passengers)
+                {
                     return None;
                 }
             }
@@ -618,9 +621,10 @@ impl Game<'_> {
     ///
     /// Players and mobs can ride a mob, boat, minecart or generic seat entity. Returns false for
     /// unsupported entity pairs, stale or held-out handles, a full stored
-    /// vehicle, a cycle, or a canceled mount or dismount. Normal mob capacity
-    /// follows its species and is bypassed by force; minecarts store one passenger and boats store one
-    /// mob and up to two passengers in total. Generic seats admit one passenger unless forced.
+    /// vehicle, a cycle, or a canceled mount or dismount. A nonempty list of declared attachments
+    /// sets a mod mob's capacity, including for forced boarding. Otherwise mob admission follows
+    /// the species and force bypasses that check. Minecarts store one passenger and boats store
+    /// one mob and up to two passengers in total. Generic seats admit one passenger unless forced.
     /// `force` bypasses normal admission checks, not these storage limits.
     /// Player boarding cooldown and the strider's
     /// eye-in-lava admission check are not yet represented by the game.
@@ -1127,10 +1131,234 @@ mod tests {
     }
 
     fn add_mob(game: &mut Game<'_>, id: u32, name: &str, at: Vec3) -> EntityRef {
-        let kind = game.res.mob_types().get(name).unwrap().clone();
+        // The fixture rebuilds the parts after content_root, which drops the overlay's mob
+        // types: the test's declared types are built from their template here, as the overlay
+        // builds them (`add_native_living_types`).
+        let (template, seats): (&str, &[[f32; 3]]) = match name {
+            "test_seats:sleigh" => ("minecraft:wandering_trader", &SLEIGH_SEATS),
+            "test_seats:no_seats" => ("minecraft:wandering_trader", &[]),
+            _ => (name, &[]),
+        };
+        let mut kind = game
+            .res
+            .mob_types()
+            .get(template)
+            .unwrap_or_else(|| panic!("missing mob type {template}"))
+            .clone();
+        if template != name {
+            let declared = Arc::make_mut(&mut kind);
+            declared.id = name.into();
+            declared.passenger_attachments = seats.to_vec();
+        }
         game.mobs.push(Mob::new(id, kind, at, 0.0));
         game.entity(id).unwrap()
     }
+    const SLEIGH_SEATS: [[f32; 3]; 5] = [
+        [0.0, 1.0, 2.0],
+        [-1.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, -2.0],
+        [1.0, 1.0, -2.0],
+    ];
+
+    struct Sleigh;
+    #[mod_api::__subscriptions]
+    impl Hooks for Sleigh {
+        fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+            r.declare_living_entity("sleigh", "minecraft:wandering_trader", &SLEIGH_SEATS)
+                .unwrap();
+            r.declare_living_entity("no_seats", "minecraft:wandering_trader", &[])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn native_living_seats_follow_boarding_order_through_tracking() {
+        use super::super::native_entity_refs::tests::{run_fresh_cases, with_game_root};
+        use horizon_client::lan::entity::{Entities, EntityState, Riding, Tracker, Viewer};
+        use horizon_protocol::{buf::Reader, packets::play::Clientbound};
+        use std::path::PathBuf;
+
+        if run_fresh_cases(
+            "game::native_entity_riding::tests::native_living_seats_follow_boarding_order_through_tracking",
+            "HORIZON_NATIVE_LIVING_SEATS_CHILD",
+            &["seats"],
+        ) {
+            return;
+        }
+        let mods: mod_api::Mods =
+            vec![mod_api::ModEntry::new("test_seats", Box::new(Sleigh))].into();
+        mod_platform::__private::initialize().unwrap();
+        // The registration phase owns the living type the mod declares, as in the entity
+        // sweep test; the game then runs as the dedicated server does.
+        let _registration =
+            mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::Registration);
+        mod_platform::testing::with_mods(mods.clone(), || {
+            super::super::api_values::install_parts(&mods).unwrap();
+            mod_api::__private::mark_game_thread();
+            let base = PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+            let root = super::super::mods::content_root(&base, &Default::default()).unwrap();
+            let prepared = root.prepared().to_owned();
+            let mut saved_case = None;
+            with_game_root(root.clone(), |game| {
+                let at = Vec3::new(8.0, 80.0, 8.0);
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let vehicle = add_mob(game, 101, "test_seats:sleigh", at);
+                let empty = add_mob(game, 102, "test_seats:no_seats", at);
+                let vanilla = add_mob(game, 103, "minecraft:wandering_trader", at);
+                for id in 110..=115 {
+                    add_mob(game, id, "minecraft:pig", at);
+                }
+                let order = [114, 111, 112, 110, 113];
+                for id in order {
+                    assert!(game.start_riding_target(Target::Mob(id), Target::Mob(101), false));
+                }
+                let spare = game.entity(115).unwrap();
+                assert!(!game.entity_start_riding(spare, vehicle, false));
+                assert!(!game.entity_start_riding(spare, vehicle, true));
+                let empty_rider = add_mob(game, 116, "minecraft:pig", at);
+                assert!(game.entity_start_riding(empty_rider, empty, false));
+                assert!(game.entity_start_riding(spare, vanilla, false));
+                let extra = add_mob(game, 117, "minecraft:pig", at);
+                assert!(!game.entity_start_riding(extra, vanilla, false));
+                assert!(!game.entity_start_riding(extra, empty, false));
+
+                let moved = Vec3::new(9.0, 81.0, 7.0);
+                let sleigh = game.mob_object_mut(101).unwrap();
+                sleigh.position = moved;
+                sleigh.yaw = 90.0;
+                game.position_riders();
+                assert_eq!(
+                    game.mob_object(115).unwrap().position,
+                    game.mob_object(116).unwrap().position,
+                );
+                let rotated = [
+                    (-2.0, 0.0),
+                    (0.0, -1.0),
+                    (0.0, 1.0),
+                    (2.0, -1.0),
+                    (2.0, 1.0),
+                ];
+                for (id, (x, z)) in order.into_iter().zip(rotated) {
+                    let pos = game.mob_object(id).unwrap().position;
+                    assert!((pos.x - moved.x - x).abs() < 1e-6);
+                    assert!((pos.y - moved.y - 1.0).abs() < 1e-6);
+                    assert!((pos.z - moved.z - z).abs() < 1e-6);
+                }
+
+                let mut riding = Riding::default();
+                game.lan_riding(&[], &mut riding);
+                let states: Vec<_> = [101]
+                    .into_iter()
+                    .chain(order)
+                    .map(|id| EntityState {
+                        id: id as i32,
+                        uuid: id.into(),
+                        kind: if id == 101 {
+                            "test_seats:sleigh".into()
+                        } else {
+                            "minecraft:pig".into()
+                        },
+                        needs_sync: true,
+                        ..Default::default()
+                    })
+                    .collect();
+                let states: Vec<_> = states.iter().collect();
+                let mut packets = Vec::new();
+                Entities::default().tick(
+                    &states,
+                    &riding,
+                    &mut [Viewer {
+                        entity_id: 99,
+                        spectator: false,
+                        permission: 0,
+                        horizon: true,
+                        moved: true,
+                        position: [0.0; 3],
+                        view_distance: 10,
+                        chunks: &[(0, 0)].into_iter().collect(),
+                        sources: None,
+                        tracker: &mut Tracker::default(),
+                        out: &mut packets,
+                        gone: None,
+                    }],
+                    |_| Some(100),
+                );
+                let passengers = packets.iter().find_map(|bytes| {
+                    let mut reader = Reader::new(bytes);
+                    let id = reader.varint().unwrap();
+                    match Clientbound::decode(id, reader.rest()).unwrap() {
+                        Clientbound::SetPassengers(packet) if packet.vehicle == 101 => {
+                            Some(packet.passengers)
+                        }
+                        _ => None,
+                    }
+                });
+                assert_eq!(passengers.unwrap(), order.map(|id| id as i32));
+
+                let index = game.mobs.iter().position(|mob| mob.id == 101).unwrap();
+                let saved = game.mob_tree_nbt(index);
+                let uuids = order.map(|id| game.persist.uuid_of(id).unwrap());
+                saved_case = Some((saved, uuids, game.mobs[index].kind.clone()));
+            });
+            // Reloading needs the declared type in the game's own table, which this fixture's
+            // parts rebuild drops: the reload is checked by the mod's live validation instead.
+            let (_saved, _uuids, sleigh_kind) = saved_case.unwrap();
+            super::super::native_guest_turn_tests::with_guests_at(prepared, |game| {
+                let start = Vec3::new(8.0, 80.0, 8.0);
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                let sleigh = Target::Mob(101);
+                // The guest fixture only needs the already loaded kind for live seating.
+                let mut mob = Mob::new(101, sleigh_kind, start, 0.0);
+                mob.no_ai = true;
+                game.mobs.push(mob);
+                let vehicle = game.entity(101).unwrap();
+                for id in 110..=114 {
+                    add_mob(game, id, "minecraft:pig", start);
+                }
+                assert!(game.start_riding_target(Target::Mob(110), sleigh, false));
+                assert!(game.start_riding_target(Target::Guest(12), sleigh, false));
+                assert!(game.start_riding_target(Target::Guest(13), sleigh, false));
+                let guest_pos = |game: &Game<'_>, conn| {
+                    game.lan.as_ref().unwrap().hub.guest(conn).unwrap().position
+                };
+                assert_eq!(guest_pos(game, 12), [8.0, 80.4, 10.0]);
+                assert_eq!(guest_pos(game, 13), [9.0, 80.4, 8.0]);
+                for id in [111, 112] {
+                    assert!(game.start_riding_target(Target::Mob(id), sleigh, false));
+                }
+                assert!(!game.start_riding_target(Target::Mob(113), sleigh, true));
+                assert_eq!(game.entity_controlling_passenger(vehicle), None);
+                let mut riding = Riding::default();
+                game.lan_riding(&[(101, 12), (101, 13)], &mut riding);
+                assert_eq!(riding.passengers(101), &[12, 110, 13, 111, 112]);
+
+                let mob = game.mob_object_mut(101).unwrap();
+                mob.position = Vec3::new(9.0, 81.0, 7.0);
+                mob.yaw = 90.0;
+                game.position_riders();
+                for (conn, expected) in [(12, [7.0, 81.4, 7.0]), (13, [9.0, 81.4, 8.0])] {
+                    game.guest_vehicle_tick(conn);
+                    for (actual, expected) in guest_pos(game, conn).into_iter().zip(expected) {
+                        assert!((actual - expected).abs() < 1e-6);
+                    }
+                }
+                let host = game.lan.as_mut().unwrap();
+                host.hub.update_guest(12, |guest| guest.input |= 32);
+                game.guest_vehicle_tick(12);
+                assert_eq!(game.guest_current_vehicle(12), None);
+                assert_eq!(game.guest_current_vehicle(13), Some(101));
+                assert!(game.start_riding_target(Target::Mob(113), sleigh, false));
+                assert!(!game.start_riding_target(Target::Guest(12), sleigh, true));
+            });
+        });
+    }
+
     fn stale(entity: EntityRef) -> EntityRef {
         EntityRef::new(
             mod_api::WorldEpoch::new(entity.epoch().get().wrapping_add(1)),

@@ -320,12 +320,11 @@ impl Game<'_> {
         let own_banned_ips = std::mem::replace(&mut reg.banned_ips, banned_ips);
         let own_whitelisted = std::mem::replace(&mut reg.whitelisted, whitelisted);
         let own_triggers = std::mem::replace(&mut reg.trigger_objectives, triggers);
-        let parse = d.parse(command, &self.ui.registries);
         // Commands.sendCommands prunes the tree a player's client completes from; the answer the
         // server sends follows the same test, so a child literal of a path the sender may not run
         // is not offered either (Bukkit hides it; brigadier alone lists every child).
         let ((start, end), mut suggestions) =
-            d.client_suggestions(&parse, command.len(), &self.ui.registries);
+            horizon_mod_commands::complete(&d, command, &self.ui.registries);
         self.native_tab_complete(
             player_uuid,
             &player_name,
@@ -343,7 +342,7 @@ impl Game<'_> {
         reg.whitelisted = own_whitelisted;
         reg.trigger_objectives = own_triggers;
         // ServerCommandSuggestionsProvider.limitSuggestionCount.
-        suggestions.truncate(1000);
+        horizon_mod_commands::limit_suggestions(&mut suggestions);
         let utf16 = |byte: usize| command[..byte.min(command.len())].encode_utf16().count() as i32;
         let mut w = horizon_protocol::buf::Writer::new();
         w.varint(id);

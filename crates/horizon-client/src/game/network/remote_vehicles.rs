@@ -333,13 +333,7 @@ impl Game<'_> {
         // client has: the window's player and the tracked ones.
         let listed: Vec<u32> = passengers
             .iter()
-            .filter(|&&p| {
-                p == me
-                    || self
-                        .remote
-                        .as_ref()
-                        .is_some_and(|r| r.tracked(p).is_some())
-            })
+            .filter(|&&p| p == me || self.remote.as_ref().is_some_and(|r| r.tracked(p).is_some()))
             .map(|&p| p as u32)
             .collect();
         if let Some(i) = self.boats.iter().position(|b| b.id == vehicle_id) {
@@ -350,6 +344,17 @@ impl Game<'_> {
             });
         }
 
+        let declared = self.mobs.iter().any(|m| {
+            m.id == vehicle_id
+                && horizon_client::mobs::riders::declared_passenger_capacity(m).is_some()
+        });
+        let order = declared.then(|| {
+            passengers
+                .iter()
+                .enumerate()
+                .map(|(index, &id)| (id as u32, index as i64))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         for m in &mut self.mobs {
             // `Entity.isVehicle` (the saddle reins of a ridden horse): the
             // server sends no rider on the mob itself, only this list.
@@ -362,6 +367,9 @@ impl Game<'_> {
             } else if riders.contains(&(m.id as i32)) {
                 m.mount = Some(vehicle_id);
                 m.extra.passenger = true;
+                if let Some(order) = &order {
+                    m.extra.vehicle_order = order[&m.id];
+                }
             }
         }
         for (id, display) in &mut self.text_displays {
@@ -386,14 +394,13 @@ impl Game<'_> {
             }
         }
         let aboard = riders.contains(&me);
-        if aboard
-            && let Some(r) = self.remote.as_mut()
-        {
+        if aboard && let Some(r) = self.remote.as_mut() {
             r.first_passenger = passengers.first() == Some(&me);
             r.passenger_index = passengers.iter().position(|&p| p == me).unwrap_or(0);
         }
         if aboard {
-            if self.riding != Some(vehicle_id) {
+            let boarding = self.riding != Some(vehicle_id);
+            if boarding {
                 self.riding = Some(vehicle_id);
                 // ClientPacketListener.handleSetEntityPassengersPacket: boarding says how to get off,
                 // on the overlay and to the narrator.
@@ -415,6 +422,9 @@ impl Game<'_> {
                     p.velocity = Vec3::ZERO;
                     p.fall_distance = 0.0;
                 }
+            }
+            if declared {
+                let _ = self.position_declared_player_rider(vehicle_id, boarding);
             }
         } else if self.riding == Some(vehicle_id) {
             // The server takes the player out, then teleports it.
@@ -483,7 +493,9 @@ impl Game<'_> {
             }
             // Another animal moves on the server with the rider's input
             // (PlayerInput); the rider sits where `positionRider` puts it.
-            self.position_rider();
+            if self.position_declared_player_rider(id, false).is_none() {
+                self.position_rider();
+            }
             return Ok(true);
         }
         // Generic entities are valid vehicles too (plugins use displays as seats).

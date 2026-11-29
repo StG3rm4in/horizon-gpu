@@ -282,10 +282,19 @@ pub fn link(mobs: &mut JoinList<Mob>, rider: u32, vehicle: u32) {
         m.extra.rider = Some(rider);
     }
 }
-/// `canAddPassenger` with `aboard` passengers on `v`: a camel takes another
+/// A nonempty seat list overrides a mod type's template capacity.
+pub fn declared_passenger_capacity(v: &Mob) -> Option<usize> {
+    let count = v.kind.passenger_attachments.len();
+    (count != 0 && !v.kind.id.starts_with("minecraft:")).then_some(count)
+}
+
+/// `canAddPassenger` with `aboard` passengers on `v`: a vanilla camel takes another
 /// while it carries at most two (`Camel`: `getPassengers().size() <= 2`, a baby
 /// too), a happy ghast up to four, anything else only when empty (`Entity`).
 pub fn can_add_passenger(v: &Mob, aboard: usize) -> bool {
+    if let Some(capacity) = declared_passenger_capacity(v) {
+        return aboard < capacity;
+    }
     match v.species() {
         s if super::camel::is_camel(s) => aboard <= 2,
         Species::HappyGhast => aboard < 4,

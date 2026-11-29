@@ -17,6 +17,17 @@ impl Game<'_> {
         )
     }
 
+    pub(super) fn chunk_block_change_recipients(&self, chunk: ChunkRef) -> Option<u32> {
+        if !self.chunk_loaded(chunk) {
+            return None;
+        }
+        let [x, z] = chunk.pos();
+        Some(self.lan.as_ref().map_or(0, |host| {
+            host.hub
+                .chunk_block_change_recipients(chunk.level().dimension_id(), (x, z))
+        }))
+    }
+
     /// `ChunkMap.getPlayers(pos, false)`: the players the chunk was sent to and is
     /// inside the view of.
     pub(super) fn chunk_watchers(&self, chunk: ChunkRef) -> Option<Vec<PlayerRef>> {
@@ -124,6 +135,41 @@ mod tests {
                 assert_eq!(uuids(level.online_players(game)), Some(vec![12, 13]));
             })
             .unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn block_change_recipients_include_the_far_ring() {
+        with_guests(|game| {
+            let _serving = super::super::integrated::tests::install_serving(game, false);
+            let level = game.level(game.dim.id()).unwrap();
+            let chunk = ChunkRef::new(level, [0, 0]);
+            let _ = game.world.chunks.remove(&(0, 0));
+            let count = |game: &super::Game<'_>| {
+                let host: &dyn mod_api::ServerHost = game;
+                host.chunk_block_change_recipients(chunk)
+            };
+            assert_eq!(count(game), None);
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            assert_eq!(count(game), Some(0));
+
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |g| {
+                g.center = Some((0, 0));
+                g.sent_chunks.insert((0, 0));
+            });
+            hub.update_guest(13, |g| g.center = Some((10, 0)));
+            assert_eq!(count(game), Some(1));
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(13, |g| {
+                g.sent_chunks.insert((0, 0));
+            });
+            assert_eq!(uuids(chunk.watchers(game)), Some(vec![12]));
+            assert_eq!(count(game), Some(2));
         });
     }
 
