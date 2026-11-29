@@ -25,6 +25,9 @@ const META_LIMIT: u64 = 1024 * 1024;
 const ZIP_LIMIT: u64 = 1024 * 1024 * 1024;
 const EXPANDED_LIMIT: u64 = 2 * ZIP_LIMIT;
 
+/// The file naming which release the served catalogue was published for.
+const SEQ_FILE: &str = "index.seq";
+
 /// The prefix a Noelcraft version folder starts with, so it is never read as a Horizon Nightly.
 pub const TAG_PREFIX: &str = "noelcraft-";
 
@@ -159,6 +162,66 @@ fn signed(
     Ok(expected)
 }
 
+/// The signed sequence of the catalogue just read: the release tag it was published for, signed
+/// with the catalogue. None for a channel that publishes none (before 2026-11-29).
+fn catalogue_sequence(agent: &ureq::Agent, keys: &[PublicKey]) -> Result<Option<String>, String> {
+    let sequence = match metadata(agent, SEQ_FILE) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    let sums = metadata(agent, "index.seq.sha256")?;
+    let signature = metadata(agent, "index.seq.sha256.sig")?;
+    let expected = signed_digest(
+        INDEX_TAG,
+        SEQ_FILE,
+        Some(&sums),
+        Some(&String::from_utf8_lossy(&signature)),
+        keys,
+    )?;
+    check(SEQ_FILE, &expected, &sha256_hex(&sequence))?;
+    let text = String::from_utf8(sequence)
+        .map_err(|_| "The Noelcraft catalogue sequence is malformed.".to_string())?;
+    let text = text.trim().to_owned();
+    if published_tag(&format!("{TAG_PREFIX}{text}")).is_none() {
+        return Err("The Noelcraft catalogue sequence is malformed.".into());
+    }
+    Ok(Some(text))
+}
+
+/// Where the highest sequence this computer saw is kept.
+fn sequence_file() -> PathBuf {
+    super::data_dir().join("noelcraft-catalogue-sequence")
+}
+
+/// Refuses a catalogue older than one already seen here: a server replaying an old signed
+/// catalogue would otherwise go unnoticed (versions never go back, so nothing else says so).
+fn guard_replay(sequence: Option<String>) -> Result<(), String> {
+    guard_replay_at(&sequence_file(), sequence)
+}
+
+fn guard_replay_at(file: &Path, sequence: Option<String>) -> Result<(), String> {
+    let Some(sequence) = sequence else {
+        return Ok(());
+    };
+    let seen = fs::read_to_string(file)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    if let Some(seen) = &seen {
+        let served = format!("{TAG_PREFIX}{sequence}");
+        let already = format!("{TAG_PREFIX}{seen}");
+        if compare(&served, &already).is_lt() {
+            return Err(format!(
+                "The Noelcraft catalogue went back from {seen} to {sequence}: it may be an old copy."
+            ));
+        }
+    }
+    if seen.as_deref() != Some(sequence.as_str()) {
+        let _ = fs::write(file, &sequence);
+    }
+    Ok(())
+}
+
 /// The signed catalogue, newest first, as [`Release`]s under their channel tag
 /// (`noelcraft-v1.0.0`).
 pub fn releases() -> Result<Vec<Release>, String> {
@@ -178,6 +241,9 @@ pub fn releases() -> Result<Vec<Release>, String> {
         )?
     };
     check("index.json", &expected, &sha256_hex(&index))?;
+    // A signed catalogue carries no date of its own: the sequence beside it, and the highest
+    // one this computer already saw, tell a replayed old copy from the current one.
+    guard_replay(catalogue_sequence(&agent, &keys)?)?;
     let list: serde_json::Value = serde_json::from_slice(&index)
         .map_err(|e| format!("The Noelcraft catalogue is malformed: {e}"))?;
     let mut out = Vec::new();
@@ -563,6 +629,26 @@ mod tests {
 
     fn tags(list: &[&str]) -> Vec<String> {
         list.iter().map(|t| t.to_string()).collect()
+    }
+
+    /// A catalogue older than the highest sequence already seen is refused, and a newer one is
+    /// remembered, so a replayed old catalogue is noticed.
+    #[test]
+    fn an_older_catalogue_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("noelcraft-catalogue-sequence");
+        // Nothing seen yet, and a channel that publishes no sequence: anything goes.
+        assert!(guard_replay_at(&seen, None).is_ok());
+        assert!(!seen.exists());
+        assert!(guard_replay_at(&seen, Some("v1.0.2".into())).is_ok());
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "v1.0.2");
+        // The same, or a newer one, passes and is remembered.
+        assert!(guard_replay_at(&seen, Some("v1.0.2".into())).is_ok());
+        assert!(guard_replay_at(&seen, Some("v1.0.10".into())).is_ok());
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "v1.0.10");
+        // An older one is refused, by number and not as text.
+        assert!(guard_replay_at(&seen, Some("v1.0.9".into())).is_err());
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "v1.0.10");
     }
 
     /// Versions order by number, not as text, so the newest build is installed and played.
