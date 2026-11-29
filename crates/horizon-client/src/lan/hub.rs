@@ -2588,6 +2588,8 @@ impl Hub {
                     far.forget_level();
                 }
                 ctx.world.bulk_log.clear();
+                ctx.world.bulk_delta_log.clear();
+                ctx.world.bulk_light_log.clear();
             }
             return events;
         }

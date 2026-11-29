@@ -191,9 +191,15 @@ pub struct World {
     /// Every block write (position, new state) since the exactness harness's digest last took them,
     /// kept only while it runs (`tick_digest.rs` of the dedicated server).
     pub digest_writes: Option<Vec<((i32, i32, i32), u32)>>,
-    /// The chunks changed in bulk (`edit_runs`) since the log was last
-    /// drained, kept while `block_log` is: sent to the players whole.
+    /// Columns queued for a whole-chunk resend by a bulk edit or `chunk_resend`.
     pub bulk_log: FxHashSet<(i32, i32)>,
+    /// Columns whose bulk writes went into `block_log`. The integrated client's
+    /// far terrain can still need a new summary of a column it doesn't hold.
+    pub bulk_delta_log: FxHashSet<(i32, i32)>,
+    /// Resident columns awaiting a full relight caused by a networked bulk edit.
+    pub(crate) bulk_light_pending: FxHashSet<(i32, i32)>,
+    /// Sections from those relights, sent to all holders after the block changes.
+    pub bulk_light_log: FxHashMap<(i32, i32), SectionMask>,
     /// The sections whose light changed since the log was last drained, as
     /// a bit per section of each column, kept while `block_log` is
     /// (`ChunkHolder.sectionLightChanged`).
@@ -405,6 +411,9 @@ impl World {
             path_writes: None,
             digest_writes: None,
             bulk_log: Default::default(),
+            bulk_delta_log: Default::default(),
+            bulk_light_pending: Default::default(),
+            bulk_light_log: Default::default(),
             light_log: None,
             moving_piston_fallback: Vec::new(),
             moving_pistons: Vec::new(),
@@ -840,6 +849,8 @@ impl World {
     /// positions held.
     pub fn unload_chunk(&mut self, key: (i32, i32)) -> Option<Arc<Chunk>> {
         self.capability_generations.unload_chunk(key);
+        self.bulk_light_pending.remove(&key);
+        self.bulk_light_log.remove(&key);
         self.chunks.remove(&key)
     }
     /// `Level.isLoaded`: `y` is inside the build height and the chunk of `(x, z)` is loaded.
