@@ -59,6 +59,13 @@ pub trait BlockStatesHost {
 #[horizon_mod_api_macros::host_area]
 pub trait BlockStatesServerHost {
     /// Side: server.
+    /// Counts recipients of a block-change broadcast for a loaded chunk. Includes
+    /// far-ring holders and clients viewing this level from elsewhere, in addition
+    /// to the near trackers counted by `chunk_watchers`. Returns `None` for an
+    /// unloaded chunk, a stale handle or a client. Does not load chunks.
+    #[access(WorldOnly)]
+    fn chunk_block_change_recipients(&self, chunk: ChunkRef) -> Option<u32>;
+    /// Side: server.
     /// The stored `(block_light, sky_light)` at each `[x, y, z]` in the authoritative
     /// level `dimension` (the one being ticked), in input order. Both values are 0 to 15;
     /// sky light is before time and weather darkening. An unloaded chunk or a position

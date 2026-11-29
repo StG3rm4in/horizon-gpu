@@ -14,33 +14,48 @@ use horizon_protocol::{
 use std::{borrow::Cow, sync::Arc};
 
 impl Hub {
-    /// The players sent chunk `key` of the level in place: those in it (None), and those whose
+    /// The players sent chunk `key` of `dimension`: those in it (None), and those whose
     /// client views it, with the level to wrap with. The chunks each was sent come with it.
-    fn chunk_holders(
-        &self,
+    fn chunk_holders<'a>(
+        &'a self,
+        dimension: &'a str,
         key: (i32, i32),
-    ) -> Vec<(
-        usize,
-        Option<Level>,
-        &crate::fast_hash::FxHashSet<(i32, i32)>,
-    )> {
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            Option<Level>,
+            &'a crate::fast_hash::FxHashSet<(i32, i32)>,
+        ),
+    > + 'a {
+        let in_place = dimension == self.config.dimension;
         let viewed = self.viewed.active();
-        (0..self.guests.len())
-            .filter_map(|i| {
-                let g = &self.guests[i];
-                if self.watches(g) {
-                    g.sent_chunks
-                        .contains(&key)
-                        .then_some((i, None, &g.sent_chunks))
-                } else if viewed {
-                    self.view_here(g)
-                        .filter(|v| v.sent.contains(&key))
-                        .map(|v| (i, Some(v.level), &v.sent))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        (0..self.guests.len()).filter_map(move |i| {
+            let g = &self.guests[i];
+            if g.watches_level(dimension) {
+                return g
+                    .sent_chunks
+                    .contains(&key)
+                    .then_some((i, None, &g.sent_chunks));
+            }
+            if !viewed {
+                return None;
+            }
+            let view = if in_place {
+                self.view_here(g)
+            } else if g.views_level(dimension) {
+                g.viewed.view(dimension)
+            } else {
+                None
+            }?;
+            view.sent
+                .contains(&key)
+                .then_some((i, Some(view.level), &view.sent))
+        })
+    }
+
+    /// Count the connections targeted by the chunk's block-change broadcast.
+    pub fn chunk_block_change_recipients(&self, dimension: &str, key: (i32, i32)) -> u32 {
+        self.chunk_holders(dimension, key).count() as u32
     }
 
     /// `body`, a play clientbound packet, to each of `holders`.
@@ -81,8 +96,7 @@ impl Hub {
                 far.changed(x, z);
             }
             let viewers: Vec<(usize, Option<Level>)> = self
-                .chunk_holders((x, z))
-                .into_iter()
+                .chunk_holders(&self.config.dimension, (x, z))
                 .filter(|(_, _, sent)| {
                     (-1..=1).any(|dz| (-1..=1).any(|dx| !sent.contains(&(x + dx, z + dz))))
                 })
@@ -465,8 +479,7 @@ impl Hub {
 
     /// [`Self::chunk_holders`] without the chunks they were sent.
     fn holders(&self, key: (i32, i32)) -> Vec<(usize, Option<Level>)> {
-        self.chunk_holders(key)
-            .into_iter()
+        self.chunk_holders(&self.config.dimension, key)
             .map(|(i, level, _)| (i, level))
             .collect()
     }
