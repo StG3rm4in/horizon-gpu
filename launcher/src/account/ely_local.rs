@@ -470,7 +470,8 @@ pub fn play_in(
     fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
 
     let session = super::refresh()?.game_session();
-    let mut game = client_command(&client, bundle, java.as_deref(), server)
+    let mut command = client_command(&client, bundle, java.as_deref(), server);
+    command
         .arg("--session-stdin")
         .arg("--resources")
         .arg(resources)
@@ -480,14 +481,18 @@ pub fn play_in(
         .arg(game_dir)
         .arg("--server")
         .arg(server)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            trf(
-                "Could not start Noelcraft: {error}",
-                &[("error", &e.to_string())],
-            )
-        })?;
+        .stdin(Stdio::piped());
+    // The game leases its folders from the launcher and refuses to start when it can't
+    // (`holder::acquire`, exit 78): it must be marked as Horizon's own, and the guard has to live
+    // as long as the game runs.
+    crate::run_leases::mark(&mut command, bundle);
+    let (mut command, _leases) = crate::backend::prepare_command(command)?;
+    let mut game = command.spawn().map_err(|e| {
+        trf(
+            "Could not start Noelcraft: {error}",
+            &[("error", &e.to_string())],
+        )
+    })?;
     let mut stdin = game.stdin.take().expect("piped input");
     let result = serde_json::to_writer(&mut stdin, &session);
     drop(stdin);
