@@ -462,7 +462,9 @@ impl Launcher {
                     ))
                 })
         };
-        page = page.children(self.glass_noelcraft(on_disk, cx));
+        let noelcraft = self.glass_noelcraft(on_disk, cx);
+        let has_noelcraft = noelcraft.is_some();
+        page = page.children(noelcraft);
         let releases = match &self.releases {
             Load::Loading => {
                 return page.child(state_card(tr("Loading versions…").into(), false, cx))
@@ -476,11 +478,17 @@ impl Launcher {
                 return page.child(state_card(said, true, cx));
             }
             Load::Ready(r) if r.is_empty() => {
-                return page.child(state_card(
-                    tr("Horizon's version list came back empty.").into(),
-                    true,
-                    cx,
-                ));
+                // With Noelcraft builds below, the empty Horizon list is only worth a line.
+                return page.child(match has_noelcraft {
+                    true => ui::text(13., FontWeight::NORMAL, ink::QUIET)
+                        .mb(px(16.))
+                        .child(tr("Horizon's version list came back empty.")),
+                    false => state_card(
+                        tr("Horizon's version list came back empty.").into(),
+                        true,
+                        cx,
+                    ),
+                });
             }
             Load::Ready(r) => r,
         };

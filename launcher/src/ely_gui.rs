@@ -249,7 +249,41 @@ fn play_folder() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Brings the client up to date before it plays: the signed catalogue's newest release, installed
+/// when it is newer than the newest one here. Offline, or with no newer release, the newest
+/// installed build plays as it is; a failed install keeps the old one and says why.
+fn bring_up_to_date() -> Result<(), String> {
+    let newest_installed = backend::installed()
+        .into_iter()
+        .find(|tag| backend::is_channel_tag(tag));
+    let releases = match backend::noelcraft_releases() {
+        Ok(releases) => releases,
+        Err(error) => {
+            return match newest_installed {
+                Some(_) => Ok(()),
+                None => Err(error),
+            }
+        }
+    };
+    let Some(release) = releases.iter().find(|r| r.asset.is_some()) else {
+        return Ok(());
+    };
+    let up_to_date = newest_installed
+        .as_deref()
+        .is_some_and(|installed| backend::compare_versions(installed, &release.tag).is_ge());
+    if up_to_date {
+        return Ok(());
+    }
+    backend::install_noelcraft(release, |_| {})
+}
+
 fn play_bundle() -> PlayResult {
+    if let Err(error) = bring_up_to_date() {
+        return PlayResult::Error(format!(
+            "Mise a jour de Noelcraft impossible.
+{error}"
+        ));
+    }
     let bundle = play_folder();
     if !bundle.is_dir() {
         return PlayResult::Error("Dossier de Noelcraft introuvable.".into());

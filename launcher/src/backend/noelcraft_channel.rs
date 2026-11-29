@@ -227,13 +227,14 @@ pub fn install(release: &Release, versions: &Path, progress: impl Fn(f32)) -> Re
     let unpacked = staging.path().join("unpacked");
     unpack(zip, prefix, &unpacked)?;
     let prepared = unpacked.join(prefix);
-    if !prepared.join(super::CLIENT).is_file() || !prepared.join("horizon-prepare").is_file() {
+    let prepare = format!("horizon-prepare{}", std::env::consts::EXE_SUFFIX);
+    if !prepared.join(super::CLIENT).is_file() || !prepared.join(&prepare).is_file() {
         return Err("The release ZIP is missing its programs.".into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for name in ["horizon-client", "horizon-prepare"] {
+        for name in [super::CLIENT, prepare.as_str()] {
             let _ = fs::set_permissions(prepared.join(name), fs::Permissions::from_mode(0o755));
         }
     }
