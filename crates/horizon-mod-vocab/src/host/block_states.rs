@@ -59,6 +59,19 @@ pub trait BlockStatesHost {
 #[horizon_mod_api_macros::host_area]
 pub trait BlockStatesServerHost {
     /// Side: server.
+    /// The stored `(block_light, sky_light)` at each `[x, y, z]` in the authoritative
+    /// level `dimension` (the one being ticked), in input order. Both values are 0 to 15;
+    /// sky light is before time and weather darkening. An unloaded chunk or a position
+    /// outside build height gives `None`. Reads load no chunks and do not relight them.
+    /// `Err` refuses the whole batch on a client, for another dimension, or for more
+    /// than 65,536 positions.
+    #[access(WorldOnly)]
+    fn read_light(
+        &self,
+        dimension: &str,
+        positions: &[[i32; 3]],
+    ) -> Result<Vec<Option<(u8, u8)>>, String>;
+    /// Side: server.
     /// Sets property `key` of the block at `pos` to `value`, as a furnace's
     /// tick sets its `lit` (`Level.setBlock` with `UPDATE_ALL`: neighbours
     /// and clients are told); true when the block changed, false when the

@@ -46,6 +46,7 @@ impl Game<'_> {
         let tags = [&self.res.items().block_tags, &world_items.block_tags];
         let facts = self.res.facts();
         let watched = std::mem::take(&mut self.world.watched);
+        let logged = self.world.block_log.as_ref().map_or(0, Vec::len);
         let out = self.world.edit_runs(
             &runs,
             |f, s| {
@@ -65,6 +66,19 @@ impl Game<'_> {
             },
         );
         self.world.watched = watched;
+        if let Some(log) = &self.world.block_log {
+            // A coalesced write could leave the same entity block on the
+            // client while the edit removed and recreated its server entity.
+            let mut seen = FxHashSet::default();
+            for &(pos @ (x, _, z), _, _) in &out.tracked {
+                let key = (x >> 4, z >> 4);
+                if !self.world.bulk_log.contains(&key)
+                    && (!seen.insert(pos) || log[..logged].contains(&pos))
+                {
+                    self.world.bulk_log.insert(key);
+                }
+            }
+        }
         // The block entities the new blocks bring, as `native_set_block` makes them (a mod block's own,
         // included), in the order `replace_block_entities` takes them: the positions needing a fresh entity.
         let name = |s: u32| self.res.facts().get(BlockStateId(s)).name.clone();
@@ -409,8 +423,17 @@ fn replace_block_entities(
                 .get(&(x, y, z))
                 .is_some_and(|e| e.fits(&now))
         {
-            world.block_entities.remove(&(x, y, z));
+            let old_entity = world.block_entities.remove(&(x, y, z));
             if let Some(entity) = new_entity(&now) {
+                // A whole chunk reinstalls an entity even when the client's
+                // existing entity has the same type as the replacement.
+                if world.block_log.is_some()
+                    && old_entity
+                        .as_ref()
+                        .is_some_and(|old| old.id() == entity.id())
+                {
+                    world.bulk_log.insert((x >> 4, z >> 4));
+                }
                 world.block_entities.insert((x, y, z), entity);
             }
         }
@@ -485,8 +508,13 @@ mod tests {
             assert!(game.world.block_log.as_ref().unwrap().is_empty());
             assert!(refused.is_err());
 
+            assert!(game.world.bulk_log.is_empty());
+            assert!(game.world.bulk_delta_log.is_empty());
+            assert!(game.world.bulk_light_log.is_empty());
+
             edit.palette.pop();
             assert_eq!(game.edit_blocks(&dimension, &edit), Ok(1));
+            assert_eq!(game.world.block_log.as_deref(), Some(&[(0, 64, 0)][..]));
             assert_eq!(
                 game.world.block(0, 64, 0),
                 stone,

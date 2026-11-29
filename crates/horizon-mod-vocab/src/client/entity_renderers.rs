@@ -78,8 +78,10 @@ pub struct LivingRenderState {
 /// A renderer that needs more reads it in a hook and keeps what it read.
 pub trait EntityRenderer: Send + Sync + 'static {
     /// `EntityRenderer.submit`: draw `entity` with `draw`'s helpers (`quad`, `cube`, `block`,
-    /// `item`, `model_part`) under its pose stack, which starts at the entity's position, not
-    /// turned: turn it by `entity.yaw` and `entity.pitch` as the model needs. `draw` also has
+    /// `item`, `equipment`, `model_part`) under its pose stack, which starts at the entity's
+    /// position, not turned: turn it by `entity.yaw` and `entity.pitch` as the model needs.
+    /// Use [`BlockEntityDrawContext::equipment`] to draw a living entity's hand and head items.
+    /// `draw` also has
     /// the partial tick, the game time and the entity's light. Asked once a frame for each entity
     /// of the type in view; what it draws replaces the type's own drawing. A frame is drawn
     /// afresh: `draw.keep()` does nothing here. A native implementation returns `Ok(())` in the

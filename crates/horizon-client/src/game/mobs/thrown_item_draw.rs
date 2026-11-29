@@ -38,6 +38,7 @@ impl Game<'_> {
             if self.mod_entity_renderer_geometry(
                 &resolved,
                 &entity,
+                None,
                 c.as_dvec3(),
                 block,
                 packed,

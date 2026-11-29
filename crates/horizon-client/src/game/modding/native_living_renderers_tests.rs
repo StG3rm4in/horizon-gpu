@@ -54,6 +54,39 @@ impl EntityRenderer for Zombie {
     }
 }
 
+struct Equipped;
+impl EntityRenderer for Equipped {
+    fn submit(
+        &self,
+        _: &EntityRenderState,
+        draw: &mut dyn BlockEntityDrawContext,
+    ) -> Result<(), String> {
+        use mod_api::{EquipmentSlot, ItemDisplayContext};
+
+        draw.push();
+        draw.translate([0.0, 100.0, 0.0]);
+        assert!(draw.equipment(
+            EquipmentSlot::MainHand,
+            ItemDisplayContext::ThirdPersonRightHand
+        ));
+        draw.pop();
+
+        draw.push();
+        draw.translate([0.0, 200.0, 0.0]);
+        assert!(draw.equipment(EquipmentSlot::Head, ItemDisplayContext::Head));
+        draw.pop();
+
+        draw.push();
+        draw.translate([0.0, 300.0, 0.0]);
+        assert!(!draw.equipment(
+            EquipmentSlot::OffHand,
+            ItemDisplayContext::ThirdPersonLeftHand
+        ));
+        draw.pop();
+        Ok(())
+    }
+}
+
 /// The skeleton's renderer: refuses its first call with an `Err`, then draws a quad 400 blocks
 /// up; `calls` counts the calls.
 #[derive(Default)]
@@ -111,6 +144,9 @@ impl Hooks for Scene {
         event
             .renderers
             .register("minecraft:sulfur_cube".into(), cube);
+        event
+            .renderers
+            .register("minecraft:husk".into(), Arc::new(Equipped));
         let skeleton = self.skeleton.clone();
         event
             .renderers
@@ -212,6 +248,59 @@ fn in_scene(test: &str, check: impl FnOnce(&mut Game<'_>, &Shared, &Flaky)) {
             check(game, &heard, &skeleton);
         });
     });
+}
+
+#[test]
+#[ignore = "daily"]
+fn equipment_draws_the_current_mobs_sword_and_pumpkin() {
+    use super::{
+        host::draw::GameBlockEntityDrawContext, native_block_entity_draw::BlockEntityDraw,
+    };
+    use horizon_client::{block_entity_render::diffuse_lights, items::ItemStack};
+    use horizon_items::equipment::{HEAD, MAINHAND, OFFHAND};
+    use mod_api::{EquipmentSlot, ItemDisplayContext};
+
+    in_scene(
+        "equipment_draws_the_current_mobs_sword_and_pumpkin",
+        |game, _, _| {
+            let kind = game.res.mob_types().get("minecraft:husk").unwrap().clone();
+            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+            let mut mob = Mob::new(101, kind, at, 0.0);
+            mob.extra
+                .set_slot_stack(MAINHAND, Some(ItemStack::new("minecraft:iron_sword", 1)));
+            mob.extra
+                .set_slot_stack(HEAD, Some(ItemStack::new("minecraft:carved_pumpkin", 1)));
+            mob.extra.set_slot_stack(OFFHAND, None);
+
+            let mut out = Vec::new();
+            assert!(game.mod_living_renderer_geometry(&mob, 1.0, CAMERA, 0xF0F0, &mut out));
+            let hand = 95.0..105.0;
+            let head = 195.0..205.0;
+            assert!(out.iter().any(|vertex| hand.contains(&above(vertex))));
+            assert!(out.iter().any(|vertex| head.contains(&above(vertex))));
+            assert!(out.iter().all(|vertex| {
+                let y = above(vertex);
+                hand.contains(&y) || head.contains(&y)
+            }));
+
+            let mut surface = BlockEntityDraw::posed(
+                1.0,
+                0,
+                0xF0F0,
+                [0; 3],
+                glam::Mat4::IDENTITY,
+                diffuse_lights(false),
+                Vec::new(),
+            );
+            let mut block = GameBlockEntityDrawContext::new(game, &mut surface);
+            assert!(!block.equipment(
+                EquipmentSlot::MainHand,
+                ItemDisplayContext::ThirdPersonRightHand
+            ));
+            assert!(!block.equipment(EquipmentSlot::Head, ItemDisplayContext::Head));
+            assert!(surface.into_vertices().is_empty());
+        },
+    );
 }
 
 #[test]
