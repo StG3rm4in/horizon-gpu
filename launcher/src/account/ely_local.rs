@@ -487,7 +487,17 @@ pub fn play_in(
     // as long as the game runs.
     crate::run_leases::mark(&mut command, bundle);
     let (mut command, _leases) = crate::backend::prepare_command(command)?;
-    let mut game = command.spawn().map_err(|e| {
+    // The game takes its folders through the holder, which `run_leases::spawn` sets up: a bare
+    // `Command::spawn` would run it unregistered and it would refuse with exit 78. Same protocol
+    // as the ordinary Play (backend::spawn): its own process group, no console, and the launch
+    // log.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    crate::process::hide_console(&mut command);
+    let mut game = crate::backend::spawn_attached(&mut command).map_err(|e| {
         trf(
             "Could not start Noelcraft: {error}",
             &[("error", &e.to_string())],
