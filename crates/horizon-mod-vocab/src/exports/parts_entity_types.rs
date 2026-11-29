@@ -2,5 +2,8 @@
 pub use parts::limits as general_entity_limits;
 pub use parts::{GeneralEntityCategory, GeneralEntityRegistrationError, GeneralSavePolicy};
 mod __private {
-    pub use crate::parts::{GeneralEntityTypeDeclaration, general_entity_type_declarations};
+    pub use crate::parts::{
+        GeneralEntityTypeDeclaration, LivingEntityTypeDeclaration,
+        general_entity_type_declarations, living_entity_type_declarations,
+    };
 }

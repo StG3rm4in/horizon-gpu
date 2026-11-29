@@ -60,6 +60,7 @@ impl PartRegistrar {
             block_entity_types,
             entity_attributes,
             general_entity_types,
+            living_entity_types,
             world_fluids,
             entity_attribute_modifications,
             attributes,

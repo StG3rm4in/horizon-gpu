@@ -57,7 +57,8 @@ impl Game<'_> {
         };
         let vehicle = &self.mobs[j];
         let mut place = (0, 1);
-        if horizon_client::mobs::camel::is_camel(vehicle.species()) {
+        let declared = riders::declared_passenger_capacity(vehicle).is_some();
+        if !declared && horizon_client::mobs::camel::is_camel(vehicle.species()) {
             // Camel.getPassengerAttachmentPoint: the seat follows the
             // rider's place in `getPassengers` (load order).
             let mut aboard: Vec<usize> = (0..self.mobs.len())
@@ -69,8 +70,7 @@ impl Game<'_> {
                 (mob_seat + 1, aboard.len() + 1)
             } else {
                 if let Some(driver) = vehicle.extra.rider
-                    && let Some(pos) =
-                        aboard.iter().position(|&k| self.mobs[k].id == driver)
+                    && let Some(pos) = aboard.iter().position(|&k| self.mobs[k].id == driver)
                     && pos != 0
                 {
                     let driver_idx = aboard.remove(pos);
@@ -93,7 +93,20 @@ impl Game<'_> {
             };
             place = (seat, count);
         }
-        if vehicle.species() == horizon_client::mobs::Species::HappyGhast
+        if declared {
+            // A remote rider's order is its index in SetPassengers, even when
+            // an earlier passenger is a player or has no mob object here.
+            let rider = &self.mobs[i];
+            let seat = if self.remote.is_some() {
+                rider.extra.vehicle_order as usize
+            } else {
+                self.seated_passengers(v)
+                    .iter()
+                    .position(|&(_, id, _)| id == rider.id)
+                    .unwrap_or(0)
+            };
+            place = (seat, 1);
+        } else if vehicle.species() == horizon_client::mobs::Species::HappyGhast
             || vehicle.kind.passenger_attachments.len() > 1
         {
             // Built-in and content seats follow the rider's actual
@@ -102,10 +115,7 @@ impl Game<'_> {
             // boards after one sits at index 1.
             let player_aboard = vehicle.rider.is_some() || self.riding == Some(v);
             let seat = usize::from(player_aboard)
-                + self.mobs[..i]
-                    .iter()
-                    .filter(|r| r.mount == Some(v))
-                    .count();
+                + self.mobs[..i].iter().filter(|r| r.mount == Some(v)).count();
             let seat = if self.persist.off_level.is_empty() {
                 seat
             } else {
@@ -116,8 +126,7 @@ impl Game<'_> {
             };
             place = (seat, 1);
         }
-        let attach =
-            Self::mob_passenger_attachment(vehicle, &self.mobs[i], place.0, place.1);
+        let attach = Self::mob_passenger_attachment(vehicle, &self.mobs[i], place.0, place.1);
         let (pos, prev) = (vehicle.position, vehicle.previous);
         let (yaw, prev_yaw) = (vehicle.yaw, vehicle.previous_yaw);
         let (body, prev_body) = (vehicle.body_yaw, vehicle.previous_body_yaw);
@@ -125,7 +134,11 @@ impl Game<'_> {
         let controlling = riders::controls_vehicle(
             vehicle,
             rider,
-            vehicle.rider.is_some() || self.riding == Some(v),
+            if declared {
+                place.0 != 0
+            } else {
+                vehicle.rider.is_some() || self.riding == Some(v)
+            },
             self.res
                 .mob_data()
                 .entity_has("minecraft:non_controlling_rider", &rider.kind.id),
