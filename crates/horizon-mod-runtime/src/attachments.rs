@@ -155,10 +155,22 @@ pub enum AttachmentAccess {
     Existing,
     /// A validated value is about to be stored, including an inserted default.
     Store,
+    /// A saved value already in the map takes its decoded form: nothing is created, saved or
+    /// synced, so the game must not mark the holder changed.
+    Decode,
 }
 
 /// The game's access to each holder's map: every [`AttachmentStore`] answers through it.
 pub trait AttachmentHost {
+    /// Borrow the current map without creating storage for an empty holder.
+    fn attachments_read(
+        &mut self,
+        holder: Holder,
+    ) -> Result<Option<&Attachments>, AttachmentError> {
+        self.attachments(holder, AttachmentAccess::Existing)
+            .map(|map| Some(&*map))
+    }
+
     fn attachments(
         &mut self,
         holder: Holder,
@@ -260,11 +272,9 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         namespace: &str,
         name: &str,
     ) -> Result<bool, AttachmentError> {
-        Ok(Attachments::holds(
-            self.attachments(holder, AttachmentAccess::Existing)?,
-            namespace,
-            name,
-        ))
+        Ok(self
+            .attachments_read(holder)?
+            .is_some_and(|map| map.holds(namespace, name)))
     }
     fn decoded(
         &mut self,
@@ -272,11 +282,10 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         namespace: &str,
         name: &str,
     ) -> Result<Option<AttachmentValue>, AttachmentError> {
-        Attachments::decoded(
-            self.attachments(holder, AttachmentAccess::Existing)?,
-            namespace,
-            name,
-        )
+        match self.attachments_read(holder)? {
+            Some(map) => map.decoded(namespace, name),
+            None => Ok(None),
+        }
     }
     fn saved(
         &mut self,
@@ -284,11 +293,10 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         namespace: &str,
         name: &str,
     ) -> Result<Option<Compound>, AttachmentError> {
-        Attachments::saved(
-            self.attachments(holder, AttachmentAccess::Existing)?,
-            namespace,
-            name,
-        )
+        match self.attachments_read(holder)? {
+            Some(map) => map.saved(namespace, name),
+            None => Ok(None),
+        }
     }
     fn store(
         &mut self,
@@ -306,8 +314,13 @@ impl<H: AttachmentHost + ?Sized> AttachmentStore for H {
         if matches!(holder, Holder::OriginalPlayer(_)) {
             return Err(AttachmentError::MissingHolder);
         }
+        let access = if write == AttachmentWrite::Decoded {
+            AttachmentAccess::Decode
+        } else {
+            AttachmentAccess::Store
+        };
         Attachments::store(
-            self.attachments(holder, AttachmentAccess::Store)?,
+            self.attachments(holder, access)?,
             namespace,
             name,
             Decoded {
@@ -408,7 +421,7 @@ impl<T: Clone + Send + Sync + 'static> AttachmentType<T> {
         store: &mut S,
         holder: Holder,
     ) -> Result<T, AttachmentError> {
-        if let Some(value) = self.get_existing(store, holder)? {
+        if let Some(value) = self.read_existing(store, holder, true)? {
             return Ok(value);
         }
         let value = (self.default)();
@@ -425,11 +438,22 @@ impl<T: Clone + Send + Sync + 'static> AttachmentType<T> {
     ) -> Result<bool, AttachmentError> {
         store.holds(holder, self.namespace, self.name)
     }
-    /// Read a value only if present, like `getExistingData`; a saved value decodes once.
+    /// Read a value only if present, like `getExistingData`, without changing the holder: a saved
+    /// value is decoded and left as saved, so a probe never copies a shared chunk. [`Self::get`]
+    /// keeps the decoded form, through [`AttachmentAccess::Decode`], which marks nothing changed.
     pub fn get_existing<S: AttachmentStore + ?Sized>(
         &self,
         store: &mut S,
         holder: Holder,
+    ) -> Result<Option<T>, AttachmentError> {
+        self.read_existing(store, holder, false)
+    }
+
+    fn read_existing<S: AttachmentStore + ?Sized>(
+        &self,
+        store: &mut S,
+        holder: Holder,
+        cache_decoded: bool,
     ) -> Result<Option<T>, AttachmentError> {
         self.validate_policy()?;
         if let Some(value) = store.decoded(holder, self.namespace, self.name)? {
@@ -443,7 +467,7 @@ impl<T: Clone + Send + Sync + 'static> AttachmentType<T> {
             return Ok(None);
         };
         let value = self.decode(&saved)?;
-        if !matches!(holder, Holder::OriginalPlayer(_)) {
+        if cache_decoded && !matches!(holder, Holder::OriginalPlayer(_)) {
             self.keep(store, holder, value.clone(), AttachmentWrite::Decoded)?;
         }
         Ok(Some(value))
@@ -487,7 +511,7 @@ impl<T: Clone + Send + Sync + 'static> AttachmentType<T> {
         if !self.has(store, holder)? {
             return Ok(None);
         }
-        let value = self.get_existing(store, holder);
+        let value = self.read_existing(store, holder, true);
         store.discard(holder, self.namespace, self.name, self.sync)?;
         value
     }
@@ -1182,7 +1206,7 @@ mod tests {
         assert_eq!(indexed_values(&index, &SYNCED), [(1, 8)]);
         assert_eq!(map.to_nbt(), saved);
         assert!(map.take_sync_changes().is_empty());
-        assert_eq!(COUNTER.get_existing(&mut map, Holder::Level), Ok(Some(42)));
+        assert_eq!(COUNTER.get(&mut map, Holder::Level), Ok(42));
         let decoded = rows(&index, &COUNTER);
         assert!(!Arc::ptr_eq(&before[0].entry, &decoded[0].entry));
         assert!(Arc::ptr_eq(
@@ -1583,7 +1607,7 @@ mod tests {
         // Another query type gets its own borrowed cache; ordinary reads still decode raw.
         assert_eq!(entry.read(&COUNTER), Ok(&42));
         assert!(std::ptr::eq(value, entry.read(&key).unwrap()));
-        assert_eq!(COUNTER.get_existing(&mut map, Holder::Level), Ok(Some(42)));
+        assert_eq!(COUNTER.get(&mut map, Holder::Level), Ok(42));
         let decoded = map.entry("test", "counter").unwrap().unwrap();
         assert!(matches!(
             decoded.read(&key),
