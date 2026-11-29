@@ -15,6 +15,30 @@ Use `--bundle DIR` if the runner lives elsewhere. `--prism-instance DIR` selects
 - The core keeps the embedded provider discovery, the existing encrypted join and verify handshakes, and provider-key verification of the original encoded texture value. The Ely.by verify requests disable redirects in both the proxy and direct engine. The proxy emits a startup marker when online authentication uses Ely.by. The Ely.by join transport and HTTP errors avoid logging provider-supplied details. The Mojang and ordinary custom discovery branches retain their existing agents and error handling.
 - `patch_ely_launcher.py` is deferred. The Windows canary uses the standalone runner.
 
+## Noelcraft update channel (launcher)
+
+With an Ely.by account, Play reads the signed catalogue at `noelcraft-horizon.duckdns.org/releases`
+(`launcher/src/backend/noelcraft_channel.rs`), replaces the launcher when the newest release
+publishes a newer one, then installs that release as `versions/noelcraft-vX.Y.Z` when it is newer
+than the newest one there. What a release must hold for that to work:
+
+- `index.json` with `index.sha256` signed for `noelcraft-prism-index`, and in each release
+  `SHA256SUMS` signed for its tag (`vX.Y.Z`, major from 1), covering `horizon-windows-x64.zip`,
+  `horizon-linux-x86_64.zip` and the launcher archives `horizon-launcher-windows-x64.zip` and
+  `horizon-launcher-linux-x86_64.tar.gz`.
+- The launcher in a release is built with `NOELCRAFT_RELEASE_PUBLIC_KEY` (which also turns off
+  Horizon's own launcher updates for it) and with `HORIZON_LAUNCHER_VERSION` set to the release's
+  version without the `v` (release `v1.0.1` → `1.0.1`). A launcher whose `--version` says anything
+  older is refused before it goes in: it would be downloaded again at every start.
+- The signature on `index.json` carries no date, so a server can keep serving an old signed
+  catalogue: releases never go backwards, but nothing tells a frozen catalogue from a quiet one.
+  Telling them apart needs the publisher to sign a date or a sequence number with the catalogue.
+
+Every Noelcraft version plays in one shared folder, `noelcraft-player` in the launcher's data
+folder; the first start takes over the player folder used last (a version's own
+`.local/ely-player`, or the extracted client's). After an update the two newest versions stay;
+an older one that still holds its own player files has them moved to `noelcraft-player-old/<tag>`.
+
 ## Linux tests
 
 Two tests are added. No existing tests are edited.

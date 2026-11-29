@@ -118,6 +118,13 @@ pub(super) struct ElyUi {
     prism: Option<PathBuf>,
     /// A launcher update replaced this binary: `Launcher::drain` restarts into it and plays.
     pub(super) restart: bool,
+    /// What the update before playing is doing, written by the thread that plays.
+    progress: SharedProgress,
+    /// The last `progress` the panel drew, so a change redraws it.
+    shown: Progress,
+    /// A play ended, and it may have installed or removed Noelcraft versions: `Launcher::drain`
+    /// reads the installed versions again for the Versions page.
+    pub(super) installed_changed: bool,
 }
 
 impl ElyUi {
@@ -139,6 +146,9 @@ impl ElyUi {
             play_error: None,
             prism: None,
             restart: false,
+            progress: SharedProgress::default(),
+            shown: Progress::default(),
+            installed_changed: false,
         };
         state.start(|| Answer::Status(ely::status()));
         state
@@ -204,7 +214,19 @@ impl ElyUi {
         });
     }
 
+    /// Takes what finished and the update's progress; true when the window has to redraw.
     pub(super) fn poll(&mut self) -> bool {
+        let progress = self
+            .progress
+            .lock()
+            .map(|progress| progress.clone())
+            .unwrap_or_default();
+        let moved = progress != self.shown;
+        self.shown = progress;
+        self.poll_answer() || moved
+    }
+
+    fn poll_answer(&mut self) -> bool {
         let Some(pending) = &self.pending else {
             return false;
         };
@@ -232,6 +254,7 @@ impl ElyUi {
             }
             Some(Answer::Play(result)) => {
                 self.playing = false;
+                self.installed_changed = true;
                 match result {
                     PlayResult::Done => {}
                     PlayResult::Error(error) => self.play_error = Some(error),
@@ -245,6 +268,7 @@ impl ElyUi {
             }
             None if self.playing => {
                 self.playing = false;
+                self.installed_changed = true;
                 self.play_error = Some("Le lancement de Noelcraft a été interrompu.".into());
             }
             None => self.account_error = Some("L’opération Ely.by a été interrompue."),
@@ -260,92 +284,155 @@ fn preset_server(bundle: &Path) -> Result<String, Notice> {
     ely::server_address(address.trim()).map_err(|_| SERVER_ERROR)
 }
 
-/// The folder of the Noelcraft version to play: the newest one the launcher installed, else the
-/// folder the launcher runs from (an extracted client).
-fn play_folder() -> PathBuf {
-    backend::installed()
-        .into_iter()
-        .find(|tag| backend::is_channel_tag(tag))
-        .map(|tag| backend::version_dir(&tag))
-        .or_else(|| {
-            env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent().map(Path::to_owned))
-        })
-        .unwrap_or_default()
+/// The folder the launcher runs from.
+fn launcher_folder() -> Option<PathBuf> {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned))
 }
 
-/// Brings the client and the launcher up to date before playing: the signed catalogue's newest
-/// release, installed when it is newer than the newest one here, and the launcher it publishes
-/// when that is newer than this one. Offline, or with no newer release, the newest installed
-/// build plays as it is; a failed install keeps the old one and says why. `Ok(true)` means a new
-/// launcher took this one's place, so the window has to restart before the game starts.
-fn bring_up_to_date() -> Result<bool, String> {
-    let newest_installed = backend::installed()
-        .into_iter()
-        .find(|tag| backend::is_channel_tag(tag));
+/// The folder the launcher runs from when it is an extracted Noelcraft client, which plays when
+/// no version is installed yet (offline, or a launcher without the release key).
+fn launcher_bundle() -> Option<PathBuf> {
+    launcher_folder().filter(|folder| ely::is_client_folder(folder))
+}
+
+/// The folder of the Noelcraft version to play: the newest one the launcher installed, else the
+/// extracted client the launcher runs from.
+fn play_folder() -> Option<PathBuf> {
+    backend::newest_noelcraft(&backend::installed())
+        .map(backend::version_dir)
+        .or_else(launcher_bundle)
+}
+
+/// What the update before playing is doing, for the Play panel. The thread that plays writes it;
+/// the window reads it at each `drain`.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Progress {
+    /// The step under way and how far it is, in whole percent.
+    step: Option<(&'static str, u8)>,
+    /// An update that failed while the build already here plays anyway.
+    notice: Option<String>,
+}
+
+type SharedProgress = std::sync::Arc<std::sync::Mutex<Progress>>;
+
+fn set_step(progress: &SharedProgress, step: Option<(&'static str, f32)>) {
+    if let Ok(mut shown) = progress.lock() {
+        shown.step = step.map(|(label, done)| (label, (done.clamp(0.0, 1.0) * 100.0) as u8));
+    }
+}
+
+fn set_notice(progress: &SharedProgress, notice: String) {
+    eprintln!("{notice}");
+    if let Ok(mut shown) = progress.lock() {
+        shown.notice = Some(notice);
+    }
+}
+
+/// Brings the client and the launcher up to date before playing: the launcher the signed
+/// catalogue's newest release publishes, when that is newer than this one, then the release itself
+/// when it is newer than the newest one here. Offline, or with no newer release, the build here
+/// plays as it is; a failed update leaves it in place and says why beside Play, and only stops
+/// the game when nothing is here to play. `Ok(true)` means a new launcher took this one's place:
+/// the window restarts into it, and its own code installs the game.
+fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
+    let installed = backend::installed();
+    let newest = backend::newest_noelcraft(&installed);
+    let fallback = newest.is_some() || launcher_bundle().is_some();
     let releases = match backend::noelcraft_releases() {
         Ok(releases) => releases,
-        Err(error) => {
-            return match newest_installed {
-                Some(_) => Ok(false),
-                None => Err(error),
-            }
+        Err(error) if fallback => {
+            eprintln!("Noelcraft update check: {error}");
+            return Ok(false);
         }
+        Err(error) => return Err(error),
     };
     let Some(release) = releases.iter().find(|r| r.asset.is_some()) else {
         return Ok(false);
     };
-    // The launcher first: a newer game build can then start under the new launcher at once.
-    let launcher = backend::update_launcher(release, |_| {})?;
-    let up_to_date = newest_installed
-        .as_deref()
-        .is_some_and(|installed| backend::compare_versions(installed, &release.tag).is_ge());
-    if !up_to_date {
-        backend::install_noelcraft(release, |_| {})?;
+    // Not again in the launcher that has just replaced its predecessor: should a release's
+    // launcher report another version than the release's, it would hand over forever.
+    if !plays_after_start() {
+        let updated = backend::update_launcher(release, |done| {
+            set_step(progress, Some(("Mise à jour du launcher…", done)))
+        });
+        set_step(progress, None);
+        match updated {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => set_notice(
+                progress,
+                format!("Mise à jour du launcher impossible, il reste tel quel.\n{error}"),
+            ),
+        }
     }
-    Ok(launcher)
+    let up_to_date =
+        newest.is_some_and(|tag| backend::compare_noelcraft(tag, &release.tag).is_ge());
+    if !up_to_date {
+        let installed = backend::install_noelcraft(release, |done| {
+            set_step(progress, Some(("Téléchargement de Noelcraft…", done)))
+        });
+        set_step(progress, None);
+        match installed {
+            // Older builds go while the game starts; the two newest stay.
+            Ok(()) => {
+                let kept = release.tag.clone();
+                std::thread::spawn(move || backend::prune_noelcraft(&kept));
+            }
+            // The server says whether the build here is still welcome.
+            Err(error) if fallback => set_notice(
+                progress,
+                format!("Mise à jour de Noelcraft impossible, la version déjà installée est lancée.\n{error}"),
+            ),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// The arguments the launcher restarts with after an update: its own, and [`PLAY_ELY`] once.
+fn restart_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<_> = args.collect();
+    if !args.iter().any(|a| a == PLAY_ELY) {
+        args.push(PLAY_ELY.into());
+    }
+    args
 }
 
 /// A launcher update took this binary's place: this process quits (its own file is already gone)
 /// and the new launcher starts with `--play-ely`, which plays as soon as its window is up.
 pub(super) fn restart_after_update() -> Result<(), String> {
     std::process::Command::new(backend::update_target())
-        .args(std::env::args_os().skip(1))
-        .arg(PLAY_ELY)
+        .args(restart_arguments(env::args_os().skip(1)))
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Launcher mis a jour, mais impossible de le relancer : {e}"))
+        .map_err(|e| format!("Launcher mis à jour, mais impossible de le relancer : {e}"))
 }
 
-fn play_bundle() -> PlayResult {
-    match bring_up_to_date() {
+fn play_bundle(progress: &SharedProgress) -> PlayResult {
+    match bring_up_to_date(progress) {
         Ok(false) => {}
         // A launcher replaced itself on disk: this process still runs the old code, so it hands
-        // over to the new one, which plays once started (`pending_play`).
+        // over to the new one, which plays once started (`play_after_start`).
         Ok(true) => return PlayResult::Restart,
         Err(error) => {
-            return PlayResult::Error(format!(
-                "Mise a jour de Noelcraft impossible.
-{error}"
-            ))
+            return PlayResult::Error(format!("Mise à jour de Noelcraft impossible.\n{error}"))
         }
     }
-    let bundle = play_folder();
-    if !bundle.is_dir() {
+    let Some(bundle) = play_folder() else {
         return PlayResult::Error("Dossier de Noelcraft introuvable.".into());
-    }
+    };
     let server = match preset_server(&bundle).or_else(|_| {
-        env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_owned))
+        launcher_folder()
             .ok_or(SERVER_ERROR)
             .and_then(|launcher| preset_server(&launcher))
     }) {
         Ok(server) => server,
         Err(error) => return PlayResult::Error(error.into()),
     };
-    match ely::play_in(&bundle, None, None, None, &server) {
+    let player = backend::noelcraft_player_dir(launcher_bundle().as_deref());
+    match ely::play_in(&bundle, None, None, None, &server, &player) {
         Ok(0) => PlayResult::Done,
         Ok(code) => PlayResult::Error(format!("Noelcraft s’est arrêté avec le code {code}.")),
         Err(error) if ely::is_missing_game(&error) => PlayResult::MissingGame(prism_executable()),
@@ -436,21 +523,42 @@ impl Launcher {
             && self.play_when_prepared.is_none()
     }
 
+    /// The launcher an update has just started (`--play-ely`) plays Noelcraft as soon as the
+    /// stored Ely.by account has been read, with that account selected: the window opens on
+    /// neither, and Play would otherwise start Horizon. With no account stored, it only opens.
+    pub(super) fn play_after_update(&mut self) {
+        if !self.play_after_start || self.ely_ui.pending.is_some() {
+            return;
+        }
+        self.play_after_start = false;
+        if self.ely_ui.profile.is_some() {
+            self.ely_ui.selected = true;
+            self.play_ely();
+        }
+    }
+
     pub(super) fn play_ely(&mut self) {
         if self.ely_can_start() && self.ely_ui.profile.is_some() {
             self.ely_ui.play_error = None;
             self.ely_ui.prism = None;
             self.ely_ui.playing = true;
-            self.ely_ui.start(|| Answer::Play(play_bundle()));
+            if let Ok(mut progress) = self.ely_ui.progress.lock() {
+                *progress = Progress::default();
+            }
+            let progress = self.ely_ui.progress.clone();
+            self.ely_ui
+                .start(move || Answer::Play(play_bundle(&progress)));
         }
     }
 
     pub(super) fn ely_play_panel(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let play = if self.ely_ui.playing {
-            div()
-                .child("Noelcraft en cours de lancement ou ouvert…")
-                .into_any_element()
+            let status = match self.ely_ui.shown.step {
+                Some((step, percent)) => format!("{step} {percent} %"),
+                None => "Noelcraft en cours de lancement ou ouvert…".into(),
+            };
+            div().child(status).into_any_element()
         } else if self.ely_can_start() {
             button("ely-play", "Jouer", Kind::Primary, &t)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -471,6 +579,13 @@ impl Launcher {
             .child("Noelcraft · Minecraft 26.3")
             .child(self.ely_ui.profile.clone().unwrap_or_default())
             .child(div().flex().child(play))
+            .children(
+                self.ely_ui
+                    .shown
+                    .notice
+                    .clone()
+                    .map(|notice| div().text_color(t.muted).whitespace_normal().child(notice)),
+            )
             .children(
                 self.ely_ui
                     .play_error
@@ -716,6 +831,14 @@ mod tests {
         form.refused(SignInAttempt::new().ok(), SignInError::TotpRequired);
         assert!(form.challenge.is_none());
         assert!(form.error.is_none());
+    }
+
+    /// A launcher restarted after an update that updates again keeps one `--play-ely`.
+    #[test]
+    fn a_restart_carries_play_ely_once() {
+        let first = restart_arguments(std::iter::empty());
+        assert_eq!(first, [PLAY_ELY]);
+        assert_eq!(restart_arguments(first.into_iter()), [PLAY_ELY]);
     }
 
     #[test]

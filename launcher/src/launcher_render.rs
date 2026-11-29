@@ -16,11 +16,9 @@ impl Render for Launcher {
         if std::mem::take(&mut self.restyle) {
             self.theme = self.settings_theme(window);
         }
-        // Started by the launcher this one just updated from: play Noelcraft once, on the first
-        // frame the window draws (the account's session is already stored).
-        if std::mem::take(&mut self.play_after_start) {
-            self.play();
-        }
+        // Started by the launcher this one just updated from: play Noelcraft once its stored
+        // Ely.by account has been read.
+        self.play_after_update();
         glass_ui::set_on(self.theme.glass);
         glass_ui::set_light(!self.theme.dark);
         glass::set_light(!self.theme.dark);

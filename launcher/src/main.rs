@@ -268,8 +268,8 @@ struct QueuedInstall {
 struct Launcher {
     theme: Theme,
     page: Page,
-    /// Started by a launcher that updated itself and handed over: play Noelcraft once the
-    /// window is up (`--play-ely`).
+    /// Started by a launcher that updated itself and handed over: play Noelcraft once the stored
+    /// Ely.by account is read (`--play-ely`, `Launcher::play_after_update`).
     play_after_start: bool,
     /// The page under the glass Settings dialog: the last one shown before it opened.
     behind: Page,

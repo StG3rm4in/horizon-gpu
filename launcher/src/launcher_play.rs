@@ -53,8 +53,10 @@ impl Launcher {
     /// Installs a Noelcraft release: the Ely.by path plays its own folder, so it needs no
     /// instance nor Horizon preparation.
     pub(crate) fn install_noelcraft(&mut self, release: &Release) {
+        // Play may be installing a Noelcraft build itself just now.
         if release.asset.is_none()
             || self.installing.is_some()
+            || self.ely_ui.playing
             || self.removing.contains(&release.tag)
         {
             return;

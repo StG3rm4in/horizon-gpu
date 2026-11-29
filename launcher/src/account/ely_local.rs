@@ -398,23 +398,41 @@ pub fn play(
     let bundle = bundle
         .canonicalize()
         .map_err(|_| tr("Indiquez le dossier extrait du client Noelcraft avec --bundle DIR."))?;
-    play_in(&bundle, prism_instance, minecraft, java_override, server)
+    let game_dir = bundle.join(".local/ely-player");
+    play_in(
+        &bundle,
+        prism_instance,
+        minecraft,
+        java_override,
+        server,
+        &game_dir,
+    )
+}
+
+/// Whether `dir` holds a Noelcraft client [`play_in`] can start: its two programs and its
+/// research lock.
+pub fn is_client_folder(dir: &Path) -> bool {
+    let suffix = env::consts::EXE_SUFFIX;
+    dir.join(format!("horizon-prepare{suffix}")).is_file()
+        && dir.join(format!("horizon-client{suffix}")).is_file()
+        && dir.join("research-lock.json").is_file()
 }
 
 /// [`play`] on an already resolved folder: a Noelcraft version the launcher installed
-/// (`noelcraft-vX.Y.Z`), played with the same handoff.
+/// (`noelcraft-vX.Y.Z`), played with the same handoff, its game files in `game_dir`.
 pub fn play_in(
     bundle: &Path,
     prism_instance: Option<&Path>,
     minecraft: Option<&Path>,
     java_override: Option<&Path>,
     server: &str,
+    game_dir: &Path,
 ) -> Result<i32, String> {
     let suffix = env::consts::EXE_SUFFIX;
     let prepare = bundle.join(format!("horizon-prepare{suffix}"));
     let client = bundle.join(format!("horizon-client{suffix}"));
     let lock = metadata(&bundle.join("research-lock.json"));
-    if !prepare.is_file() || !client.is_file() || !bundle.join("research-lock.json").is_file() {
+    if !is_client_folder(bundle) {
         return Err(
             tr("Indiquez le dossier extrait du client Noelcraft avec --bundle DIR.").into(),
         );
@@ -432,7 +450,6 @@ pub fn play_in(
     let sources = game_sources(prism_instance, minecraft, appdata.as_deref())?;
     let java_override = java_override.map(checked_java_home).transpose()?;
     let resources = bundle.join(".local/ely-resources");
-    let game_dir = bundle.join(".local/ely-player");
     let java = prepare_first(&sources, |source| {
         let java = java_override
             .clone()
@@ -450,7 +467,7 @@ pub fn play_in(
         }
         Ok(java)
     })?;
-    fs::create_dir_all(&game_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
 
     let session = super::refresh()?.game_session();
     let mut game = client_command(&client, bundle, java.as_deref(), server)
@@ -458,9 +475,9 @@ pub fn play_in(
         .arg("--resources")
         .arg(resources)
         .arg("--game-dir")
-        .arg(&game_dir)
+        .arg(game_dir)
         .arg("--home")
-        .arg(&game_dir)
+        .arg(game_dir)
         .arg("--server")
         .arg(server)
         .stdin(Stdio::piped())

@@ -4,6 +4,10 @@ use super::*;
 impl Launcher {
     pub(crate) fn drain(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
         let mut changed = self.ely_ui.poll();
+        // Play may have installed a Noelcraft version, or removed old ones.
+        if std::mem::take(&mut self.ely_ui.installed_changed) {
+            self.installed = backend::installed();
+        }
         if std::mem::take(&mut self.ely_ui.restart) {
             match ely_gui::restart_after_update() {
                 Ok(()) => {
@@ -216,6 +220,14 @@ impl Launcher {
                         self.perf.record_since(name, started);
                     }
                     match result {
+                        // A Noelcraft build plays from the Ely.by panel: Horizon's selection
+                        // stays where it is, and only Noelcraft's own builds are pruned.
+                        Ok(()) if backend::is_channel_tag(&tag) => {
+                            let tx = self.tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(Msg::Pruned(backend::prune_noelcraft(&tag)));
+                            });
+                        }
                         Ok(()) => {
                             if as_update.is_some()
                                 && horizon_launcher::nightly::date_of(&tag).is_some()

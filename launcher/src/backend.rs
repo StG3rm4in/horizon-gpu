@@ -757,9 +757,25 @@ pub fn install_noelcraft(release: &Release, progress: impl Fn(f32)) -> Result<()
     noelcraft_channel::install(release, &versions_dir(), progress)
 }
 
-/// The game folder a Noelcraft version plays in.
-pub fn noelcraft_game_dir(tag: &str) -> PathBuf {
-    noelcraft_channel::game_dir(tag)
+/// The game folder every Noelcraft version plays in, taken over the first time from the folder
+/// the player used last (an installed version's own, or the extracted client's in `bundle`).
+pub fn noelcraft_player_dir(bundle: Option<&Path>) -> PathBuf {
+    noelcraft_channel::player_dir(bundle)
+}
+
+/// The newest Noelcraft version among `installed` (by version number).
+pub fn newest_noelcraft(installed: &[String]) -> Option<&str> {
+    noelcraft_channel::newest(installed)
+}
+
+/// Orders two Noelcraft tags by version ([`compare_versions`] reads them all as equal).
+pub fn compare_noelcraft(a: &str, b: &str) -> std::cmp::Ordering {
+    noelcraft_channel::compare(a, b)
+}
+
+/// Removes the Noelcraft versions an install of `kept` made out of date (the two newest stay).
+pub fn prune_noelcraft(kept: &str) -> Vec<String> {
+    noelcraft_channel::prune(kept)
 }
 
 /// The game's builds in `list`, newest first. A Nightly is listed under the version it installs as
@@ -3640,7 +3656,16 @@ fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
 pub fn releases_and_updates(
     on_releases: impl FnOnce(Result<Vec<Release>, String>),
 ) -> Result<Updates, String> {
-    releases_and_updates_with(release_list, installed, launcher_releases_in, on_releases)
+    // A Noelcraft launcher updates from its own channel when it plays: Horizon's launcher
+    // releases would replace it with one that has no Noelcraft in it.
+    let launchers = |list: &serde_json::Value| {
+        if noelcraft_channel::owns_launcher() {
+            Vec::new()
+        } else {
+            launcher_releases_in(list)
+        }
+    };
+    releases_and_updates_with(release_list, installed, launchers, on_releases)
 }
 
 fn releases_and_updates_with(
@@ -4118,9 +4143,10 @@ pub(crate) fn new_stage_folder(work: &Path) -> Result<PathBuf, String> {
 }
 
 /// Downloads a channel launcher archive into `stage` and unpacks the launcher binary inside it, the
-/// way [`fill_stage`] does for a GitHub launcher release: the same `download.zip`, `unpacked/`
-/// layout, so [`place_checked`] checks and places it unchanged. `sha256` is the channel's signed
-/// digest of the archive.
+/// way [`fill_stage`] does for a GitHub launcher release: the same `download.<ending>` (the
+/// ending says how [`place_checked`] opens it again: a `.tar.gz` on Linux, a `.zip` on Windows)
+/// and `unpacked/` layout, so [`place_checked`] checks and places it unchanged. `sha256` is the
+/// channel's signed digest of the archive.
 pub(crate) fn stage_channel_launcher(
     stage: &Path,
     tag: &str,
@@ -4129,10 +4155,19 @@ pub(crate) fn stage_channel_launcher(
     sha256: &str,
     progress: &impl Fn(f32),
 ) -> Result<Staged, String> {
-    let archive = stage.join("download.zip");
-    download(url, size, sha256, &archive, progress)?;
+    download(url, size, sha256, &stage.join(archive_name(url)), progress)?;
+    unpack_channel_stage(stage, tag, url, sha256)
+}
+
+/// Unpacks the launcher archive [`stage_channel_launcher`] downloaded from `url` into `stage`.
+fn unpack_channel_stage(
+    stage: &Path,
+    tag: &str,
+    url: &str,
+    sha256: &str,
+) -> Result<Staged, String> {
     let unpacked = stage.join(UNPACKED);
-    unpack(&archive, url, &unpacked)?;
+    unpack(&stage.join(archive_name(url)), url, &unpacked)?;
     let binary =
         find_file(&unpacked, LAUNCHER_BINARY).ok_or("The download has no launcher binary.")?;
     Ok(Staged {
@@ -4415,9 +4450,14 @@ pub fn place_staged(staged: &Staged) -> Result<(), String> {
             )
         })?,
     }
-    // An installed launcher's Uninstall entry names the new version (installer.rs).
+    // An installed launcher's Uninstall entry names the new version (installer.rs): a
+    // `launcher@` release's, or a Noelcraft release's (`noelcraft-v1.0.1` → 1.0.1).
     #[cfg(windows)]
-    crate::installer::after_update(launcher_version(&staged.tag).unwrap_or(VERSION));
+    crate::installer::after_update(
+        launcher_version(&staged.tag)
+            .or_else(|| noelcraft_channel::version_of(&staged.tag))
+            .unwrap_or(VERSION),
+    );
     Ok(())
 }
 
@@ -6471,6 +6511,39 @@ pub fn {f}("
             fs::read(theirs.join("download.zip")).unwrap(),
             b"their download"
         );
+        let _ = fs::remove_dir_all(work);
+    }
+
+    /// A Noelcraft launcher published as a `.tar.gz` (Linux) is opened as one again when it is
+    /// checked before going in, as a `.zip` (Windows) is.
+    #[test]
+    fn a_channel_launcher_archive_is_checked_in_its_own_format() {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let binary = b"new launcher";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(binary.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar.append_data(&mut header, LAUNCHER_BINARY, &binary[..])
+            .unwrap();
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let sha256 = horizon_release_sign::sha256_hex(&archive);
+        let url = "https://example.invalid/download/v1.0.1/horizon-launcher-linux-x86_64.tar.gz";
+
+        let work = scratch("channel-stage");
+        let stage = new_stage_folder(&work).unwrap();
+        fs::write(stage.join(archive_name(url)), &archive).unwrap();
+        let staged = unpack_channel_stage(&stage, "noelcraft-v1.0.1", url, &sha256).unwrap();
+        let mut placed = None;
+        place_checked(&work, &staged, |checked| {
+            placed = Some(fs::read(&checked.payload).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(placed.as_deref(), Some(&binary[..]));
         let _ = fs::remove_dir_all(work);
     }
 

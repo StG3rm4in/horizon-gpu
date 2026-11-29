@@ -44,6 +44,10 @@ struct Cli {
     /// Print JSON instead of text, where a command has something to report
     #[arg(long, global = true)]
     json: bool,
+    /// Opens the window and plays Noelcraft at once: the restart after a Noelcraft launcher update
+    /// carries it (`ely_gui::PLAY_ELY`, read there from the arguments).
+    #[arg(long = "play-ely", hide = true)]
+    _play_ely: bool,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -3898,6 +3902,13 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["horizon-launcher", "completions"]).is_err());
         assert!(Cli::try_parse_from(["horizon-launcher", "completions", "unknown"]).is_err());
+    }
+
+    /// The restart after a Noelcraft launcher update opens the window: `--play-ely` is no command.
+    #[test]
+    fn the_restart_after_a_noelcraft_update_opens_the_window() {
+        let cli = Cli::try_parse_from(["horizon-launcher", "--play-ely"]).unwrap();
+        assert!(cli.command.is_none());
     }
 
     #[test]

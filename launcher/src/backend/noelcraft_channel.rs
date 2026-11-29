@@ -4,11 +4,16 @@
 //! Nothing here trusts the site: the catalogue (index.json) is only read when its signed checksum
 //! matches, and a release's ZIP only installs when its SHA-256 is in that release's signed
 //! SHA256SUMS. Tags are `vX.Y.Z`, the same shape the Prism wrapper reads.
+//!
+//! Horizon's own order ([`super::compare_versions`]) reads every `noelcraft-` tag as the same,
+//! lowest version, which keeps these builds out of Horizon's updates and selection; only
+//! [`compare`] orders them among themselves.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use horizon_release_sign::{check, parse_keys, sha256_hex, signed_digest, PublicKey, Sha256};
 
@@ -39,6 +44,34 @@ fn published_tag(tag: &str) -> Option<&str> {
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         && parts[0].parse::<u32>().is_ok_and(|major| major != 0);
     numbered.then_some(rest)
+}
+
+/// The version a channel tag publishes (`noelcraft-v1.0.10` → `1.0.10`), or None.
+pub fn version_of(tag: &str) -> Option<&str> {
+    published_tag(tag)?.strip_prefix('v')
+}
+
+/// Orders two Noelcraft tags by their version: `noelcraft-v1.0.10` after `noelcraft-v1.0.9`. A
+/// tag that is not a channel version comes before every one that is.
+pub fn compare(a: &str, b: &str) -> Ordering {
+    let order = |tag| published_tag(tag).map(super::release_order);
+    order(a).cmp(&order(b))
+}
+
+/// The newest Noelcraft version among `installed`.
+pub fn newest(installed: &[String]) -> Option<&str> {
+    installed
+        .iter()
+        .map(String::as_str)
+        .filter(|tag| published_tag(tag).is_some())
+        .max_by(|a, b| compare(a, b))
+}
+
+/// Whether this launcher is a Noelcraft build (it carries the channel's release key): it then
+/// updates from this channel only, never from Horizon's launcher releases, which would replace
+/// it with a launcher that has no Noelcraft in it.
+pub fn owns_launcher() -> bool {
+    option_env!("NOELCRAFT_RELEASE_PUBLIC_KEY").is_some_and(|key| !key.trim().is_empty())
 }
 
 fn platform() -> Option<(&'static str, &'static str)> {
@@ -192,7 +225,7 @@ pub fn releases() -> Result<Vec<Release>, String> {
             nightly: None,
         });
     }
-    out.sort_by(|a, b| super::compare_versions(&b.tag, &a.tag));
+    out.sort_by(|a, b| compare(&b.tag, &a.tag));
     Ok(out)
 }
 
@@ -326,39 +359,59 @@ fn safe_component(part: &str) -> bool {
         .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
 }
 
+/// Whether the launcher in place, which reports version `in_place` (`horizon-launcher
+/// --version`), is already the one release `tag` publishes or a newer one. The channel builds
+/// each release's launcher under the release's version (`noelcraft-v1.0.1` → `1.0.1`).
+fn launcher_is_current(in_place: &str, tag: &str) -> bool {
+    version_of(tag)
+        .is_none_or(|version| super::compare_launcher_versions(in_place, version).is_ge())
+}
+
 /// Replaces this launcher with the one `release` publishes, through the launcher's own staged
 /// update (signed SHA-256 checked again just before the file goes in). The running window keeps
 /// working; a restart starts the new one. No newer launcher in the release, or a launcher that
-/// may not replace itself (a development build, `HORIZON_LAUNCHER_NO_SELF_UPDATE`), does nothing.
+/// may not replace itself (a development build, `HORIZON_LAUNCHER_NO_SELF_UPDATE`, one in a
+/// read-only folder or an AppImage, for which the channel publishes no build), does nothing.
 ///
 /// `Ok(true)` means a new launcher is now in place.
 pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool, String> {
-    if !super::self_update_allowed() || super::cannot_replace_itself() {
+    if !super::self_update_allowed()
+        || super::cannot_replace_itself()
+        || super::appimage_path().is_some()
+    {
         return Ok(false);
     }
     let Some((url, size)) = launcher_of(release) else {
         return Ok(false);
     };
-    let published = published_tag(&release.tag)
-        .ok_or_else(|| format!("{} is not a Noelcraft version.", release.tag))?;
-    let asset = launcher_asset().ok_or("Noelcraft has no launcher for this system.")?;
-    // The launcher in place, when it reports a version (a release build does; a development one
-    // often doesn't, and is then left alone by `self_update_allowed` above). A channel release
-    // carries its launcher under the same version: when the one in place is already that version
-    // or newer, there is nothing to download.
-    if let Some(in_place) = super::installed_launcher_version(&super::update_target()) {
-        if super::compare_launcher_versions(&in_place, &release.tag).is_ge() {
-            return Ok(false);
-        }
-    }
-    let expected = {
-        let agent = agent();
-        signed(&agent, published, asset, &keys()?)?
+    let tag = release.tag.as_str();
+    let (Some(published), Some(version)) = (published_tag(tag), version_of(tag)) else {
+        return Err(format!("{tag} is not a Noelcraft version."));
     };
+    let asset = launcher_asset().ok_or("Noelcraft has no launcher for this system.")?;
+    let target = super::update_target();
+    // The version of the file in place, which another window or the command line may have
+    // replaced since this one started; this process's own when it can't tell.
+    let in_place =
+        || super::installed_launcher_version(&target).unwrap_or_else(|| super::VERSION.to_owned());
+    if launcher_is_current(&in_place(), tag) {
+        return Ok(false);
+    }
+    let expected = signed(&agent(), published, asset, &keys()?)?;
     let work = super::update_work_dir();
     let stage = super::new_stage_folder(&work)?;
-    let staged =
-        super::stage_channel_launcher(&stage, &release.tag, &url, size, &expected, &progress);
+    let staged = super::stage_channel_launcher(&stage, tag, &url, size, &expected, &progress)
+        .and_then(|staged| {
+            // A launcher built under another version would look out of date at every start: it
+            // would be downloaded again each time, and the restart into it would update again.
+            match super::installed_launcher_version(&staged.payload) {
+                Some(reported) if launcher_is_current(&reported, tag) => Ok(staged),
+                reported => Err(format!(
+                    "The launcher in {tag} reports version {}, not {version}: it was not installed.",
+                    reported.as_deref().unwrap_or("?")
+                )),
+            }
+        });
     let staged = match staged {
         Ok(staged) => staged,
         Err(e) => {
@@ -366,17 +419,121 @@ pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool
             return Err(e);
         }
     };
-    let placed = super::lock_update(&super::update_lock_file(&super::update_target()))
-        .and_then(|_lock| super::place_checked(&work, &staged, super::place_staged));
+    let placed = super::lock_update(&super::update_lock_file(&target)).and_then(|_lock| {
+        // Another window may have put this release in while this one downloaded it.
+        if launcher_is_current(&in_place(), tag) {
+            return Ok(false);
+        }
+        super::place_checked(&work, &staged, super::place_staged).map(|()| true)
+    });
     super::remove_stage(&work, &staged.payload);
-    placed?;
+    let placed = placed?;
     progress(1.0);
-    Ok(true)
+    Ok(placed)
 }
 
-/// The game folder of a Noelcraft version: the launcher keeps it beside the version's own files.
-pub fn game_dir(tag: &str) -> PathBuf {
-    super::version_dir(tag).join(".local/ely-player")
+/// Where a Noelcraft folder keeps the player's files when it plays them itself: an extracted
+/// client, or a version installed by a launcher from before [`player_dir`].
+const OWN_PLAYER_DIR: &str = ".local/ely-player";
+
+/// The game folder every Noelcraft version plays in (options, servers, screenshots, packs), so an
+/// update keeps them. The first time, it takes over the folder the player used last: a version's
+/// own (earlier launchers gave each version one, and an update started from an empty one) or the
+/// extracted client's in `bundle`.
+pub fn player_dir(bundle: Option<&Path>) -> PathBuf {
+    let shared = super::data_dir().join("noelcraft-player");
+    if shared.exists() {
+        return shared;
+    }
+    let mut candidates: Vec<PathBuf> = super::installed()
+        .iter()
+        .filter(|tag| published_tag(tag).is_some())
+        .map(|tag| super::version_dir(tag).join(OWN_PLAYER_DIR))
+        .collect();
+    candidates.extend(bundle.map(|bundle| bundle.join(OWN_PLAYER_DIR)));
+    adopt_player_dir(&shared, candidates)
+}
+
+/// Moves the most recently used of `candidates` to `shared` and returns where the game plays: in
+/// `shared`, or where that folder still is when it can't move (a game open from it on Windows),
+/// to be taken over at the next start.
+fn adopt_player_dir(shared: &Path, candidates: Vec<PathBuf>) -> PathBuf {
+    let Some(last) = candidates
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .max_by_key(|dir| last_used(dir))
+    else {
+        return shared.to_owned();
+    };
+    if let Some(parent) = shared.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    match fs::rename(&last, shared) {
+        Ok(()) => shared.to_owned(),
+        Err(_) => last,
+    }
+}
+
+/// When the game last wrote its options in `dir` (it does at every start), else the folder's time.
+fn last_used(dir: &Path) -> Option<SystemTime> {
+    [dir.join("options.txt"), dir.to_owned()]
+        .iter()
+        .filter_map(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
+        .max()
+}
+
+/// How many Noelcraft versions stay installed after an update: the new one, and the one before
+/// it to go back to from the Versions page.
+const KEEP: usize = 2;
+
+/// The Noelcraft versions to remove once `kept` is installed: all but the [`KEEP`] newest, never
+/// `kept`, and never a Horizon build.
+fn stale(installed: &[String], kept: &str) -> Vec<String> {
+    let mut channel: Vec<&String> = installed
+        .iter()
+        .filter(|tag| published_tag(tag).is_some())
+        .collect();
+    channel.sort_by(|a, b| compare(b, a));
+    channel
+        .into_iter()
+        .skip(KEEP)
+        .filter(|tag| *tag != kept)
+        .cloned()
+        .collect()
+}
+
+/// Removes the Noelcraft versions an install of `kept` left out of date, unless the player turned
+/// automatic removal off, keeping those a game still runs from. A version that still holds its
+/// own player files has them moved to `noelcraft-player-old/<tag>` first, never deleted. Returns
+/// the versions removed.
+pub fn prune(kept: &str) -> Vec<String> {
+    if !super::Settings::load().auto_prune() {
+        return Vec::new();
+    }
+    let mut gone = Vec::new();
+    for tag in stale(&super::installed(), kept) {
+        if super::in_use(&tag) {
+            eprintln!("Keeping old Noelcraft version {tag}: the game is running from it.");
+            continue;
+        }
+        let own = super::version_dir(&tag).join(OWN_PLAYER_DIR);
+        if own.is_dir() {
+            let aside = super::data_dir().join("noelcraft-player-old").join(&tag);
+            let moved = aside
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::rename(&own, &aside));
+            if let Err(e) = moved {
+                eprintln!("Keeping old Noelcraft version {tag}: its player files stay ({e}).");
+                continue;
+            }
+        }
+        match super::remove(&tag) {
+            Ok(()) => gone.push(tag),
+            Err(e) => eprintln!("Could not remove old Noelcraft version {tag}: {e}"),
+        }
+    }
+    gone
 }
 
 #[cfg(test)]
@@ -402,5 +559,93 @@ mod tests {
             assert!(published_tag(tag).is_none(), "{tag}");
         }
         assert!(!is_channel_tag("nightly-2026-11-28-0c02067"));
+    }
+
+    fn tags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|t| t.to_string()).collect()
+    }
+
+    /// Versions order by number, not as text, so the newest build is installed and played.
+    #[test]
+    fn channel_versions_order_by_number() {
+        assert_eq!(
+            compare("noelcraft-v1.0.10", "noelcraft-v1.0.9"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare("noelcraft-v2.0.0", "noelcraft-v10.0.0"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare("noelcraft-v1.2.0", "noelcraft-v1.2.0"),
+            Ordering::Equal
+        );
+        let installed = tags(&[
+            "v0.2.97",
+            "noelcraft-v1.0.9",
+            "nightly-2026-11-28-0c02067",
+            "noelcraft-v1.0.10",
+            "noelcraft-v1.0.2",
+        ]);
+        assert_eq!(newest(&installed), Some("noelcraft-v1.0.10"));
+        assert_eq!(newest(&tags(&["v0.2.97"])), None);
+    }
+
+    /// The launcher in place is compared with the release's own version: one built as 0.2.0 is
+    /// replaced by release 1.0.1's, which then counts as current.
+    #[test]
+    fn a_launcher_is_current_from_the_release_version_on() {
+        assert!(!launcher_is_current("0.2.0", "noelcraft-v1.0.1"));
+        assert!(!launcher_is_current("1.0.0", "noelcraft-v1.0.1"));
+        assert!(launcher_is_current("1.0.1", "noelcraft-v1.0.1"));
+        assert!(launcher_is_current("1.0.2", "noelcraft-v1.0.1"));
+        assert!(!launcher_is_current("1.0.9", "noelcraft-v1.0.10"));
+    }
+
+    /// After an update the two newest Noelcraft builds stay, whatever the folder order, and no
+    /// Horizon build is touched.
+    #[test]
+    fn an_update_keeps_the_two_newest_noelcraft_builds() {
+        let installed = tags(&[
+            "noelcraft-v1.0.2",
+            "v0.2.97",
+            "noelcraft-v1.0.10",
+            "noelcraft-v1.0.9",
+            "noelcraft-v1.0.1",
+        ]);
+        assert_eq!(
+            stale(&installed, "noelcraft-v1.0.10"),
+            tags(&["noelcraft-v1.0.2", "noelcraft-v1.0.1"])
+        );
+        // A build installed by hand stays even when it is older.
+        assert_eq!(
+            stale(&installed, "noelcraft-v1.0.1"),
+            tags(&["noelcraft-v1.0.2"])
+        );
+    }
+
+    /// The shared player folder takes over the one the player used last, files and all.
+    #[test]
+    fn the_shared_player_folder_takes_over_the_last_used_one() {
+        let root = tempfile::tempdir().unwrap();
+        let old = root.path().join("noelcraft-v1.0.0/.local/ely-player");
+        let last = root.path().join("noelcraft-v1.0.1/.local/ely-player");
+        for (dir, age) in [(&old, 3600), (&last, 60)] {
+            fs::create_dir_all(dir).unwrap();
+            let options = fs::File::create(dir.join("options.txt")).unwrap();
+            options
+                .set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        }
+        let shared = root.path().join("data/noelcraft-player");
+        let missing = root.path().join("bundle/.local/ely-player");
+        let played = adopt_player_dir(&shared, vec![old.clone(), last.clone(), missing]);
+        assert_eq!(played, shared);
+        assert!(shared.join("options.txt").is_file());
+        assert!(!last.exists());
+        assert!(old.join("options.txt").is_file());
+        // Nothing to take over: the shared folder is used as it is.
+        let fresh = root.path().join("fresh");
+        assert_eq!(adopt_player_dir(&fresh, Vec::new()), fresh);
     }
 }
