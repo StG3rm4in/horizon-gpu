@@ -9,24 +9,25 @@ use super::{Dim, Game};
 use glam::{DVec3, Mat4, Quat, Vec3};
 use horizon_assets::{
     bake::{bake_flat_face, default_uv},
-    item_model::DisplayContext,
+    item_model::{DisplayContext, OwnerState},
     model::{Direction, Material},
 };
 use horizon_client::{
     block_entity_render::{TEXT_OVER_OUTLINE, diffuse, diffuse_lights, vertex_light},
+    cit::Hand as CitHand,
     containers::{BlockEntity, ModRevision},
     fast_hash::FxHashMap,
     gfx::Cull,
     hud::Rect,
     items::ItemStack,
     mesher::Vertex,
-    mobs::model_layers,
+    mobs::{Mob, Species, gear, model_layers},
     text::Text,
 };
 use horizon_world::registry::BlockStateId;
 #[cfg(test)]
 use mod_api::prelude::*;
-use mod_api::{Identifier, ModelError, ModelPart, ModelRef};
+use mod_api::{EquipmentSlot, Identifier, ModelError, ModelPart, ModelRef};
 
 /// Atlas-resolved standalone geometry, indexed by model slot and resource generation.
 pub(super) struct StandaloneGeometry {
@@ -1340,7 +1341,103 @@ impl Game<'_> {
         // ShelfBlockEntity.position(): Vec3.atCenterOf(getBlockPos()).
         let owner = owner_yaw
             .map(|yaw| super::item_draw::owner_at(draw.block.map(|c| f64::from(c) + 0.5), yaw, ""));
-        let item = self.resolve_item(stack, display, owner.as_ref(), seed);
+        self.draw_item_with_owner(draw, stack, display, owner.as_ref(), seed, CitHand::Main)
+    }
+
+    /// Draws the stack for a living renderer using its equipment and item owner state.
+    pub(super) fn native_draw_equipment(
+        &self,
+        draw: &mut BlockEntityDraw,
+        mob: &Mob,
+        slot: EquipmentSlot,
+        display: DisplayContext,
+    ) -> bool {
+        use horizon_items::equipment::{HEAD, MAINHAND, OFFHAND};
+
+        let (equipment_slot, gear_slot, hand) = match slot {
+            EquipmentSlot::MainHand => (MAINHAND, gear::MAIN, CitHand::Main),
+            EquipmentSlot::OffHand => (OFFHAND, gear::OFF, CitHand::Off),
+            EquipmentSlot::Head => (HEAD, gear::HEAD, CitHand::Main),
+            _ => return false,
+        };
+        let Some(stack) = mob.extra.slot_stack(equipment_slot) else {
+            return false;
+        };
+        if stack.count == 0 || &*stack.item == "minecraft:air" {
+            return false;
+        }
+
+        let held = equipment_slot != HEAD;
+        let off_hand = equipment_slot == OFFHAND;
+        let mut owner = super::item_draw::owner_at(
+            [mob.position.x, mob.position.y, mob.position.z],
+            mob.body_yaw,
+            &mob.kind.id,
+        );
+        if held {
+            owner.main_arm_left = mob.main_arm_left();
+            owner.fishing_cast_with_this_item =
+                (mob.extra.main_hand_id() == Some("minecraft:fishing_rod")) != off_hand
+                    && self
+                        .remote_hooks
+                        .iter()
+                        .any(|hook| hook.owner_fishing && hook.owner == mob.id);
+            if off_hand == mob.extra.using_off_hand && mob.extra.using_item > 0 {
+                owner.using_this_item = true;
+                owner.use_duration = 72_000;
+                owner.use_item_remaining_ticks = 72_000 - mob.extra.using_item;
+                owner.crossbow_charge_duration = 25;
+            }
+        }
+
+        // These rendering-only overlays match the vanilla layers' inputs.
+        // Borrow the stored stack directly when there is nothing to overlay.
+        let item = &*stack.item;
+        let witch_potion = held
+            && mob.species() == Species::Witch
+            && item != "minecraft:potion"
+            && horizon_client::mobs::witch::holds_potion(item);
+        let enchanted = gear::enchanted(mob, gear_slot);
+        let charged = held && item == "minecraft:crossbow" && mob.extra.flag2;
+        let adjusted = (witch_potion || enchanted || charged).then(|| {
+            let mut stack = if witch_potion {
+                ItemStack::new("minecraft:potion", 1).with_potion(item)
+            } else {
+                stack.clone()
+            };
+            if enchanted {
+                stack.enchant("minecraft:unbreaking", 1);
+            }
+            if charged {
+                stack.data_mut().charged = vec![ItemStack::new("minecraft:arrow", 1)];
+            }
+            stack
+        });
+
+        // ItemModelResolver.updateForLiving uses the entity id plus the display ordinal.
+        let seed = (mob.id as i32).wrapping_add(display as i32);
+        let start = draw.vertices.len();
+        self.draw_item_with_owner(
+            draw,
+            adjusted.as_ref().unwrap_or(stack),
+            display,
+            Some(&owner),
+            seed,
+            hand,
+        );
+        draw.vertices.len() > start
+    }
+
+    fn draw_item_with_owner(
+        &self,
+        draw: &mut BlockEntityDraw,
+        stack: &ItemStack,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        seed: i32,
+        hand: CitHand,
+    ) -> bool {
+        let item = self.resolve_item_in_hand(stack, display, owner, seed, hand);
         if item.is_empty() {
             return false;
         }
@@ -2056,10 +2153,7 @@ mod tests {
                 &mut expected,
             );
             assert!(!expected.is_empty());
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
+            let mut drawn = GameBlockEntityDrawContext::new(game, &mut surface);
             assert_eq!(drawn.model(model, 0xFF12_3456), Ok(()));
             let bytes = |vertices: &[Vertex]| bytemuck::cast_slice::<_, u8>(vertices).to_vec();
             assert_eq!(bytes(&surface.vertices), bytes(&expected));
@@ -2246,10 +2340,7 @@ mod tests {
             spun.poses = vec![local];
             spun.spin([0.0, 1.0, 0.0], [0.5; 3], 0.0, 0.0);
             {
-                let mut ctx = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut spun,
-                };
+                let mut ctx = GameBlockEntityDrawContext::new(game, &mut spun);
                 ctx.model(model, tint).unwrap();
             }
             let mut kept = draw();
@@ -2257,10 +2348,7 @@ mod tests {
             kept.light = 0xF0F0;
             kept.poses = vec![local];
             {
-                let mut ctx = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut kept,
-                };
+                let mut ctx = GameBlockEntityDrawContext::new(game, &mut kept);
                 ctx.model(model, tint).unwrap();
                 ctx.keep();
             }
@@ -2295,10 +2383,7 @@ mod tests {
             deferred.light = 0xF0F0;
             deferred.poses = vec![local];
             {
-                let mut ctx = GameBlockEntityDrawContext {
-                    game,
-                    surface: &mut deferred,
-                };
+                let mut ctx = GameBlockEntityDrawContext::new(game, &mut deferred);
                 ctx.model(model, tint).unwrap();
             }
             game.prepared_model_draws.borrow_mut().clear();
@@ -2425,12 +2510,9 @@ mod tests {
             per_copy.poses = vec![local];
             per_copy.light = 0x30F0;
             game.mark_block_entity(0, 1);
-            GameBlockEntityDrawContext {
-                game,
-                surface: &mut per_copy,
-            }
-            .model(model, tint)
-            .unwrap();
+            GameBlockEntityDrawContext::new(game, &mut per_copy)
+                .model(model, tint)
+                .unwrap();
             game.finish_prepared_draw(&mut per_copy, corner, camera);
             let shift = (corner - camera).as_vec3();
             for vertex in &mut per_copy.vertices {
@@ -2554,10 +2636,7 @@ mod tests {
             style.bold = Some(true);
             let bold = mod_api::Text::literal("A").with_style(style);
             let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
+            let mut drawn = GameBlockEntityDrawContext::new(game, &mut surface);
             assert_eq!(drawn.text_width(&mod_api::Text::literal("A")), Ok(6.0));
             assert_eq!(drawn.text_width(&plain), Ok(12.0));
             // Font.width: bold adds a pixel a glyph.
@@ -2590,20 +2669,14 @@ mod tests {
 
             // Bold: each glyph again a pixel to the right (Font's bold offset).
             surface.vertices.clear();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
+            let mut drawn = GameBlockEntityDrawContext::new(game, &mut surface);
             assert_eq!(drawn.text(&bold, [0.0, 0.0], 0xFFFFFF, true, None), Ok(7.0));
             assert_eq!(surface.vertices.len(), 8, "the glyph twice");
             assert!(surface.vertices.iter().all(|v| v.light == 240 | 240 << 8));
 
             // A black outline: eight rings behind, then the text a hair in front of them.
             surface.vertices.clear();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
+            let mut drawn = GameBlockEntityDrawContext::new(game, &mut surface);
             drawn
                 .text(
                     &mod_api::Text::literal("A"),
@@ -2643,10 +2716,7 @@ mod tests {
             )]));
             game.gui.atlas.font = horizon_client::font::Font::metrics(&source);
             let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
+            let mut drawn = GameBlockEntityDrawContext::new(game, &mut surface);
             let text = mod_api::Text::literal("XX");
             assert_eq!(drawn.text_width(&text), Ok(5.0));
             assert_eq!(drawn.text(&text, [0.0; 2], 0xFFFFFF, false, None), Ok(5.0));
@@ -2735,10 +2805,7 @@ mod tests {
                 .insert("mymod:block/casing".into(), sprite());
             let casing = sprite();
             let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
+            let mut drawn = GameBlockEntityDrawContext::new(game, &mut surface);
             let mut faces = [None; 6];
             // Up, the casing's top-left quarter.
             faces[1] =
@@ -2753,10 +2820,7 @@ mod tests {
             }
 
             let mut surface = draw();
-            let mut drawn = GameBlockEntityDrawContext {
-                game,
-                surface: &mut surface,
-            };
+            let mut drawn = GameBlockEntityDrawContext::new(game, &mut surface);
             faces[0] = Some(mod_api::CubeFace::new("mymod:block/missing"));
             assert!(!drawn.cube([0.0; 3], [16.0; 3], faces, 0xFFFFFF));
             assert_eq!(surface.vertices.len(), 4, "the casing face alone");

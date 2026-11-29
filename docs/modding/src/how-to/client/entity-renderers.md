@@ -72,6 +72,19 @@ tip-over aren't applied for it: the pose stack starts at the feet, not turned, s
 parts ([entity layers](entity-layers.md)), `render_living_post`, and the frame's later passes (name
 tag, leash, flames, shadow), in the order the type's own model has ([model drawing](model-drawing.md)).
 
+### Draw the entity's equipment
+
+In a living renderer's `submit`, push the pose and move it to your model's hand or head attachment.
+Apply the part's rotation and any item placement offset, then call
+`draw.equipment(EquipmentSlot::MainHand, ItemDisplayContext::ThirdPersonRightHand)` and pop the pose.
+Use `EquipmentSlot::OffHand` for the other hand and choose the display context for the arm that
+holds the stack. At the head attachment, use `EquipmentSlot::Head` and `ItemDisplayContext::Head`.
+
+The game reads the mob's current stack and draws its item model centred on the pose's origin,
+using the model's display transform. Both native and wasm renderers can make this call. It returns
+false for an empty slot, a stack with no drawable model, or a draw context without a mob supplied by
+a registered living renderer.
+
 ## Register it
 
 ```rust,ignore

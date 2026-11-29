@@ -163,10 +163,12 @@ impl Game<'_> {
     /// block it stands in), lit by `light` as the entity pass packs it: true when it drew, and the
     /// type's own drawing is left out. False, with nothing it drew kept, when it fails this frame
     /// and from then until the next resource load resolves it again.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::game) fn mod_entity_renderer_geometry(
         &self,
         resolved: &Resolved<dyn EntityRenderer>,
         entity: &EntityRenderState,
+        mob: Option<&Mob>,
         at: DVec3,
         block: [i32; 3],
         light: u32,
@@ -180,6 +182,7 @@ impl Game<'_> {
             pose,
             light,
             out,
+            mob,
             |draw| resolved.inner.submit(entity, draw),
         )
     }
@@ -198,6 +201,7 @@ impl Game<'_> {
         pose: Mat4,
         light: u32,
         out: &mut Vec<Vertex>,
+        mob: Option<&Mob>,
         submit: impl FnOnce(&mut dyn BlockEntityDrawContext) -> Result<(), String>,
     ) -> bool {
         if failed.load(Ordering::Relaxed) {
@@ -218,6 +222,7 @@ impl Game<'_> {
             submit(&mut GameBlockEntityDrawContext {
                 game: self,
                 surface: &mut surface,
+                mob,
             })
         }))
         .unwrap_or_else(|_| Err("it panicked".into()));

@@ -1,0 +1,2 @@
+# Equipment drawing boots a client with prepared resources.
+horizon-client game::native_living_renderers_tests::equipment_draws_the_current_mobs_sword_and_pumpkin lib daily resources
