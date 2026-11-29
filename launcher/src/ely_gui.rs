@@ -84,9 +84,15 @@ pub(super) fn note_play_flag(args: impl Iterator<Item = std::ffi::OsString>) {
     }
 }
 
-/// Whether to play as soon as the window is up.
-pub(super) fn plays_after_start() -> bool {
+/// Whether this window was started to play (it is not before the first Play).
+pub(super) fn started_to_play() -> bool {
     PLAY_AFTER_START.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Takes the first Play's exemption from the launcher update, once: the launcher that restarted
+/// into this one is already current, but a later Play from the same window is not.
+pub(super) fn take_plays_after_start() -> bool {
+    PLAY_AFTER_START.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
 enum PlayResult {
@@ -356,7 +362,7 @@ fn bring_up_to_date(progress: &SharedProgress) -> Result<bool, String> {
     };
     // Not again in the launcher that has just replaced its predecessor: should a release's
     // launcher report another version than the release's, it would hand over forever.
-    if !plays_after_start() {
+    if !take_plays_after_start() {
         let updated = backend::update_launcher(release, |done| {
             set_step(progress, Some((tr("Mise à jour du launcher…"), done)))
         });
