@@ -325,6 +325,8 @@ struct Launcher {
     releases: Load<Vec<Release>>,
     /// The signed Noelcraft catalogue, listed under Horizon's on the Versions page.
     noelcraft: Load<Vec<Release>>,
+    /// Settings' Noelcraft launcher update, while it runs or after it failed.
+    channel_update: ely_gui::ChannelUpdate,
     /// The Noelcraft version recorded as the one Play uses (`backend::noelcraft_choice`), read
     /// from disk at start and again when an install or Use changes it.
     noelcraft_choice: Option<String>,

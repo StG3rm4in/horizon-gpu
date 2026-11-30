@@ -19,7 +19,7 @@ impl Launcher {
             self.noelcraft = Load::Ready(list);
         }
         if std::mem::take(&mut self.ely_ui.restart) {
-            match ely_gui::restart_after_update() {
+            match ely_gui::restart_after_update(true) {
                 Ok(()) => {
                     crate::shut_down(cx);
                     return;
@@ -65,6 +65,26 @@ impl Launcher {
                     }
                     self.releases = r.map_or_else(Load::Failed, Load::Ready);
                     self.notes.clear();
+                }
+                Msg::ChannelLauncherProgress(done) => {
+                    if let ely_gui::ChannelUpdate::Running(_, at) = &mut self.channel_update {
+                        *at = done;
+                    }
+                }
+                // A newer launcher is in place: the window hands over to it, without playing.
+                Msg::ChannelLauncherDone(Ok(true)) => match ely_gui::restart_after_update(false) {
+                    Ok(()) => {
+                        crate::shut_down(cx);
+                        return;
+                    }
+                    Err(error) => self.channel_update = ely_gui::ChannelUpdate::Failed(error),
+                },
+                Msg::ChannelLauncherDone(Ok(false)) => {
+                    self.channel_update = ely_gui::ChannelUpdate::Idle;
+                    self.fetch_noelcraft();
+                }
+                Msg::ChannelLauncherDone(Err(error)) => {
+                    self.channel_update = ely_gui::ChannelUpdate::Failed(error);
                 }
                 Msg::NoelcraftReleases(r) => {
                     if r.is_ok() {

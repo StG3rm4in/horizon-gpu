@@ -177,6 +177,12 @@ impl Launcher {
                 .into_any_element(),
             ),
         };
+        // A Noelcraft build compares itself with the Noelcraft channel, not with Horizon's
+        // launcher releases (which it never takes): its own card, in both looks.
+        let (launcher, launcher_action) = match self.noelcraft_launcher_row(cx) {
+            Some(row) => row,
+            None => (launcher, launcher_action),
+        };
         let mono = |s: String| div().font_family(theme::MONO).child(s).into_any_element();
         let plain = |s: &str| div().child(tr(s).to_string()).into_any_element();
         if t.glass {

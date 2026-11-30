@@ -434,24 +434,108 @@ fn safe_component(part: &str) -> bool {
 
 /// Whether the launcher in place, which reports version `in_place` (`horizon-launcher
 /// --version`), is already the one release `tag` publishes or a newer one. The channel builds
-/// each release's launcher under the release's version (`noelcraft-v1.0.1` → `1.0.1`).
-fn launcher_is_current(in_place: &str, tag: &str) -> bool {
-    version_of(tag)
-        .is_none_or(|version| super::compare_launcher_versions(in_place, version).is_ge())
+/// each release's launcher under the release's version (`noelcraft-v1.0.1` → `1.0.1`). A version
+/// that couldn't be read is not current: in doubt, the launcher updates.
+fn launcher_is_current(in_place: Option<&str>, tag: &str) -> bool {
+    version_of(tag).is_none_or(|version| {
+        in_place.is_some_and(|in_place| super::compare_launcher_versions(in_place, version).is_ge())
+    })
 }
 
-/// Replaces this launcher with the one `release` publishes, through the launcher's own staged
-/// update (signed SHA-256 checked again just before the file goes in). The running window keeps
-/// working; a restart starts the new one. No newer launcher in the release, or a launcher that
-/// may not replace itself (a development build, `HORIZON_LAUNCHER_NO_SELF_UPDATE`, one in a
-/// read-only folder or an AppImage, for which the channel publishes no build), does nothing.
+/// Where a launcher stands against a Noelcraft release, for Settings' Launcher card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LauncherState {
+    /// The release's launcher or a newer one is in place.
+    Current,
+    /// The release publishes a newer launcher (its version), or the one in place couldn't say.
+    Behind(String),
+}
+
+/// Where the launcher reporting `in_place` stands against release `tag` ([`launcher_is_current`]).
+pub fn launcher_state(in_place: Option<&str>, tag: &str) -> LauncherState {
+    match launcher_is_current(in_place, tag) {
+        true => LauncherState::Current,
+        false => LauncherState::Behind(version_of(tag).unwrap_or_default().to_owned()),
+    }
+}
+
+/// Whether a launcher may replace itself from this channel: not a development build, not with
+/// `HORIZON_LAUNCHER_NO_SELF_UPDATE` set, not one a package manager owns. `HORIZON_LAUNCHER_PINNED`
+/// doesn't stop it: that flag keeps Horizon's own launcher releases from replacing a fork's build
+/// (`backend::self_update_allowed`), and this channel is the one that built it.
+pub(super) fn update_allowed(development: bool, switched_off: bool, managed: bool) -> bool {
+    !development && !switched_off && !managed
+}
+
+fn channel_update_allowed() -> bool {
+    update_allowed(
+        cfg!(debug_assertions),
+        std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_some(),
+        super::package_managed_launcher(),
+    )
+}
+
+/// Where the update of the launcher at `running` goes: that file when it can be replaced, else a
+/// copy of the launcher in its own data folder (`<data>/launcher/`), which the update then
+/// starts, and which later starts take over from it ([`copy_to_start`]).
+fn destination(running: &Path, replaceable: bool, data: &Path) -> PathBuf {
+    match replaceable {
+        true => running.to_owned(),
+        false => data.join("launcher").join(
+            running
+                .file_name()
+                .unwrap_or(std::ffi::OsStr::new(super::LAUNCHER_BINARY)),
+        ),
+    }
+}
+
+/// Where this launcher's updates go and its restart starts ([`destination`]): the file it runs
+/// from, or, where that can't be replaced (a read-only folder, the temporary folder Windows runs a
+/// program opened inside a ZIP from), its copy in the launcher's data folder.
+pub fn launcher_target() -> PathBuf {
+    destination(
+        &super::update_target(),
+        !super::cannot_replace_itself(),
+        &super::data_dir(),
+    )
+}
+
+/// The data folder's copy to start instead of this launcher: when this one can't be replaced
+/// where it runs, and the copy there is at least as new as this one. A Noelcraft build only.
+pub fn copy_to_start() -> Option<PathBuf> {
+    if !owns_launcher() || !super::cannot_replace_itself() {
+        return None;
+    }
+    let copy = launcher_target();
+    let newer = super::installed_launcher_version(&copy)
+        .is_some_and(|v| super::compare_launcher_versions(&v, super::VERSION).is_ge());
+    (copy.is_file() && newer).then_some(copy)
+}
+
+/// Puts the checked launcher in `staged` at `target`: in place of this one as any update does
+/// (`place_staged`), or as the data folder's copy.
+fn place_at(staged: &super::Staged, target: &Path) -> Result<(), String> {
+    if target == super::update_target() {
+        return super::place_staged(staged);
+    }
+    if let Some(folder) = target.parent() {
+        fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    super::replace_binary(&staged.payload, target)
+        .map_err(|e| format!("Could not put the launcher at {}: {e}", target.display()))
+}
+
+/// Brings this launcher up to the one `release` publishes, through the launcher's own staged
+/// update (signed SHA-256 checked again just before the file goes in), at [`launcher_target`]:
+/// this file, or its copy in the data folder when this one can't be replaced where it runs. The
+/// running window keeps working; a restart starts the new one. A launcher that may not update
+/// from this channel ([`update_allowed`]), an AppImage (the channel publishes none) or a release
+/// without a launcher does nothing.
 ///
-/// `Ok(true)` means a new launcher is now in place.
+/// `Ok(true)` means a launcher newer than this process is in place and the window has to
+/// restart into it: one this call put there, or one another window or the command line did.
 pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool, String> {
-    if !super::self_update_allowed()
-        || super::cannot_replace_itself()
-        || super::appimage_path().is_some()
-    {
+    if !channel_update_allowed() || super::appimage_path().is_some() {
         return Ok(false);
     }
     let Some((url, size)) = launcher_of(release) else {
@@ -462,13 +546,14 @@ pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool
         return Err(format!("{tag} is not a Noelcraft version."));
     };
     let asset = launcher_asset().ok_or("Noelcraft has no launcher for this system.")?;
-    let target = super::update_target();
-    // The version of the file in place, which another window or the command line may have
-    // replaced since this one started; this process's own when it can't tell.
-    let in_place =
-        || super::installed_launcher_version(&target).unwrap_or_else(|| super::VERSION.to_owned());
-    if launcher_is_current(&in_place(), tag) {
-        return Ok(false);
+    let target = launcher_target();
+    // The version of the file there, which another window or the command line may have replaced
+    // since this one started; None when it couldn't be read, which updates.
+    let in_place = || super::installed_launcher_version(&target);
+    // This process, from its own version: behind it restarts into what is there.
+    let restart = || !launcher_is_current(Some(super::VERSION), tag);
+    if launcher_is_current(in_place().as_deref(), tag) {
+        return Ok(restart());
     }
     let expected = signed(&agent(), published, asset, &keys()?)?;
     let work = super::update_work_dir();
@@ -478,7 +563,7 @@ pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool
             // A launcher built under another version would look out of date at every start: it
             // would be downloaded again each time, and the restart into it would update again.
             match super::installed_launcher_version(&staged.payload) {
-                Some(reported) if launcher_is_current(&reported, tag) => Ok(staged),
+                Some(reported) if launcher_is_current(Some(&reported), tag) => Ok(staged),
                 reported => Err(format!(
                     "The launcher in {tag} reports version {}, not {version}: it was not installed.",
                     reported.as_deref().unwrap_or("?")
@@ -492,17 +577,20 @@ pub fn update_launcher(release: &Release, progress: impl Fn(f32)) -> Result<bool
             return Err(e);
         }
     };
+    if let Some(folder) = target.parent() {
+        let _ = fs::create_dir_all(folder);
+    }
     let placed = super::lock_update(&super::update_lock_file(&target)).and_then(|_lock| {
         // Another window may have put this release in while this one downloaded it.
-        if launcher_is_current(&in_place(), tag) {
-            return Ok(false);
+        if launcher_is_current(in_place().as_deref(), tag) {
+            return Ok(());
         }
-        super::place_checked(&work, &staged, super::place_staged).map(|()| true)
+        super::place_checked(&work, &staged, |checked| place_at(checked, &target))
     });
     super::remove_stage(&work, &staged.payload);
-    let placed = placed?;
+    placed?;
     progress(1.0);
-    Ok(placed)
+    Ok(restart())
 }
 
 /// Where a Noelcraft folder keeps the player's files when it plays them itself: an extracted
@@ -733,15 +821,70 @@ mod tests {
         assert_eq!(newest(&tags(&["v0.2.97"])), None);
     }
 
+    /// A player on launcher 1.0.5 with 1.0.7 published is not up to date: Settings says 1.0.7 is
+    /// available, and Update or Play bring it; 1.0.7 and newer are current.
+    #[test]
+    fn a_launcher_behind_the_release_is_not_up_to_date() {
+        assert_eq!(
+            launcher_state(Some("1.0.5"), "noelcraft-v1.0.7"),
+            LauncherState::Behind("1.0.7".into())
+        );
+        assert_eq!(
+            launcher_state(Some("1.0.7"), "noelcraft-v1.0.7"),
+            LauncherState::Current
+        );
+        assert_eq!(
+            launcher_state(Some("1.0.8"), "noelcraft-v1.0.7"),
+            LauncherState::Current
+        );
+    }
+
+    /// A launcher whose version can't be read (`--version` refused, an answer not understood)
+    /// is not taken as current: in doubt it updates.
+    #[test]
+    fn an_unreadable_launcher_version_updates() {
+        assert!(!launcher_is_current(None, "noelcraft-v1.0.7"));
+        assert_eq!(
+            launcher_state(None, "noelcraft-v1.0.7"),
+            LauncherState::Behind("1.0.7".into())
+        );
+    }
+
+    /// A launcher that can't be replaced where it runs (a read-only folder, a ZIP's temporary
+    /// folder) updates into its copy in the data folder, under its own name; one that can is
+    /// replaced in place.
+    #[test]
+    fn a_launcher_that_cannot_be_replaced_updates_into_the_data_folder() {
+        let running = Path::new("/tmp/Temp1_noelcraft.zip/horizon-launcher.exe");
+        let data = Path::new("/home/player/.local/share/horizon-launcher");
+        assert_eq!(
+            destination(running, false, data),
+            data.join("launcher/horizon-launcher.exe")
+        );
+        assert_eq!(destination(running, true, data), running);
+    }
+
+    /// A build made with `HORIZON_LAUNCHER_PINNED` refuses Horizon's own launcher releases but
+    /// updates from this channel, which built it; development builds, the switch and a package
+    /// manager still stop both.
+    #[test]
+    fn a_pinned_build_updates_from_the_noelcraft_channel() {
+        assert!(!super::super::self_update_allowed_with(false, true, false));
+        assert!(update_allowed(false, false, false));
+        assert!(!update_allowed(true, false, false));
+        assert!(!update_allowed(false, true, false));
+        assert!(!update_allowed(false, false, true));
+    }
+
     /// The launcher in place is compared with the release's own version: one built as 0.2.0 is
     /// replaced by release 1.0.1's, which then counts as current.
     #[test]
     fn a_launcher_is_current_from_the_release_version_on() {
-        assert!(!launcher_is_current("0.2.0", "noelcraft-v1.0.1"));
-        assert!(!launcher_is_current("1.0.0", "noelcraft-v1.0.1"));
-        assert!(launcher_is_current("1.0.1", "noelcraft-v1.0.1"));
-        assert!(launcher_is_current("1.0.2", "noelcraft-v1.0.1"));
-        assert!(!launcher_is_current("1.0.9", "noelcraft-v1.0.10"));
+        assert!(!launcher_is_current(Some("0.2.0"), "noelcraft-v1.0.1"));
+        assert!(!launcher_is_current(Some("1.0.0"), "noelcraft-v1.0.1"));
+        assert!(launcher_is_current(Some("1.0.1"), "noelcraft-v1.0.1"));
+        assert!(launcher_is_current(Some("1.0.2"), "noelcraft-v1.0.1"));
+        assert!(!launcher_is_current(Some("1.0.9"), "noelcraft-v1.0.10"));
     }
 
     /// After an update the two newest Noelcraft builds stay, whatever the folder order, and no

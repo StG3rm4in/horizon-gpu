@@ -86,12 +86,6 @@ pub(super) fn started_to_play() -> bool {
     PLAY_AFTER_START.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Takes the first Play's exemption from the launcher update, once: the launcher that restarted
-/// into this one is already current, but a later Play from the same window is not.
-pub(super) fn take_plays_after_start() -> bool {
-    PLAY_AFTER_START.swap(false, std::sync::atomic::Ordering::Relaxed)
-}
-
 enum PlayResult {
     Done,
     Error(String),
@@ -470,24 +464,23 @@ fn bring_up_to_date(progress: &SharedProgress, learned: &SharedLearned) -> Resul
     let Some(release) = releases.iter().find(|r| r.asset.is_some()) else {
         return Ok(false);
     };
-    // Not again in the launcher that has just replaced its predecessor: should a release's
-    // launcher report another version than the release's, it would hand over forever.
-    if !take_plays_after_start() {
-        let updated = backend::update_launcher(release, |done| {
-            set_step(progress, Some((tr("Mise à jour du launcher…"), done)))
-        });
-        set_step(progress, None);
-        match updated {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(error) => set_notice(
-                progress,
-                trf(
-                    "Mise à jour du launcher impossible, il reste tel quel.\n{error}",
-                    &[("error", &error)],
-                ),
+    // The launcher first, unless the one in place is already the release's or newer: an older
+    // one is replaced and the window restarts into it before the game is installed. No restart
+    // loop: a release's launcher that reports another version is refused before it goes in.
+    let updated = backend::update_launcher(release, |done| {
+        set_step(progress, Some((tr("Mise à jour du launcher…"), done)))
+    });
+    set_step(progress, None);
+    match updated {
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(error) => set_notice(
+            progress,
+            trf(
+                "Mise à jour du launcher impossible, il reste tel quel.\n{error}",
+                &[("error", &error)],
             ),
-        }
+        ),
     }
     let up_to_date =
         newest.is_some_and(|tag| backend::compare_noelcraft(tag, &release.tag).is_ge());
@@ -521,6 +514,16 @@ fn bring_up_to_date(progress: &SharedProgress, learned: &SharedLearned) -> Resul
     Ok(false)
 }
 
+/// A Noelcraft launcher update started from Settings' Launcher card.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum ChannelUpdate {
+    #[default]
+    Idle,
+    /// Downloading the launcher of this version, this far.
+    Running(String, f32),
+    Failed(String),
+}
+
 /// Whether an Ely.by account plays: one is stored, and the player has not switched to a chosen
 /// Microsoft account ("Revenir au compte Microsoft" leaves `selected` false while one is). Not
 /// `selected` alone: a stored account plays from the moment it is read.
@@ -546,11 +549,16 @@ fn restart_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std:
     args
 }
 
-/// A launcher update took this binary's place: this process quits (its own file is already gone)
-/// and the new launcher starts with `--play-ely`, which plays as soon as its window is up.
-pub(super) fn restart_after_update() -> Result<(), String> {
-    std::process::Command::new(backend::update_target())
-        .args(restart_arguments(env::args_os().skip(1)))
+/// A launcher update put a newer launcher in place: this process quits, and the new one (this
+/// file, or its copy in the data folder) starts, with `--play-ely` when the update came from
+/// Play, which then plays as soon as its window is up.
+pub(super) fn restart_after_update(play: bool) -> Result<(), String> {
+    let args: Vec<std::ffi::OsString> = match play {
+        true => restart_arguments(env::args_os().skip(1)),
+        false => env::args_os().skip(1).filter(|a| a != PLAY_ELY).collect(),
+    };
+    std::process::Command::new(backend::noelcraft_launcher_target())
+        .args(args)
         .spawn()
         .map(|_| ())
         .map_err(|e| {
@@ -996,6 +1004,106 @@ impl Launcher {
             };
             div().text_color(danger).whitespace_normal().child(error)
         }))
+    }
+
+    /// Settings' Launcher card in a Noelcraft build, both looks: this launcher's version, the
+    /// newest one the signed catalogue publishes and where this one stands against it (never "up
+    /// to date" without having compared), with Update when it is behind, else Check now, which
+    /// reads the catalogue again. None in a Horizon build, which keeps its own card.
+    pub(super) fn noelcraft_launcher_row(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Option<AnyElement>)> {
+        if !backend::noelcraft_owns_launcher() {
+            return None;
+        }
+        let t = self.theme;
+        let release = match &self.noelcraft {
+            Load::Ready(list) => list.iter().find(|r| r.launcher.is_some()).cloned(),
+            _ => None,
+        };
+        let state = release
+            .as_ref()
+            .map(|r| backend::noelcraft_launcher_state(Some(backend::VERSION), &r.tag));
+        let said = match (&self.channel_update, &state) {
+            (ChannelUpdate::Running(version, done), _) => Some(trf(
+                "downloading {version}, {percent}%",
+                &[
+                    ("version", version),
+                    ("percent", &format!("{:.0}", done * 100.)),
+                ],
+            )),
+            (ChannelUpdate::Failed(error), _) => {
+                Some(trf("the update failed: {error}", &[("error", error)]))
+            }
+            (_, Some(backend::LauncherState::Behind(version))) => {
+                Some(trf("{version} available", &[("version", version)]))
+            }
+            (_, Some(backend::LauncherState::Current)) => Some(tr("up to date").to_owned()),
+            // The catalogue not read (yet): nothing said rather than a guess.
+            (_, None) => None,
+        };
+        let text = match said {
+            Some(said) => format!("{}  ·  {said}", backend::VERSION),
+            None => backend::VERSION.to_owned(),
+        };
+        let action = match (&self.channel_update, state, release) {
+            (ChannelUpdate::Running(..), _, _) => None,
+            (_, Some(backend::LauncherState::Behind(version)), Some(release)) => Some(
+                button(
+                    "update-launcher",
+                    trf("Update to {version}", &[("version", &version)]),
+                    Kind::Secondary,
+                    &t,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.update_noelcraft_launcher(release.clone());
+                    cx.notify();
+                }))
+                .into_any_element(),
+            ),
+            _ => Some(
+                button(
+                    "check",
+                    "Check now",
+                    if t.glass {
+                        Kind::Secondary
+                    } else {
+                        Kind::Ghost
+                    },
+                    &t,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.channel_update = ChannelUpdate::Idle;
+                    this.check_updates();
+                    this.fetch_noelcraft();
+                    cx.notify();
+                }))
+                .into_any_element(),
+            ),
+        };
+        Some((text, action))
+    }
+
+    /// Settings' Update: the launcher `release` publishes, the way Play brings it
+    /// (`backend::update_launcher`), then a restart into it without playing. Not while a game
+    /// runs, nor while another update does.
+    fn update_noelcraft_launcher(&mut self, release: Release) {
+        let busy = matches!(self.channel_update, ChannelUpdate::Running(..));
+        if busy || self.ely_ui.playing || self.client.is_some() {
+            return;
+        }
+        let version = backend::noelcraft_version_of(&release.tag)
+            .unwrap_or_default()
+            .to_owned();
+        self.channel_update = ChannelUpdate::Running(version, 0.);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = backend::update_launcher(&release, |done| {
+                let _ = tx.send(Msg::ChannelLauncherProgress(done));
+            });
+            let _ = tx.send(Msg::ChannelLauncherDone(result));
+        });
     }
 
     /// Whether an Ely.by account plays ([`ely_plays`]): Home shows its panel, the top bar and the

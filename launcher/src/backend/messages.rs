@@ -7,6 +7,10 @@ pub enum Msg {
     Releases(Result<Vec<Release>, String>),
     /// The signed Noelcraft catalogue for the Versions page.
     NoelcraftReleases(Result<Vec<Release>, String>),
+    /// How far Settings' Noelcraft launcher update is (0 to 1).
+    ChannelLauncherProgress(f32),
+    /// Settings' Noelcraft launcher update ended: `Ok(true)` when a newer launcher is in place.
+    ChannelLauncherDone(Result<bool, String>),
     /// The release list as GitHub (or its mirror) answered it just now, never a kept copy: a
     /// failed Stable download may be offered again.
     ReleasesFromNetwork(Vec<Release>),

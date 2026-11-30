@@ -112,6 +112,18 @@ fn run_launcher() {
         if let Some(code) = cli::run() {
             std::process::exit(code);
         }
+        // A Noelcraft launcher that can't be replaced where it runs (a read-only folder, the
+        // temporary folder of a ZIP opened in Explorer) updates into its copy in the data
+        // folder: that copy, when at least as new, is the one that opens the window.
+        if let Some(copy) = backend::noelcraft_launcher_copy() {
+            if std::process::Command::new(&copy)
+                .args(std::env::args_os().skip(1))
+                .spawn()
+                .is_ok()
+            {
+                std::process::exit(0);
+            }
+        }
     }
     // The GPU's texture limit, which caps the pictures made from disk (`picture_cache`).
     horizon_launcher::pictures::probe_gpu_limit();

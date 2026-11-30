@@ -124,6 +124,7 @@ impl Launcher {
             releases: Load::Loading,
             noelcraft: Load::Loading,
             noelcraft_choice: backend::noelcraft_choice(),
+            channel_update: ely_gui::ChannelUpdate::Idle,
             installed,
             installing: None,
             removing: Vec::new(),

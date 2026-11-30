@@ -61,7 +61,7 @@ pub struct Release {
 pub mod api_fallback;
 mod look_settings;
 mod noelcraft_channel;
-pub use noelcraft_channel::is_channel_tag;
+pub use noelcraft_channel::{is_channel_tag, LauncherState};
 mod play_log;
 mod release_assets;
 mod release_notes;
@@ -766,6 +766,34 @@ pub fn noelcraft_player_dir(bundle: Option<&Path>) -> PathBuf {
 /// The newest Noelcraft version among `installed` (by version number).
 pub fn newest_noelcraft(installed: &[String]) -> Option<&str> {
     noelcraft_channel::newest(installed)
+}
+
+/// Whether this launcher is a Noelcraft build, which updates from the Noelcraft channel only.
+pub fn noelcraft_owns_launcher() -> bool {
+    noelcraft_channel::owns_launcher()
+}
+
+/// Where this launcher stands against the Noelcraft release `tag`, from the version `in_place`
+/// reports (None when it couldn't be read: then it is behind, and updates).
+pub fn noelcraft_launcher_state(in_place: Option<&str>, tag: &str) -> LauncherState {
+    noelcraft_channel::launcher_state(in_place, tag)
+}
+
+/// The version a Noelcraft tag publishes (`noelcraft-v1.0.7` → `1.0.7`).
+pub fn noelcraft_version_of(tag: &str) -> Option<&str> {
+    noelcraft_channel::version_of(tag)
+}
+
+/// The file a Noelcraft launcher's update goes to and its restart starts: this one, or its own
+/// copy in the data folder when this one can't be replaced where it is.
+pub fn noelcraft_launcher_target() -> PathBuf {
+    noelcraft_channel::launcher_target()
+}
+
+/// The data folder's copy of this Noelcraft launcher to start instead of this one, when this
+/// one can't be replaced where it runs and the copy is at least as new.
+pub fn noelcraft_launcher_copy() -> Option<PathBuf> {
+    noelcraft_channel::copy_to_start()
 }
 
 /// The Noelcraft version recorded as the one Play uses (an install or Use writes it).
@@ -3879,12 +3907,21 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
     }
 }
 
-/// Development builds, builds made with `HORIZON_LAUNCHER_PINNED` set (a fork's own package, which an
-/// upstream release must not replace) and `HORIZON_LAUNCHER_NO_SELF_UPDATE` never replace themselves.
+/// Whether Horizon's own launcher releases may replace this launcher. Development builds, builds
+/// made with `HORIZON_LAUNCHER_PINNED` set (a fork's own package, which an upstream release must
+/// not replace) and `HORIZON_LAUNCHER_NO_SELF_UPDATE` never replace themselves from them. A
+/// Noelcraft build updates from its own signed channel instead, which `PINNED` doesn't stop
+/// (`noelcraft_channel::update_allowed`).
 pub fn self_update_allowed() -> bool {
-    !cfg!(debug_assertions)
-        && option_env!("HORIZON_LAUNCHER_PINNED").is_none()
-        && std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_none()
+    self_update_allowed_with(
+        cfg!(debug_assertions),
+        option_env!("HORIZON_LAUNCHER_PINNED").is_some(),
+        std::env::var_os("HORIZON_LAUNCHER_NO_SELF_UPDATE").is_some(),
+    )
+}
+
+fn self_update_allowed_with(development: bool, pinned: bool, switched_off: bool) -> bool {
+    !development && !pinned && !switched_off
 }
 
 #[cfg(test)]
