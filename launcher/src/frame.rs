@@ -1009,15 +1009,16 @@ impl Launcher {
         let strip = self.nav_strip.render(tabs, &t, performance, window);
 
         let (name, how) = self.who_plays();
+        let ely = self.ely_signed_in();
         let face = self
             .accounts
             .selected()
-            .filter(|_| !self.ely_ui.selected)
+            .filter(|_| !ely)
             .map(|a| a.uuid.clone());
         let open = self.account_menu;
-        // Signed out, the chip is only the face: the Sign in with Microsoft button beside it
-        // says it once, and the page tabs keep their room.
-        let signed_in = (face.is_some() || self.ely_ui.selected) && !tight;
+        // Signed out, the chip is only the face: the "Se connecter" button beside it says it
+        // once, and the page tabs keep their room.
+        let signed_in = (face.is_some() || ely) && !tight;
         let chip =
             div()
                 .id("account")
@@ -1067,6 +1068,14 @@ impl Launcher {
                     if this.closed_by_this_press(event) {
                         return;
                     }
+                    // An Ely.by account plays: its chip opens its Account page (sign out, back
+                    // to a Microsoft account), not the Microsoft accounts' menu.
+                    if this.ely_signed_in() {
+                        this.account_menu = false;
+                        this.open_accounts();
+                        cx.notify();
+                        return;
+                    }
                     this.account_menu = !this.account_menu;
                     if this.account_menu {
                         this.accounts = Accounts::load();
@@ -1081,7 +1090,7 @@ impl Launcher {
 
         // Signing in, while nobody plays: Ely.by's form (Microsoft's sign-in stays in Settings
         // and the account menu).
-        let sign_in = (!self.ely_ui.selected && self.accounts.selected().is_none()).then(|| {
+        let sign_in = (!ely && self.accounts.selected().is_none()).then(|| {
             keyboard(
                 div()
                     .id("topbar-sign-in")

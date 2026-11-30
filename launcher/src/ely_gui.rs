@@ -129,6 +129,9 @@ pub(super) struct ElyUi {
     pub(super) status_known: bool,
     /// A sign-in just succeeded: `Launcher::drain` closes the gate it ran on.
     pub(super) signed_in_now: bool,
+    /// The form was opened while the stored account was still being read: if one is stored
+    /// after all, it plays and the form closes again (`Answer::Status`).
+    form_before_status: bool,
     /// A launcher update replaced this binary: `Launcher::drain` restarts into it and plays.
     pub(super) restart: bool,
     /// What the update before playing is doing, written by the thread that plays.
@@ -172,6 +175,7 @@ impl ElyUi {
             offer_reconnect: false,
             status_known: false,
             signed_in_now: false,
+            form_before_status: false,
             restart: false,
             progress: SharedProgress::default(),
             shown: Progress::default(),
@@ -182,14 +186,22 @@ impl ElyUi {
     }
 
     /// Opens the sign-in form, also over an account already stored (signing in again replaces
-    /// it: "Se reconnecter"); not while another Ely.by operation runs. True when it opened.
+    /// it: "Se reconnecter"). While the stored account is still being read it opens too, and
+    /// shows once that is done; another Ely.by operation (a sign-in, a sign-out, a game) keeps it
+    /// shut. True when it opened.
     pub(super) fn open_sign_in(&mut self) -> bool {
-        if self.pending.is_some() {
+        if self.pending.is_some() && self.status_known {
             return false;
         }
         self.account_error = None;
         self.form.open = true;
+        self.form_before_status = !self.status_known;
         true
+    }
+
+    /// Whether the stored account is still being read (at start, before `Answer::Status`).
+    pub(super) fn reading(&self) -> bool {
+        !self.status_known
     }
 
     fn start(&mut self, job: impl FnOnce() -> Answer + Send + 'static) {
@@ -292,6 +304,12 @@ impl ElyUi {
             Some(Answer::Status(Ok(profile))) => {
                 self.status_known = true;
                 self.selected = profile.is_some();
+                // Asked for while the account was read, and one is stored: it plays, nothing to
+                // sign in.
+                if std::mem::take(&mut self.form_before_status) && profile.is_some() {
+                    self.close_form();
+                    self.signed_in_now = true;
+                }
                 self.profile = profile;
             }
             // The account just signed in (again) is the one that plays.
@@ -503,6 +521,22 @@ fn bring_up_to_date(progress: &SharedProgress, learned: &SharedLearned) -> Resul
     Ok(false)
 }
 
+/// Whether an Ely.by account plays: one is stored, and the player has not switched to a chosen
+/// Microsoft account ("Revenir au compte Microsoft" leaves `selected` false while one is). Not
+/// `selected` alone: a stored account plays from the moment it is read.
+fn ely_plays(stored: bool, selected: bool, microsoft_chosen: bool) -> bool {
+    stored && (selected || !microsoft_chosen)
+}
+
+/// What Play says to a player no account plays for: while the stored Ely.by account is still
+/// read, then once there is none.
+pub(super) fn sign_in_label(reading: bool) -> &'static str {
+    match reading {
+        true => "Se connecter pour jouer",
+        false => "Sign in to play",
+    }
+}
+
 /// The arguments the launcher restarts with after an update: its own, and [`PLAY_ELY`] once.
 fn restart_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let mut args: Vec<_> = args.collect();
@@ -697,44 +731,71 @@ impl Launcher {
 
     pub(super) fn ely_play_panel(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        // The glass look's plate and type, as its other panels (the Account page's cards); the
+        // blocks look keeps its own.
+        use horizon_theme::glass::ink;
+        let glass = t.glass;
+        let line = |alpha: f32| match glass {
+            true => glass_ui::text(14., FontWeight::NORMAL, alpha).whitespace_normal(),
+            false => div().whitespace_normal(),
+        };
         let play = if self.ely_ui.playing {
             let status = match self.ely_ui.shown.step {
                 Some((step, percent)) => format!("{step} {percent} %"),
                 None => tr("Noelcraft en cours de lancement ou ouvert…").into(),
             };
-            div().child(status).into_any_element()
+            line(ink::BODY).child(status).into_any_element()
         } else if self.ely_can_start() {
             button("ely-play", tr("Jouer"), Kind::Primary, &t)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    // The panel shows for the stored account even before it was chosen: Play
+                    // plays it.
+                    this.ely_ui.selected = true;
                     this.play();
                     cx.notify();
                 }))
                 .into_any_element()
         } else {
-            div()
+            line(ink::BODY)
                 .child(tr("Une opération est en cours…"))
                 .into_any_element()
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(20.))
-            .child(tr("Noelcraft · Minecraft 26.3"))
-            .child(self.ely_ui.profile.clone().unwrap_or_default())
+        let panel = div().flex().flex_col().gap(px(12.));
+        let (panel, title, notice, danger) = match glass {
+            true => (
+                panel
+                    .rounded(px(16.))
+                    .bg(glass_ui::white(0.045))
+                    .border_1()
+                    .border_color(glass_ui::white(glass_ui::edge::REST))
+                    .p(px(24.)),
+                div()
+                    .font_family(horizon_theme::glass::DISPLAY_FONT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(22.))
+                    .line_height(px(28.))
+                    .text_color(glass_ui::white(ink::FULL)),
+                glass_ui::white(ink::QUIET),
+                glass_ui::danger(),
+            ),
+            false => (panel.p(px(20.)), div(), t.muted, t.danger),
+        };
+        panel
+            .child(title.child(tr("Noelcraft · Minecraft 26.3")))
+            .child(line(0.65).child(self.ely_ui.profile.clone().unwrap_or_default()))
             .child(div().flex().child(play))
             .children(
                 self.ely_ui
                     .shown
                     .notice
                     .clone()
-                    .map(|notice| div().text_color(t.muted).whitespace_normal().child(notice)),
+                    .map(|text| line(ink::QUIET).text_color(notice).child(text)),
             )
             .children(
                 self.ely_ui
                     .play_error
                     .clone()
-                    .map(|error| div().text_color(t.danger).whitespace_normal().child(error)),
+                    .map(|error| line(ink::FULL).text_color(danger).child(error)),
             )
             .children(self.ely_ui.offer_reconnect.then(|| {
                 div().flex().child(
@@ -867,13 +928,15 @@ impl Launcher {
         self.open_ely_form(window, cx);
     }
 
-    /// The secondary "Se connecter" button, which runs [`Self::sign_in_ely`].
+    /// A secondary button saying `label` ("Se connecter", "Se connecter avec Ely.by"), which
+    /// runs [`Self::sign_in_ely`].
     pub(super) fn ely_sign_in_button(
         &self,
         id: &'static str,
+        label: &'static str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        button(id, "Se connecter", Kind::Secondary, &self.theme).on_click(cx.listener(
+        button(id, label, Kind::Secondary, &self.theme).on_click(cx.listener(
             |this, _: &ClickEvent, window, cx| {
                 this.sign_in_ely(window, cx);
                 cx.notify();
@@ -925,12 +988,46 @@ impl Launcher {
                     )),
                 ),
         )
-        .children(
-            self.ely_ui
-                .form
-                .error
-                .map(|error| div().text_color(t.danger).whitespace_normal().child(error)),
+        .children(self.ely_ui.form.error.map(|error| {
+            let danger = if t.glass {
+                glass_ui::danger()
+            } else {
+                t.danger
+            };
+            div().text_color(danger).whitespace_normal().child(error)
+        }))
+    }
+
+    /// Whether an Ely.by account plays ([`ely_plays`]): Home shows its panel, the top bar and the
+    /// Account page its name.
+    pub(super) fn ely_signed_in(&self) -> bool {
+        ely_plays(
+            self.ely_ui.profile.is_some(),
+            self.ely_ui.selected,
+            self.accounts.selected().is_some(),
         )
+    }
+
+    /// Whether the stored Ely.by account is still being read.
+    pub(super) fn ely_reading(&self) -> bool {
+        self.ely_ui.reading()
+    }
+
+    /// Whether an Ely.by operation runs (reading the account, a sign-in, a sign-out, a game).
+    pub(super) fn ely_busy(&self) -> bool {
+        self.ely_ui.pending.is_some()
+    }
+
+    /// Why the system's keychain refused the Ely.by account, if it did.
+    pub(super) fn ely_account_error(&self) -> Option<&'static str> {
+        self.ely_ui.account_error
+    }
+
+    /// Signs the stored Ely.by account out, unless an Ely.by operation runs.
+    pub(super) fn sign_out_ely(&mut self) {
+        if self.ely_ui.pending.is_none() {
+            self.ely_ui.start(|| Answer::SignedOut(ely::sign_out()));
+        }
     }
 
     /// The gate's Ely.by part: its form while open, else the button that opens it there ("Se
@@ -942,7 +1039,10 @@ impl Launcher {
             return zone.child(self.ely_form(cx));
         }
         if self.ely_ui.pending.is_some() {
-            return zone.child(tr("Opération Ely.by en cours…"));
+            return zone.child(match self.ely_ui.reading() {
+                true => tr("Lecture du compte Ely.by…"),
+                false => tr("Opération Ely.by en cours…"),
+            });
         }
         let label = match self.ely_ui.profile.is_some() {
             true => "Se reconnecter",
@@ -1104,13 +1204,11 @@ mod tests {
         assert!(ui.status_known && !ui.selected);
     }
 
-    /// The gate's button opens the form over an account already stored ("Se reconnecter"),
-    /// not while another Ely.by operation runs; signing in again keeps that account playing and
-    /// ends the reconnect.
+    /// The gate's button opens the form over an account already stored ("Se reconnecter");
+    /// signing in again keeps that account playing and ends the reconnect.
     #[gpui::test]
     fn the_form_opens_over_a_stored_account(cx: &mut gpui::TestAppContext) {
         let (mut ui, tx) = ely_ui(cx);
-        assert!(!ui.open_sign_in(), "the stored account is still being read");
         tx.send(Answer::Status(Ok(Some("Player".into())))).unwrap();
         ui.poll();
         ui.offer_reconnect = true;
@@ -1119,10 +1217,47 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         ui.pending = Some(rx);
+        assert!(!ui.open_sign_in(), "a sign-in already runs");
         tx.send(Answer::SignedIn(Ok("Player".into()), None))
             .unwrap();
         ui.poll();
         assert!(!ui.form.open && ui.selected && ui.signed_in_now && !ui.offer_reconnect);
+    }
+
+    /// Asked for while the stored account is still read, the form opens and shows once the
+    /// reading ends; when an account was stored after all, it plays and the form closes.
+    #[gpui::test]
+    fn the_form_opens_while_the_account_is_read(cx: &mut gpui::TestAppContext) {
+        let (mut ui, tx) = ely_ui(cx);
+        assert!(ui.reading());
+        assert!(ui.open_sign_in());
+        tx.send(Answer::Status(Ok(None))).unwrap();
+        ui.poll();
+        assert!(ui.form.open && ui.pending.is_none(), "the form shows");
+
+        let (mut ui, tx) = ely_ui(cx);
+        assert!(ui.open_sign_in());
+        tx.send(Answer::Status(Ok(Some("Player".into())))).unwrap();
+        ui.poll();
+        assert!(!ui.form.open && ui.selected && ui.signed_in_now);
+    }
+
+    /// Play signs in while nobody plays, and says so from the Ely.by account: "Se connecter
+    /// pour jouer" while it is read, "Connectez-vous pour jouer" once there is none.
+    #[test]
+    fn play_says_how_to_sign_in_from_the_ely_account() {
+        assert_eq!(sign_in_label(true), "Se connecter pour jouer");
+        assert_eq!(sign_in_label(false), "Sign in to play");
+    }
+
+    /// A stored Ely.by account plays, and Home and the Account page show it, also before it
+    /// was chosen; a Microsoft account chosen instead ("Revenir au compte Microsoft") plays then.
+    #[test]
+    fn a_stored_ely_account_plays_without_being_chosen() {
+        assert!(ely_plays(true, false, false));
+        assert!(ely_plays(true, true, true));
+        assert!(!ely_plays(true, false, true));
+        assert!(!ely_plays(false, true, false));
     }
 
     /// A launcher restarted after an update that updates again keeps one `--play-ely`.

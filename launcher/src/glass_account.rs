@@ -1,5 +1,6 @@
-//! Settings' Account card in the glass look, as the mockup's: who plays now (a big head, the
-//! name, how), and the Microsoft card beside it with its white Sign in with Microsoft button.
+//! Settings' Account card in the glass look: who plays now first, an Ely.by account (this
+//! launcher plays Noelcraft with one) or the way to sign in with Ely.by, then the Microsoft card
+//! beside it, a second way in, with its white Sign in with Microsoft button.
 //!
 //! Not in the mockup, kept in its patterns: the Microsoft accounts already signed in (in the
 //! Microsoft card, with Play as, Refresh and Sign out), the sign-in's code, progress and problems.
@@ -8,25 +9,24 @@ use super::*;
 use crate::glass_ui::{self as ui, white, Tone};
 use horizon_theme::glass::{ink, radius};
 
+/// The player's name, or what stands in its place, as the Account card's head line.
+fn glass_name(name: String) -> Div {
+    div()
+        .font_family(horizon_theme::glass::DISPLAY_FONT)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(22.))
+        .line_height(px(28.))
+        .text_color(white(ink::FULL))
+        .truncate()
+        .child(name)
+}
+
 impl Launcher {
     pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
         let wide = self.window_width >= crate::glass_home::WIDE;
-        // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
-        if self.accounts.selected().is_none() {
-            return div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(self.glass_microsoft_card(cx).w_full())
-                .child(self.ely_account_card(cx));
-        }
-        let left = self.glass_who_plays();
-        let right = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(self.glass_microsoft_card(cx))
-            .child(self.ely_account_card(cx));
+        // Ely.by first: the account that plays Noelcraft, or the way to sign in with one.
+        let left = self.glass_who_plays(cx);
+        let right = self.glass_microsoft_card(cx);
         if wide {
             div()
                 .flex()
@@ -44,16 +44,84 @@ impl Launcher {
         }
     }
 
-    /// The player now.
-    fn glass_who_plays(&self) -> Div {
-        if self.ely_ui.selected {
-            let (name, _) = self.who_plays();
+    /// The player now: the Ely.by account that plays (its name, sign out, back to a Microsoft
+    /// account), a Microsoft account (and the stored Ely.by account to play as instead), or,
+    /// with neither, the way to sign in with Ely.by.
+    fn glass_who_plays(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let busy = self.ely_busy();
+        let footer = |this: &Self| {
+            let wait = busy.then(|| {
+                ui::text(14., FontWeight::NORMAL, ink::QUIET).child(match this.ely_reading() {
+                    true => tr("Lecture du compte Ely.by…"),
+                    false => tr("Opération Ely.by en cours…"),
+                })
+            });
+            let error = this.ely_account_error().map(|error| {
+                ui::text(14., FontWeight::NORMAL, ink::FULL)
+                    .text_color(ui::danger())
+                    .child(tr(error))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(wait)
+                .children(error)
+        };
+        if self.ely_signed_in() {
+            let name = self.ely_ui.profile_name().unwrap_or_default();
+            let back = self.accounts.selected().is_some().then(|| {
+                button(
+                    "ely-use-microsoft",
+                    tr("Revenir au compte Microsoft"),
+                    Kind::Ghost,
+                    &t,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.ely_ui.selected = false;
+                    cx.notify();
+                }))
+            });
+            let actions = (!busy).then(|| {
+                div().flex().flex_wrap().gap(px(8.)).children(back).child(
+                    button("ely-sign-out", tr("Se déconnecter"), Kind::Ghost, &t).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.sign_out_ely();
+                            cx.notify();
+                        }),
+                    ),
+                )
+            });
             return div()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(ui::text(22., FontWeight::SEMIBOLD, ink::FULL).child(name))
-                .child(ui::text(14., FontWeight::NORMAL, 0.65).child("Ely.by · Noelcraft"));
+                .child(glass_name(name))
+                .child(ui::text(14., FontWeight::NORMAL, 0.65).child(tr("Ely.by · Noelcraft")))
+                .children(actions.map(|a| a.mt(px(8.))))
+                .child(footer(self));
+        }
+        if self.accounts.selected().is_none() {
+            let sign_in = (!busy).then(|| {
+                div().flex().mt(px(8.)).child(self.ely_sign_in_button(
+                    "glass-ely-sign-in",
+                    "Se connecter avec Ely.by",
+                    cx,
+                ))
+            });
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(glass_name(tr("Compte Ely.by").to_string()))
+                .child(
+                    ui::text(14., FontWeight::NORMAL, 0.65)
+                        .line_height(px(21.))
+                        .child(tr(crate::owner_page::GATE_BODY)),
+                )
+                .children(sign_in)
+                .child(footer(self));
         }
         let t = self.theme;
         let (uuid, name, status) = match self.accounts.selected() {
@@ -62,11 +130,7 @@ impl Launcher {
                 a.name.clone(),
                 (Tone::Live, tr("Microsoft account · online servers too")),
             ),
-            None => (
-                None,
-                tr("Sign in with Microsoft").to_string(),
-                (Tone::Off, tr(account::NEEDS_OWNER)),
-            ),
+            None => (None, String::new(), (Tone::Off, "")),
         };
         let head = div()
             .flex_none()
@@ -111,7 +175,33 @@ impl Launcher {
                 ),
         );
 
-        div().flex().flex_col().child(header)
+        // The stored Ely.by account, to play Noelcraft with instead.
+        let ely = self.ely_ui.profile_name().filter(|_| !busy).map(|ely| {
+            div()
+                .mt(px(16.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    ui::text(14., FontWeight::NORMAL, 0.65)
+                        .child(trf("{name} · Ely.by", &[("name", &ely)])),
+                )
+                .child(
+                    button("ely-select", tr("Jouer en tant que"), Kind::Secondary, &t).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.ely_ui.selected = true;
+                            cx.notify();
+                        }),
+                    ),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .children(ely)
+            .child(footer(self))
     }
 
     /// The Microsoft card: the accounts signed in here, then adding one (the mockup's card).

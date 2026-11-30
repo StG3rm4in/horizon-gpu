@@ -568,8 +568,8 @@ fn gate_title(reconnect: bool) -> &'static str {
     }
 }
 
-/// The gate's body: an Ely.by account is all it takes.
-const GATE_BODY: &str =
+/// The gate's body: an Ely.by account is all it takes (the glass Account page says it too).
+pub(super) const GATE_BODY: &str =
     "Un compte Ely.by suffit : Jouer prépare Minecraft 26.3 puis lance Noelcraft.";
 
 /// The note beside the Microsoft way in, where this build has one.

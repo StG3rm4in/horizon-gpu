@@ -498,6 +498,15 @@ impl Launcher {
             .child(card)
     }
 
+    /// Settings at its Accounts section, where an Ely.by account is signed out or swapped for a
+    /// Microsoft one.
+    pub(super) fn open_accounts(&mut self) {
+        self.go(Page::Settings);
+        if let Some(at) = SECTIONS.iter().position(|(label, _)| *label == "Accounts") {
+            self.settings_pane.scroll_to_top_of_item(at);
+        }
+    }
+
     /// The section the list marks, from where the pane's sections are now ([`spy`]). A section's
     /// bounds are where layout put it, before the scroll (`ScrollHandle` keeps the offset apart):
     /// the scroll is taken off them here. Reading them as they were left the list on the first

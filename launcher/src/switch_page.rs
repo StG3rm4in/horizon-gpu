@@ -5,14 +5,14 @@ use super::*;
 impl Launcher {
     /// The chip's two lines: the name that plays, and how.
     pub(super) fn who_plays(&self) -> (String, &'static str) {
-        if self.ely_ui.selected {
-            if let Some(name) = &self.ely_ui.profile_name() {
-                return (name.clone(), "Ely.by");
+        if self.ely_signed_in() {
+            if let Some(name) = self.ely_ui.profile_name() {
+                return (name, "Ely.by");
             }
         }
         match self.accounts.selected() {
             Some(a) => (a.name.clone(), tr("Microsoft account")),
-            None => (String::new(), tr("Se connecter")),
+            None => (String::new(), tr("Se connecter avec Ely.by")),
         }
     }
 

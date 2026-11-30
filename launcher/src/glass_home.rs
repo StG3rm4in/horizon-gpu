@@ -83,7 +83,7 @@ impl Launcher {
         };
         // An Ely.by account plays Noelcraft: its own Play, progress and problems, not the
         // Horizon instance's (which would ask for a Microsoft owner).
-        let actions = if self.ely_ui.selected || self.ely_ui.playing {
+        let actions = if self.ely_signed_in() || self.ely_ui.playing {
             div().mt(px(16.)).child(self.ely_play_panel(cx))
         } else if wide {
             div()
@@ -318,7 +318,7 @@ impl Launcher {
                 ),
                 // Signed out, the button says "Sign in to play": the line says the same.
                 None if self.owner == Some(false)
-                    && !self.ely_ui.selected
+                    && !self.ely_signed_in()
                     && !horizon_launcher::developer_offline::selected() =>
                 {
                     tr("You haven't played this one yet. Sign in to start.").into()
@@ -661,9 +661,13 @@ impl Launcher {
                 let press = play_press(ready, owner, false);
                 let build_first =
                     needs_build && update.is_none() && matches!(press, PlayPress::Play);
+                // No account plays (no Ely.by account stored, no Microsoft owner): Play signs in,
+                // and says so from what the Ely.by account is doing, not from Microsoft's side.
+                let signs_in = matches!(press, PlayPress::Nothing) && owner != Some(true);
                 let (label, icon) = match &update {
                     Some(_) => (tr("Update"), "download-04"),
                     None if build_first => (tr("Build and play"), "hammer"),
+                    None if signs_in => (tr(ely_gui::sign_in_label(self.ely_reading())), "play"),
                     None => (tr(play_label(press, owner)), "play"),
                 };
                 let main = crate::track_hover(
@@ -716,7 +720,7 @@ impl Launcher {
                     // No account here can play: the button says "Sign in to play", so a press
                     // opens the sign-in gate with Ely.by's form on it, as the top bar's
                     // "Se connecter" does (Microsoft's way in is on the gate too).
-                    (None, PlayPress::Nothing) if owner == Some(false) => {
+                    (None, PlayPress::Nothing) if signs_in => {
                         main.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.picker.open = false;
                             this.sign_in_ely(window, cx);

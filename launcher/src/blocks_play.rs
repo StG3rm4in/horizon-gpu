@@ -198,7 +198,9 @@ impl Launcher {
                         cx.notify();
                     })),
                 ),
-            Some(false) => div().child(self.ely_sign_in_button("prepare-sign-in", cx)),
+            Some(false) => {
+                div().child(self.ely_sign_in_button("prepare-sign-in", "Se connecter", cx))
+            }
             None => div().child(prepare),
         };
         let owner = self.owner == Some(true);
@@ -283,7 +285,7 @@ impl Launcher {
                             .into_any_element(),
                     ),
                     Some(
-                        self.ely_sign_in_button("gate-sign-in", cx)
+                        self.ely_sign_in_button("gate-sign-in", "Se connecter", cx)
                             .into_any_element(),
                     ),
                     &t,
