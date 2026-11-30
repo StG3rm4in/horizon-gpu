@@ -294,6 +294,7 @@ fn server_menu_packets(game: &mut Game<'_>, conn: u32) -> MenuPackets {
         }),
     );
     game.run_native_menu_events();
+    assert!(take_menu_packets(&rx).is_empty());
 
     let held = ItemPlace::Nested {
         parent: Box::new(ItemPlace::PlayerHand {
@@ -307,7 +308,12 @@ fn server_menu_packets(game: &mut Game<'_>, conn: u32) -> MenuPackets {
         7,
         "the move writes through the held item"
     );
+    game.lan.as_mut().unwrap().hub.flush_native_menu_resends();
     let after_move = take_menu_packets(&rx);
+    assert!(matches!(
+        after_move.as_slice(),
+        [C::ContainerSetContent(content)] if content.container == window
+    ));
     place_machine(game, CHEST_BLOCK, 9);
     assert!(game.lan_open_container(conn, MACHINE_POS));
     let chest_block = take_menu_packets(&rx);

@@ -505,9 +505,8 @@ impl Hub {
     }
 
     /// Replaces what the guest's open native menu `window` shows with `items` (padded to its
-    /// slots, extra ones dropped) and sends them at once, as
-    /// `AbstractContainerMenu.sendAllDataToRemote`: the screen stays open. False when that window
-    /// isn't the guest's open native menu.
+    /// slots, extra ones dropped). Sends the full menu at once unless a click is pending.
+    /// Returns false when that window isn't the guest's open native menu.
     pub fn set_native_menu_items(
         &mut self,
         conn: u32,
@@ -526,8 +525,12 @@ impl Hub {
             return false;
         };
         items.resize(size, None);
-        self.guests.update(i, |g| g.native_menu = items.clone());
-        self.send_menu_content(i, items);
+        if self.native_menu_resend_pending(conn, window) {
+            self.guests.update(i, |g| g.native_menu = items);
+        } else {
+            self.guests.update(i, |g| g.native_menu = items.clone());
+            self.send_menu_content(i, items);
+        }
         true
     }
 
@@ -617,7 +620,30 @@ impl Hub {
         self.send_menu_content(i, items);
     }
 
+    pub fn native_menu_resend_pending(&self, conn: u32, window: i32) -> bool {
+        self.pending_native_menu_resends.contains(&(conn, window))
+    }
+
+    /// Reconcile native clicks after the level post-tick hooks have applied their changes.
+    pub fn flush_native_menu_resends(&mut self) {
+        for (conn, window) in std::mem::take(&mut self.pending_native_menu_resends) {
+            let Some(i) = self.guests.connection_index(conn) else {
+                continue;
+            };
+            let guest = &self.guests[i];
+            if guest
+                .menu
+                .as_ref()
+                .is_some_and(|menu| menu.window == window && menu.slots == Slots::Native)
+            {
+                let items = guest.native_menu.clone();
+                self.send_menu_content(i, items);
+            }
+        }
+    }
+
     fn close_container_at(&mut self, i: usize) {
+        let conn = self.guests[i].conn;
         let closed = self.guests.update(i, |g| {
             let menu = g.menu.take()?;
             g.send(&C::ContainerClose(play::ContainerClose {
@@ -631,6 +657,7 @@ impl Hub {
             }
         });
         if let Some((uuid, window)) = closed {
+            self.pending_native_menu_resends.remove(&(conn, window));
             self.native_menu_events
                 .push(NativeMenuEvent::Closed { uuid, window });
         }
@@ -663,6 +690,7 @@ impl Hub {
             })
             .flatten();
         if let Some(uuid) = closed {
+            self.pending_native_menu_resends.remove(&(conn, window));
             self.native_menu_events
                 .push(NativeMenuEvent::Closed { uuid, window });
         }
@@ -738,8 +766,7 @@ impl Hub {
             self.resend_menu(conn, p.container, world);
             return None;
         }
-        // A native mod's menu: the click is the mod's to answer, and the
-        // whole menu and the cursor go back as they were.
+        // A native mod answers the click before the server sends the full menu and cursor.
         if in_menu && self.guests[i].menu.as_ref().map(|m| m.slots) == Some(Slots::Native) {
             self.native_menu_events.push(NativeMenuEvent::Click {
                 uuid: self.guests[i].uuid,
@@ -748,7 +775,7 @@ impl Hub {
                 button: i32::from(p.button),
                 mode: p.input,
             });
-            self.resend_menu(conn, p.container, world);
+            self.pending_native_menu_resends.insert((conn, p.container));
             return None;
         }
         // A menu that is no longer valid takes no clicks.
@@ -1141,6 +1168,9 @@ impl Hub {
             let (size, window, slots) = (menu.size, menu.window, menu.slots);
             if !slots.valid(world) {
                 self.close_container_at(i);
+                continue;
+            }
+            if self.native_menu_resend_pending(self.guests[i].conn, window) {
                 continue;
             }
             for slot in 0..size + 36 {
