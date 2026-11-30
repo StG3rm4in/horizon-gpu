@@ -507,9 +507,44 @@ pub fn copy_to_start() -> Option<PathBuf> {
         return None;
     }
     let copy = launcher_target();
-    let newer = super::installed_launcher_version(&copy)
-        .is_some_and(|v| super::compare_launcher_versions(&v, super::VERSION).is_ge());
-    (copy.is_file() && newer).then_some(copy)
+    let version = super::installed_launcher_version(&copy);
+    copy_to_start_from(
+        &super::update_target(),
+        &copy,
+        !super::cannot_replace_itself(),
+        copy.is_file(),
+        version.as_deref(),
+        super::VERSION,
+    )
+}
+
+/// [`copy_to_start`] without the disk: the copy to start from `running`, or `None`. The copy is
+/// left alone when it is `running` itself (a launcher already started from the data folder can't
+/// be replaced there either, so restarting it would chain the same process forever), when the
+/// running file can be replaced in place, when there is no copy, and when `copy_version` is
+/// unreadable or older than `this_version`.
+fn copy_to_start_from(
+    running: &Path,
+    copy: &Path,
+    replaceable: bool,
+    copy_exists: bool,
+    copy_version: Option<&str>,
+    this_version: &str,
+) -> Option<PathBuf> {
+    if replaceable || !copy_exists || same_file(running, copy) {
+        return None;
+    }
+    let newer =
+        copy_version.is_some_and(|v| super::compare_launcher_versions(v, this_version).is_ge());
+    newer.then(|| copy.to_owned())
+}
+
+/// Whether `a` and `b` name the same file, however each is spelled: canonical where the file
+/// exists (Windows gives a verbatim prefix there, dropped by `plain`), the plain paths otherwise.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let resolved =
+        |path: &Path| super::plain(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+    resolved(a) == resolved(b)
 }
 
 /// Puts the checked launcher in `staged` at `target`: in place of this one as any update does
@@ -862,6 +897,45 @@ mod tests {
             data.join("launcher/horizon-launcher.exe")
         );
         assert_eq!(destination(running, true, data), running);
+    }
+
+    /// A launcher already running from its copy in the data folder doesn't start that copy again
+    /// (it can't be replaced there either, so it would chain itself); a copy of another file that
+    /// is at least as new is started, and nothing is when the running file can be replaced.
+    #[test]
+    fn the_copy_is_not_started_when_it_is_the_running_file() {
+        let data = Path::new("/home/player/.local/share/horizon-launcher");
+        let copy = data.join("launcher/horizon-launcher.exe");
+        let running = Path::new("/tmp/Temp1_noelcraft.zip/horizon-launcher.exe");
+        let here = "1.0.7";
+        assert_eq!(
+            copy_to_start_from(&copy, &copy, false, true, Some(here), here),
+            None
+        );
+        assert_eq!(
+            copy_to_start_from(running, &copy, true, true, Some(here), here),
+            None
+        );
+        assert_eq!(
+            copy_to_start_from(running, &copy, false, false, Some(here), here),
+            None
+        );
+        assert_eq!(
+            copy_to_start_from(running, &copy, false, true, Some("1.0.6"), here),
+            None
+        );
+        assert_eq!(
+            copy_to_start_from(running, &copy, false, true, None, here),
+            None
+        );
+        assert_eq!(
+            copy_to_start_from(running, &copy, false, true, Some(here), here),
+            Some(copy.clone())
+        );
+        assert_eq!(
+            copy_to_start_from(running, &copy, false, true, Some("1.0.8"), here),
+            Some(copy.clone())
+        );
     }
 
     /// A build made with `HORIZON_LAUNCHER_PINNED` refuses Horizon's own launcher releases but
