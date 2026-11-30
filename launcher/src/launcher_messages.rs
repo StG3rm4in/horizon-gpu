@@ -4,6 +4,10 @@ use super::*;
 impl Launcher {
     pub(crate) fn drain(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
         let mut changed = self.ely_ui.poll();
+        // An Ely.by sign-in done on the gate: the account plays, the gate goes.
+        if std::mem::take(&mut self.ely_ui.signed_in_now) {
+            self.owner_screen_open = false;
+        }
         // Play may have installed a Noelcraft version, or removed old ones.
         if std::mem::take(&mut self.ely_ui.installed_changed) {
             self.installed = backend::installed();

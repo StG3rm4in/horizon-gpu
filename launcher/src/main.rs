@@ -518,8 +518,10 @@ struct Launcher {
     /// Whether an account here owns the game, by the keychain's last answers (the owner gate);
     /// none until the keychain has been read.
     owner: Option<bool>,
-    /// Play was refused (or Home's Sign in pressed): the owner gate's screen is open.
+    /// Play was refused (or a sign-in asked for): the sign-in gate is open.
     owner_screen_open: bool,
+    /// "Not now" on the gate in this run: it no longer opens by itself until the next start.
+    owner_gate_dismissed: bool,
     /// The game is waiting for its session (a token renewal), or a Java instance for its files
     /// and Java (`start_java`), before it starts.
     starting_client: Option<String>,

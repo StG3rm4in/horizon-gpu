@@ -121,10 +121,14 @@ pub(super) struct ElyUi {
     account_error: Option<Notice>,
     pub(super) play_error: Option<String>,
     prism: Option<PathBuf>,
-    /// Play stopped on the Ely.by session: the panel offers "Se reconnecter".
-    offer_reconnect: bool,
-    /// "Se reconnecter" signed the stale account out: the form opens once that is done.
-    reconnecting: bool,
+    /// Play stopped on the Ely.by session: the sign-in gate covers the window and offers
+    /// "Se reconnecter" (`Launcher::asking_owner`).
+    pub(super) offer_reconnect: bool,
+    /// The stored account has been read once (`Answer::Status`): before, the gate can't tell a
+    /// player without an account from one whose account is still being read.
+    pub(super) status_known: bool,
+    /// A sign-in just succeeded: `Launcher::drain` closes the gate it ran on.
+    pub(super) signed_in_now: bool,
     /// A launcher update replaced this binary: `Launcher::drain` restarts into it and plays.
     pub(super) restart: bool,
     /// What the update before playing is doing, written by the thread that plays.
@@ -142,14 +146,21 @@ pub(super) struct ElyUi {
 
 impl ElyUi {
     pub(super) fn new(cx: &mut Context<Launcher>) -> Self {
-        let mut state = Self {
+        let mut state = Self::idle(std::array::from_fn(|_| cx.focus_handle()));
+        state.start(|| Answer::Status(ely::status()));
+        state
+    }
+
+    /// The state before anything is read, its fields focused through `focus`.
+    fn idle(focus: [FocusHandle; 3]) -> Self {
+        Self {
             form: Form::default(),
             fields: [
                 line_edit::LineEdit::new(String::new(), 320, 30),
                 line_edit::LineEdit::private(1024, 30),
                 line_edit::LineEdit::private(6, 6),
             ],
-            focus: std::array::from_fn(|_| cx.focus_handle()),
+            focus,
             focused: [false; 3],
             pending: None,
             profile: None,
@@ -159,16 +170,26 @@ impl ElyUi {
             play_error: None,
             prism: None,
             offer_reconnect: false,
-            reconnecting: false,
+            status_known: false,
+            signed_in_now: false,
             restart: false,
             progress: SharedProgress::default(),
             shown: Progress::default(),
             installed_changed: false,
             learned: SharedLearned::default(),
             catalogue: None,
-        };
-        state.start(|| Answer::Status(ely::status()));
-        state
+        }
+    }
+
+    /// Opens the sign-in form, also over an account already stored (signing in again replaces
+    /// it: "Se reconnecter"); not while another Ely.by operation runs. True when it opened.
+    pub(super) fn open_sign_in(&mut self) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        self.account_error = None;
+        self.form.open = true;
+        true
     }
 
     fn start(&mut self, job: impl FnOnce() -> Answer + Send + 'static) {
@@ -267,25 +288,33 @@ impl ElyUi {
         };
         self.pending = None;
         match answer {
-            Some(Answer::Status(Ok(profile))) => self.profile = profile,
+            // A player already signed in is ready to play: the account read at start plays.
+            Some(Answer::Status(Ok(profile))) => {
+                self.status_known = true;
+                self.selected = profile.is_some();
+                self.profile = profile;
+            }
+            // The account just signed in (again) is the one that plays.
             Some(Answer::SignedIn(Ok(name), _)) => {
                 self.close_form();
                 self.account_error = None;
                 self.profile = Some(name);
+                self.selected = true;
+                self.offer_reconnect = false;
+                self.play_error = None;
+                self.signed_in_now = true;
             }
             Some(Answer::SignedIn(Err(error), attempt)) => self.form.refused(attempt, error),
             Some(Answer::SignedOut(Ok(()))) => {
                 self.profile = None;
                 self.selected = false;
                 self.account_error = None;
-                // "Se reconnecter": the form opens on Settings, where the window already is.
-                if std::mem::take(&mut self.reconnecting) {
-                    self.form.open = true;
-                }
             }
-            Some(Answer::Status(Err(_)) | Answer::SignedOut(Err(_))) => {
+            Some(Answer::Status(Err(_))) => {
+                self.status_known = true;
                 self.account_error = Some(STORE_ERROR);
             }
+            Some(Answer::SignedOut(Err(_))) => self.account_error = Some(STORE_ERROR),
             Some(Answer::Play(result)) => {
                 self.playing = false;
                 self.installed_changed = true;
@@ -472,25 +501,6 @@ fn bring_up_to_date(progress: &SharedProgress, learned: &SharedLearned) -> Resul
         }
     }
     Ok(false)
-}
-
-/// What "Se connecter" does where nobody plays.
-#[derive(Debug, PartialEq, Eq)]
-enum SignInAction {
-    /// An Ely.by account is stored: it plays.
-    PlayStored,
-    /// Ely.by's sign-in form opens.
-    OpenForm,
-    /// The stored account is still being read: nothing yet.
-    Wait,
-}
-
-fn sign_in_action(stored: bool, reading: bool) -> SignInAction {
-    match (stored, reading) {
-        (true, _) => SignInAction::PlayStored,
-        (false, true) => SignInAction::Wait,
-        (false, false) => SignInAction::OpenForm,
-    }
 }
 
 /// The arguments the launcher restarts with after an update: its own, and [`PLAY_ELY`] once.
@@ -729,8 +739,8 @@ impl Launcher {
             .children(self.ely_ui.offer_reconnect.then(|| {
                 div().flex().child(
                     button("ely-reconnect", "Se reconnecter", Kind::Secondary, &t).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.reconnect_ely();
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.sign_in_ely(window, cx);
                             cx.notify();
                         }),
                     ),
@@ -825,35 +835,8 @@ impl Launcher {
                     ),
                 );
             }
-        } else if self.ely_ui.form.open && !busy {
-            card = card
-                .child(self.ely_field(Field::Name, cx))
-                .child(self.ely_field(Field::Password, cx));
-            if self.ely_ui.form.needs_totp() {
-                card = card.child(self.ely_field(Field::Code, cx));
-            }
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        button("ely-submit", tr("Se connecter"), Kind::Primary, &t).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.ely_ui.submit();
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        button("ely-cancel", tr("Annuler"), Kind::Ghost, &t).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.ely_ui.close_form();
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
+        } else if self.ely_form_open() && !self.asking_owner() {
+            card = card.child(self.ely_form(cx));
         } else if !busy {
             card = card.child(
                 button(
@@ -871,25 +854,17 @@ impl Launcher {
         card.children(busy.then(|| div().child(tr("Opération Ely.by en cours…"))))
             .children(
                 self.ely_ui
-                    .form
-                    .error
-                    .or(self.ely_ui.account_error)
+                    .account_error
                     .map(|error| div().text_color(t.danger).child(error)),
             )
     }
 
-    /// "Se connecter" where nobody plays (the top bar, the Play page's rows): Ely.by's form, on
-    /// Settings where it is drawn, or the Ely.by account already stored plays. Never Microsoft:
-    /// its sign-in stays in Settings and the account menu.
+    /// "Se connecter" where nobody plays (the top bar, the Play page's rows, Play itself): the
+    /// sign-in gate over the window with Ely.by's form open on it, where the player clicked.
+    /// Never Microsoft: its sign-in stays on the gate, in Settings and in the account menu.
     pub(super) fn sign_in_ely(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match sign_in_action(self.ely_ui.profile.is_some(), self.ely_ui.pending.is_some()) {
-            SignInAction::PlayStored => self.ely_ui.selected = true,
-            SignInAction::OpenForm => {
-                self.go(Page::Settings);
-                self.open_ely_form(window, cx);
-            }
-            SignInAction::Wait => {}
-        }
+        self.owner_screen_open = true;
+        self.open_ely_form(window, cx);
     }
 
     /// The secondary "Se connecter" button, which runs [`Self::sign_in_ely`].
@@ -906,25 +881,96 @@ impl Launcher {
         ))
     }
 
-    /// "Se reconnecter" after Play stopped on a refused session: the stale account is signed
-    /// out, and its form opens on Settings once that is done.
-    fn reconnect_ely(&mut self) {
-        if self.ely_ui.pending.is_some() {
-            return;
-        }
-        self.ely_ui.offer_reconnect = false;
-        self.ely_ui.play_error = None;
-        self.ely_ui.reconnecting = true;
-        self.ely_ui.start(|| Answer::SignedOut(ely::sign_out()));
-        self.go(Page::Settings);
-    }
-
+    /// Opens Ely.by's form, focused on its first field, also over an account already stored
+    /// (signing in again replaces it). Where it is drawn: the gate while it covers the window,
+    /// else the Settings card.
     pub(super) fn open_ely_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ely_ui.pending.is_none() && self.ely_ui.profile.is_none() {
-            self.ely_ui.account_error = None;
-            self.ely_ui.form.open = true;
+        if self.ely_ui.open_sign_in() {
             window.focus(&self.ely_ui.focus[Field::Name as usize], cx);
         }
+    }
+
+    /// Ely.by's sign-in form: the name, the password, the code when Ely.by asks for one, then
+    /// "Se connecter" and "Annuler".
+    pub(super) fn ely_form(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let mut form = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(self.ely_field(Field::Name, cx))
+            .child(self.ely_field(Field::Password, cx));
+        if self.ely_ui.form.needs_totp() {
+            form = form.child(self.ely_field(Field::Code, cx));
+        }
+        form.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    button("ely-submit", tr("Se connecter"), Kind::Primary, &t).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.ely_ui.submit();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    button("ely-cancel", tr("Annuler"), Kind::Ghost, &t).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.ely_ui.close_form();
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+        .children(
+            self.ely_ui
+                .form
+                .error
+                .map(|error| div().text_color(t.danger).whitespace_normal().child(error)),
+        )
+    }
+
+    /// The gate's Ely.by part: its form while open, else the button that opens it there ("Se
+    /// reconnecter" over an account already stored), or what runs meanwhile.
+    pub(super) fn ely_gate_zone(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let zone = div().relative().mt(px(16.)).flex().flex_col().gap(px(10.));
+        if self.ely_form_open() {
+            return zone.child(self.ely_form(cx));
+        }
+        if self.ely_ui.pending.is_some() {
+            return zone.child(tr("Opération Ely.by en cours…"));
+        }
+        let label = match self.ely_ui.profile.is_some() {
+            true => "Se reconnecter",
+            false => "Se connecter avec Ely.by",
+        };
+        zone.child(
+            div()
+                .flex()
+                .child(
+                    button("owner-ely", label, Kind::Primary, &t).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| {
+                            this.open_ely_form(window, cx);
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+        .children(
+            self.ely_ui
+                .account_error
+                .map(|error| div().text_color(t.danger).child(error)),
+        )
+    }
+
+    /// Whether the form is open now, nothing else running: the gate and the Settings card draw
+    /// it, never both at once.
+    pub(super) fn ely_form_open(&self) -> bool {
+        self.ely_ui.form.open && self.ely_ui.pending.is_none()
     }
 
     fn ely_field(&mut self, field: Field, cx: &mut Context<Self>) -> Div {
@@ -1032,13 +1078,51 @@ mod tests {
         assert!(matches!(learned.take(), (None, false)));
     }
 
-    /// "Se connecter" opens Ely.by's form, or plays the Ely.by account already stored: never a
-    /// Microsoft sign-in.
-    #[test]
-    fn sign_in_opens_the_ely_form_or_plays_the_stored_account() {
-        assert_eq!(sign_in_action(false, false), SignInAction::OpenForm);
-        assert_eq!(sign_in_action(true, false), SignInAction::PlayStored);
-        assert_eq!(sign_in_action(false, true), SignInAction::Wait);
+    /// The Ely.by state of a window, nothing read yet, its answers sent through the returned
+    /// channel as the background job would.
+    fn ely_ui(cx: &mut gpui::TestAppContext) -> (ElyUi, mpsc::Sender<Answer>) {
+        let mut ui = cx.update(|cx| ElyUi::idle(std::array::from_fn(|_| cx.focus_handle())));
+        let (tx, rx) = mpsc::channel();
+        ui.pending = Some(rx);
+        (ui, tx)
+    }
+
+    /// A player already signed in is ready to play: the account read at start is selected, and
+    /// one read as missing is not.
+    #[gpui::test]
+    fn the_account_read_at_start_plays(cx: &mut gpui::TestAppContext) {
+        let (mut ui, tx) = ely_ui(cx);
+        assert!(!ui.status_known);
+        tx.send(Answer::Status(Ok(Some("Player".into())))).unwrap();
+        assert!(ui.poll());
+        assert!(ui.status_known && ui.selected);
+        assert_eq!(ui.profile_name().as_deref(), Some("Player"));
+
+        let (mut ui, tx) = ely_ui(cx);
+        tx.send(Answer::Status(Ok(None))).unwrap();
+        ui.poll();
+        assert!(ui.status_known && !ui.selected);
+    }
+
+    /// The gate's button opens the form over an account already stored ("Se reconnecter"),
+    /// not while another Ely.by operation runs; signing in again keeps that account playing and
+    /// ends the reconnect.
+    #[gpui::test]
+    fn the_form_opens_over_a_stored_account(cx: &mut gpui::TestAppContext) {
+        let (mut ui, tx) = ely_ui(cx);
+        assert!(!ui.open_sign_in(), "the stored account is still being read");
+        tx.send(Answer::Status(Ok(Some("Player".into())))).unwrap();
+        ui.poll();
+        ui.offer_reconnect = true;
+        assert!(ui.open_sign_in());
+        assert!(ui.form.open);
+
+        let (tx, rx) = mpsc::channel();
+        ui.pending = Some(rx);
+        tx.send(Answer::SignedIn(Ok("Player".into()), None))
+            .unwrap();
+        ui.poll();
+        assert!(!ui.form.open && ui.selected && ui.signed_in_now && !ui.offer_reconnect);
     }
 
     /// A launcher restarted after an update that updates again keeps one `--play-ely`.

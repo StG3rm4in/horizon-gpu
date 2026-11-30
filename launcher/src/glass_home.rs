@@ -81,7 +81,11 @@ impl Launcher {
                     })),
             )
         };
-        let actions = if wide {
+        // An Ely.by account plays Noelcraft: its own Play, progress and problems, not the
+        // Horizon instance's (which would ask for a Microsoft owner).
+        let actions = if self.ely_ui.selected || self.ely_ui.playing {
+            div().mt(px(16.)).child(self.ely_play_panel(cx))
+        } else if wide {
             div()
                 .mt(px(32.))
                 .flex()
@@ -314,6 +318,7 @@ impl Launcher {
                 ),
                 // Signed out, the button says "Sign in to play": the line says the same.
                 None if self.owner == Some(false)
+                    && !self.ely_ui.selected
                     && !horizon_launcher::developer_offline::selected() =>
                 {
                     tr("You haven't played this one yet. Sign in to start.").into()
@@ -708,12 +713,13 @@ impl Launcher {
                             cx.notify();
                         }))
                     }
-                    // No account here owns the game: the button says "Sign in to play", so a
-                    // press signs in, as the top bar's Sign in with Microsoft does.
+                    // No account here can play: the button says "Sign in to play", so a press
+                    // opens the sign-in gate with Ely.by's form on it, as the top bar's
+                    // "Se connecter" does (Microsoft's way in is on the gate too).
                     (None, PlayPress::Nothing) if owner == Some(false) => {
-                        main.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        main.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.picker.open = false;
-                            this.sign_in_to_play();
+                            this.sign_in_ely(window, cx);
                             cx.notify();
                         }))
                     }

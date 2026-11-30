@@ -234,6 +234,7 @@ impl Launcher {
             keychain: None,
             owner: None,
             owner_screen_open: false,
+            owner_gate_dismissed: false,
             starting_client: None,
             starting_instance: None,
             pre_launch_stop: None,

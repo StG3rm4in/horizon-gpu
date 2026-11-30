@@ -1,18 +1,52 @@
-//! The owner gate in the window (`horizon_launcher::account::launch`): the screen that asks for a
-//! Microsoft account that owns Minecraft: Java Edition. It covers the launcher once for players
-//! without one (those who played offline before the gate), and again whenever Play is refused.
-//! The sign-in runs on it, code and all.
+//! The sign-in gate in the window: the screen that asks a player who can't play yet to sign in.
+//! This launcher plays Noelcraft with an Ely.by account, so the gate is Ely.by's: its form opens
+//! on it, where the player clicked. A Microsoft account that owns Minecraft: Java Edition stays a
+//! second way in (`horizon_launcher::account::launch`), its sign-in running on the gate too, code
+//! and all, when this build has a Microsoft client ID.
 use super::*;
 
+/// What decides whether the gate covers the window ([`Launcher::asking_owner`]).
+#[derive(Clone, Copy, Default)]
+struct Gate {
+    /// The developer's offline mode: nothing is asked.
+    offline: bool,
+    /// Play was refused (a Horizon instance without an owner, an Ely.by session gone), or a
+    /// sign-in was asked for (Play signed out, the top bar's "Se connecter").
+    asked: bool,
+    /// The stored Ely.by account has been read once.
+    ely_known: bool,
+    /// An Ely.by account is stored.
+    ely_stored: bool,
+    /// Whether a Microsoft account here owns the game (None while the keychain is read).
+    microsoft_owner: Option<bool>,
+    /// "Not now" was pressed in this run.
+    dismissed: bool,
+}
+
+/// Whether the gate covers the window: whenever a sign-in was asked for, else at start for a
+/// player with no account at all (no Ely.by account stored, no Microsoft owner), until "Not
+/// now". A stored Ely.by account plays: no gate for it until Play is refused.
+fn gate_shown(gate: Gate) -> bool {
+    !gate.offline
+        && (gate.asked
+            || (gate.ely_known
+                && !gate.ely_stored
+                && gate.microsoft_owner == Some(false)
+                && !gate.dismissed))
+}
+
 impl Launcher {
-    /// Whether the screen covers the window: no owner, and either Play was refused or the player
-    /// hasn't read it yet. The data question comes first.
+    /// Whether the gate covers the window ([`gate_shown`]). The data question comes first.
     pub(crate) fn asking_owner(&self) -> bool {
-        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
-            && (self.owner == Some(false) || sign_in_preview())
-            && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
-            && !self.asking_consent()
-            && self.opening.is_none()
+        let gate = Gate {
+            offline: horizon_launcher::developer_offline::selected(),
+            asked: self.owner_screen_open || self.ely_ui.offer_reconnect,
+            ely_known: self.ely_ui.status_known,
+            ely_stored: self.ely_ui.profile_name().is_some(),
+            microsoft_owner: self.owner,
+            dismissed: self.owner_gate_dismissed,
+        };
+        (gate_shown(gate) || sign_in_preview()) && !self.asking_consent() && self.opening.is_none()
     }
 
     /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
@@ -26,10 +60,13 @@ impl Launcher {
         }
     }
 
-    /// Closes it; it comes back with the next refused Play.
+    /// Closes it for this run; it comes back with the next refused Play or sign-in asked for.
     fn close_owner_screen(&mut self) {
         self.cancel_sign_in();
         self.owner_screen_open = false;
+        self.owner_gate_dismissed = true;
+        self.ely_ui.offer_reconnect = false;
+        self.ely_ui.close_form();
         if !self.settings.owner_notice_seen {
             self.settings.owner_notice_seen = true;
             self.save_settings();
@@ -40,10 +77,13 @@ impl Launcher {
         let t = self.theme;
         let n = t.night;
         let configured = account::client_id().is_some();
+        // Ely.by first: its form, or the button that opens it here.
+        let ely_zone = self.ely_gate_zone(cx);
         // The screenshot preview shows a code without asking Microsoft for one.
         let state = match &self.sign_in_state {
             _ if sign_in_preview() => Shown::Code("https://www.microsoft.com/link", "K7Q-4MXR"),
-            _ if !configured => Shown::Error(tr(account::NOT_CONFIGURED)),
+            // The published build's case, not an error: Ely.by is the way in.
+            _ if !configured => Shown::Note(tr(account::NOT_CONFIGURED)),
             Some(SignInState::Starting) => Shown::Starting("Asking Microsoft…"),
             Some(SignInState::Working(phase)) => Shown::Starting(phase.label()),
             Some(SignInState::Code(code)) => Shown::Code(&code.verification_uri, &code.user_code),
@@ -51,7 +91,7 @@ impl Launcher {
             Some(SignInState::Done(Ok(_))) | None => Shown::Idle,
         };
         if crate::glass_ui::on() {
-            return self.glass_owner_screen(state, configured, cx);
+            return self.glass_owner_screen(state, configured, ely_zone, cx);
         }
         let line = |s: &str, color: u32| {
             shell::text(theme::night::UI, shell::c(color))
@@ -66,21 +106,16 @@ impl Launcher {
             .child(
                 shell::text(theme::night::CAPTION, shell::c(n.muted))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("Microsoft account").to_string()),
+                    .child(tr("Compte Ely.by").to_string()),
             )
             .child(
                 shell::text(theme::night::TITLE, shell::c(n.ink))
                     .mb(px(4.))
-                    .child(tr("Sign in to play").to_string()),
+                    .child(tr(gate_title(self.ely_ui.offer_reconnect)).to_string()),
             )
-            .child(line(
-                "Horizon needs a Microsoft account that owns Minecraft: Java Edition, like other launchers.",
-                n.ink_soft,
-            ))
-            .child(line(
-                "No Minecraft install needed: Horizon downloads it from Mojang for your account.",
-                n.ink_soft,
-            ));
+            .child(line(GATE_BODY, n.ink_soft))
+            .child(ely_zone)
+            .when(configured, |body| body.child(line(MOJANG_NOTE, n.muted)));
         let raised = || {
             div()
                 .relative()
@@ -190,6 +225,11 @@ impl Launcher {
                 raised()
                     .child(shell::text(theme::night::UI, shell::c(n.danger)).child(e.to_string())),
             ),
+            Shown::Note(note) => body.child(
+                shell::text(theme::night::CAPTION, shell::c(n.muted))
+                    .relative()
+                    .child(note.to_string()),
+            ),
             Shown::Idle => body,
         };
         let main = match state {
@@ -201,8 +241,7 @@ impl Launcher {
                         .on_click(move |_, _, cx| cx.open_url(&uri)),
                 )
             }
-            Shown::Starting(_) => None,
-            Shown::Error(_) if !configured => None,
+            Shown::Starting(_) | Shown::Note(_) => None,
             _ => Some(
                 microsoft::sign_in_button("owner-sign-in", &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
@@ -248,16 +287,6 @@ impl Launcher {
         .p(px(32.))
         .child(body)
         .child(answers)
-        .child(
-            button("owner-ely", "Se connecter avec Ely.by", Kind::Secondary, &t).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_owner_screen();
-                    this.go(Page::Settings);
-                    this.open_ely_form(window, cx);
-                    cx.notify();
-                }),
-            ),
-        )
         .children(waiting);
         // The sky stays behind, dimmed: the sheet is over the launcher, not instead of it.
         div()
@@ -285,6 +314,7 @@ impl Launcher {
         &self,
         state: Shown,
         configured: bool,
+        ely_zone: Div,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         use crate::glass_ui::{self as ui, white};
@@ -306,7 +336,7 @@ impl Launcher {
             .w(px(520.))
             .max_w_full()
             .p(px(32.))
-            .child(ui::text(13., FontWeight::MEDIUM, ink::QUIET).child(tr("Microsoft account")))
+            .child(ui::text(13., FontWeight::MEDIUM, ink::QUIET).child(tr("Compte Ely.by")))
             .child(
                 div()
                     .mt(px(8.))
@@ -315,21 +345,21 @@ impl Launcher {
                     .text_size(px(28.))
                     .line_height(px(35.))
                     .text_color(white(ink::FULL))
-                    .child(tr("Sign in to play")),
+                    .child(tr(gate_title(self.ely_ui.offer_reconnect))),
             )
             .child(
                 div()
                     .mt(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(ui::text(14., FontWeight::NORMAL, ink::BODY).child(tr(
-                        "Horizon needs a Microsoft account that owns Minecraft: Java Edition, like other launchers.",
-                    )))
-                    .child(ui::text(14., FontWeight::NORMAL, ink::BODY).child(tr(
-                        "No Minecraft install needed: Horizon downloads it from Mojang for your account.",
-))),
-            );
+                    .child(ui::text(14., FontWeight::NORMAL, ink::BODY).child(tr(GATE_BODY))),
+            )
+            .child(ely_zone)
+            .when(configured, |card| {
+                card.child(
+                    ui::text(13., FontWeight::NORMAL, ink::QUIET)
+                        .mt(px(16.))
+                        .child(tr(MOJANG_NOTE)),
+                )
+            });
         card = match state {
             Shown::Code(uri, user_code) => {
                 let copy = user_code.to_string();
@@ -429,6 +459,11 @@ impl Launcher {
                         .child(e.to_string()),
                 ),
             ),
+            Shown::Note(note) => card.child(
+                ui::text(13., FontWeight::NORMAL, ink::QUIET)
+                    .mt(px(16.))
+                    .child(note.to_string()),
+            ),
             Shown::Idle => card,
         };
         let main: Option<AnyElement> = match state {
@@ -447,8 +482,7 @@ impl Launcher {
                     .into_any_element(),
                 )
             }
-            Shown::Starting(_) => None,
-            Shown::Error(_) if !configured => None,
+            Shown::Starting(_) | Shown::Note(_) => None,
             _ => Some(
                 keyboard(
                     div()
@@ -494,16 +528,6 @@ impl Launcher {
                 .children(main)
                 .child(later),
         );
-        card = card.child(
-            button("owner-ely", "Se connecter avec Ely.by", Kind::Secondary, &t).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.close_owner_screen();
-                    this.go(Page::Settings);
-                    this.open_ely_form(window, cx);
-                    cx.notify();
-                }),
-            ),
-        );
         if matches!(state, Shown::Code(..)) {
             card = card.child(
                 ui::text(13., FontWeight::NORMAL, ink::QUIET)
@@ -536,10 +560,28 @@ impl Launcher {
     }
 }
 
-/// What the sheet shows of the sign-in.
+/// The gate's title: what to do.
+fn gate_title(reconnect: bool) -> &'static str {
+    match reconnect {
+        true => "Reconnectez-vous pour jouer",
+        false => "Connectez-vous pour jouer à Noelcraft",
+    }
+}
+
+/// The gate's body: an Ely.by account is all it takes.
+const GATE_BODY: &str =
+    "Un compte Ely.by suffit : Jouer prépare Minecraft 26.3 puis lance Noelcraft.";
+
+/// The note beside the Microsoft way in, where this build has one.
+const MOJANG_NOTE: &str =
+    "No Minecraft install needed: Horizon downloads it from Mojang for your account.";
+
+/// What the sheet shows of the Microsoft sign-in.
 #[derive(Clone, Copy)]
 enum Shown<'a> {
     Idle,
+    /// Why there is no Microsoft way in, said quietly: the published build has none.
+    Note(&'a str),
     /// What the sign-in is doing.
     Starting(&'static str),
     /// The page and the code to enter there.
@@ -564,6 +606,53 @@ fn short_link(uri: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use super::{gate_shown, Gate};
+
+    /// A player whose Ely.by account is stored plays: no gate until Play is refused, whatever
+    /// the Microsoft side says. A player with no account at all gets it at start, once the
+    /// accounts are read, until "Not now"; the developer's offline mode never.
+    #[test]
+    fn the_gate_asks_only_who_cannot_play() {
+        let stored = Gate {
+            ely_known: true,
+            ely_stored: true,
+            microsoft_owner: Some(false),
+            ..Gate::default()
+        };
+        assert!(!gate_shown(stored));
+        assert!(gate_shown(Gate {
+            asked: true,
+            ..stored
+        }));
+
+        let nobody = Gate {
+            ely_stored: false,
+            ..stored
+        };
+        assert!(gate_shown(nobody));
+        assert!(!gate_shown(Gate {
+            dismissed: true,
+            ..nobody
+        }));
+        assert!(!gate_shown(Gate {
+            ely_known: false,
+            ..nobody
+        }));
+        assert!(!gate_shown(Gate {
+            microsoft_owner: None,
+            ..nobody
+        }));
+        assert!(!gate_shown(Gate {
+            microsoft_owner: Some(true),
+            ..nobody
+        }));
+        assert!(!gate_shown(Gate {
+            offline: true,
+            asked: true,
+            ..nobody
+        }));
+    }
+
     #[test]
     fn links_are_shown_as_typed() {
         assert_eq!(
