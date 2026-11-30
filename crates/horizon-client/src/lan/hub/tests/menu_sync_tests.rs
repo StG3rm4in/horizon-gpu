@@ -60,8 +60,7 @@ fn shulker_contents(item: &horizon_protocol::item::Stack) -> Option<Vec<(usize, 
     Some(slots)
 }
 
-/// The `ContainerSetSlot` packets the guest was sent since the last drain.
-fn slots_sent(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<play::ContainerSetSlot> {
+fn sent_packets(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<C> {
     let mut bodies = Vec::new();
     while let Ok(out) = rx.try_recv() {
         match out {
@@ -70,15 +69,25 @@ fn slots_sent(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<play::Cont
             crate::lan::Out::Disconnect(_) => {}
         }
     }
-    let mut sent = Vec::new();
-    for body in bodies {
-        let mut reader = horizon_protocol::buf::Reader::new(&body);
-        let id = reader.varint().unwrap();
-        if let C::ContainerSetSlot(packet) = C::decode(id, reader.rest()).unwrap() {
-            sent.push(packet);
-        }
-    }
-    sent
+    bodies
+        .into_iter()
+        .map(|body| {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().unwrap();
+            C::decode(id, reader.rest()).unwrap()
+        })
+        .collect()
+}
+
+/// The `ContainerSetSlot` packets the guest was sent since the last drain.
+fn slots_sent(rx: &std::sync::mpsc::Receiver<crate::lan::Out>) -> Vec<play::ContainerSetSlot> {
+    sent_packets(rx)
+        .into_iter()
+        .filter_map(|packet| match packet {
+            C::ContainerSetSlot(slot) => Some(slot),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The inventory menu (`ContainerSetSlot` window 0): the client is told the
@@ -219,4 +228,184 @@ fn an_open_container_syncs_the_slots_that_changed_and_no_others() {
     let resent = slots_sent(&rx);
     assert_eq!(resent.len(), 36, "the 36 player slots have no record");
     assert!(resent.iter().all(|p| p.item.is_none()), "and hold nothing");
+}
+
+fn hub_with_native_menu() -> (Hub, std::sync::mpsc::Receiver<crate::lan::Out>, i32) {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:menu".into(),
+        horizon_protocol::registry::Ids::from_names(vec!["minecraft:generic_9x1".into()]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    let window = hub
+        .open_native_menu(
+            1,
+            1,
+            horizon_core::nbt::Tag::String("Native menu".into()),
+            vec![Some(ItemStack::new("minecraft:stone", 3))],
+        )
+        .unwrap();
+    let _ = sent_packets(&rx);
+    (hub, rx, window)
+}
+
+fn pickup_click(window: i32, state: i32) -> play::ContainerClick {
+    play::ContainerClick {
+        container: window,
+        state,
+        slot: 0,
+        button: 0,
+        input: 0,
+        changed: Vec::new(),
+        carried: None,
+    }
+}
+
+#[test]
+fn native_click_sends_the_post_hook_state_once() {
+    let (mut hub, rx, window) = hub_with_native_menu();
+    let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let state = hub.guests[0].menu.as_ref().unwrap().state;
+    assert!(
+        hub.prepare_click(1, &pickup_click(window, state), &world)
+            .is_none()
+    );
+    assert!(sent_packets(&rx).is_empty());
+
+    assert!(
+        hub.set_native_menu_items(1, window, vec![Some(ItemStack::new("minecraft:stone", 7))],)
+    );
+    hub.guests.update(0, |g| {
+        g.inventory[9] = Some(ItemStack::new("minecraft:stone", 2));
+        g.carried = Some(ItemStack::new("minecraft:stone", 5));
+    });
+    hub.sync_containers(&world);
+    assert!(sent_packets(&rx).is_empty());
+    assert_eq!(hub.guests[0].menu.as_ref().unwrap().state, state);
+
+    hub.flush_native_menu_resends();
+    let packets = sent_packets(&rx);
+    let [C::ContainerSetContent(content)] = packets.as_slice() else {
+        panic!("expected one full menu correction");
+    };
+    assert_eq!(content.container, window);
+    assert_eq!(content.state, (state + 1) & 0x7FFF);
+    assert_eq!(content.items.len(), 9 + 36);
+    assert_eq!(content.items[0].as_ref().unwrap().count, 7);
+    assert_eq!(content.items[9].as_ref().unwrap().count, 2);
+    assert_eq!(content.carried.as_ref().unwrap().count, 5);
+
+    hub.sync_containers(&world);
+    hub.flush_native_menu_resends();
+    assert!(sent_packets(&rx).is_empty());
+    assert!(hub.set_native_menu_items(1, window, Vec::new()));
+    assert!(matches!(
+        sent_packets(&rx).as_slice(),
+        [C::ContainerSetContent(_)]
+    ));
+}
+
+#[test]
+fn two_refused_native_clicks_get_one_full_correction() {
+    use crate::lan::menu::NativeMenuEvent::Click;
+    let (mut hub, rx, window) = hub_with_native_menu();
+    let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let state = hub.guests[0].menu.as_ref().unwrap().state;
+    let mut click = pickup_click(window, state);
+    assert!(hub.prepare_click(1, &click, &world).is_none());
+    click.slot = 1;
+    assert!(hub.prepare_click(1, &click, &world).is_none());
+    assert!(matches!(
+        hub.native_menu_events.as_slice(),
+        [Click { slot: 0, .. }, Click { slot: 1, .. }]
+    ));
+    hub.native_menu_events.clear();
+    assert!(sent_packets(&rx).is_empty());
+
+    hub.flush_native_menu_resends();
+    let packets = sent_packets(&rx);
+    let [C::ContainerSetContent(content)] = packets.as_slice() else {
+        panic!("expected one full menu correction");
+    };
+    assert_eq!(content.container, window);
+    assert_eq!(content.state, (state + 1) & 0x7FFF);
+    assert_eq!(content.items[0].as_ref().unwrap().count, 3);
+    assert!(content.carried.is_none());
+}
+
+#[test]
+fn closing_or_replacing_a_native_menu_cancels_the_correction() {
+    for replace in [false, true] {
+        let (mut hub, rx, window) = hub_with_native_menu();
+        let world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let state = hub.guests[0].menu.as_ref().unwrap().state;
+        assert!(
+            hub.prepare_click(1, &pickup_click(window, state), &world)
+                .is_none()
+        );
+        assert!(sent_packets(&rx).is_empty());
+
+        if replace {
+            // Reuse the protocol window id to exercise cancellation on replacement.
+            hub.guests.update(0, |g| g.next_window = window - 1);
+            let title = horizon_core::nbt::Tag::String("Replacement".into());
+            assert_eq!(hub.open_native_menu(1, 1, title, Vec::new()), Some(window));
+            let _ = sent_packets(&rx);
+        } else {
+            hub.container_closed(1, window);
+        }
+        assert!(!hub.native_menu_resend_pending(1, window));
+        hub.flush_native_menu_resends();
+        assert!(sent_packets(&rx).is_empty());
+    }
+}
+
+#[test]
+fn a_vanilla_chest_click_is_answered_immediately() {
+    struct ChestRules(crate::items::Items);
+
+    impl crate::lan::menu::Rules for ChestRules {
+        fn items(&self) -> &crate::items::Items {
+            &self.0
+        }
+
+        fn enchantments(&self) -> &crate::enchant::Enchantments {
+            unreachable!("chest slots have no armor restrictions")
+        }
+
+        fn max_stack(&self, _: &str) -> u32 {
+            64
+        }
+    }
+
+    let (mut hub, rx) = hub_with_a_guest();
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let pos = (0, 64, 0);
+    let mut items = vec![None; 27];
+    items[0] = Some(ItemStack::new("minecraft:stone", 3));
+    world
+        .block_entities
+        .insert(pos, crate::containers::BlockEntity::Chest(items));
+    hub.guests.update(0, |g| {
+        let mut menu = ender_menu(3);
+        menu.pos = Some(pos);
+        menu.slots = Slots::Block(pos);
+        g.menu = Some(menu);
+    });
+    let rules = ChestRules(crate::items::Items::for_tests(Default::default()));
+    // A stale state id asks the vanilla path for a full response.
+    assert!(
+        hub.container_click(1, &pickup_click(3, 1), &mut world, &rules)
+            .is_empty()
+    );
+    let packets = sent_packets(&rx);
+    let [C::ContainerSetContent(content)] = packets.as_slice() else {
+        panic!("expected an immediate full chest correction");
+    };
+    assert_eq!((content.container, content.state), (3, 1));
+    assert!(content.items[0].is_none());
+    assert_eq!(content.carried.as_ref().unwrap().count, 3);
+    assert!(hub.native_menu_events.is_empty());
+    hub.flush_native_menu_resends();
+    assert!(sent_packets(&rx).is_empty());
 }
