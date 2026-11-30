@@ -529,11 +529,11 @@ fn ely_plays(stored: bool, selected: bool, microsoft_chosen: bool) -> bool {
 }
 
 /// What Play says to a player no account plays for: while the stored Ely.by account is still
-/// read, then once there is none.
+/// read, then once there is none. French keys, as the rest of the Ely.by panel.
 pub(super) fn sign_in_label(reading: bool) -> &'static str {
     match reading {
         true => "Se connecter pour jouer",
-        false => "Sign in to play",
+        false => "Connectez-vous pour jouer",
     }
 }
 
@@ -1242,12 +1242,12 @@ mod tests {
         assert!(!ui.form.open && ui.selected && ui.signed_in_now);
     }
 
-    /// Play signs in while nobody plays, and says so from the Ely.by account: "Se connecter
-    /// pour jouer" while it is read, "Connectez-vous pour jouer" once there is none.
+    /// Play signs in while nobody plays, and says so from the Ely.by account, in French keys:
+    /// "Se connecter pour jouer" while it is read, "Connectez-vous pour jouer" once there is none.
     #[test]
     fn play_says_how_to_sign_in_from_the_ely_account() {
         assert_eq!(sign_in_label(true), "Se connecter pour jouer");
-        assert_eq!(sign_in_label(false), "Sign in to play");
+        assert_eq!(sign_in_label(false), "Connectez-vous pour jouer");
     }
 
     /// A stored Ely.by account plays, and Home and the Account page show it, also before it
