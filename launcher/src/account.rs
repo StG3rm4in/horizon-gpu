@@ -15,6 +15,7 @@
 pub mod ely;
 pub mod session;
 
+use ely::PlayError;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -2121,15 +2122,20 @@ pub fn write_session_file(
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&path).map_err(|e| e.to_string())?;
-    let body = json!({
+    let body = session_json(account, secrets);
+    std::io::Write::write_all(&mut file, body.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// The session body a game reads, handed on its input (`--session-stdin`) instead of a file.
+fn session_json(account: &Account, secrets: &Secrets) -> Value {
+    json!({
         "name": account.name,
         "uuid": account.uuid,
         "access_token": secrets.minecraft_token,
         "user_type": "msa",
         "xuid": secrets.xuid,
-    });
-    std::io::Write::write_all(&mut file, body.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    Ok(path)
+    })
 }
 
 /// How long a game takes a session file: it refuses one older than this (the game's
@@ -2363,6 +2369,30 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
         eprintln!("Horizon: the accounts are not saved: {e}");
     }
     Ok(session_file(game_home, pass, env))
+}
+
+/// [`session_for_game`] for a launch under the saved Microsoft identity: the owner gate, then the
+/// session in `game_home`. A refusal keeps its reason, so Play says what to fix (sign in again, or
+/// an account that owns the game) instead of an offline start.
+pub fn session_for_game_as_microsoft() -> Result<serde_json::Value, PlayError> {
+    let mut accounts = Accounts::load();
+    let pass = launch_for_game(
+        &Endpoints::live(),
+        client_id().as_deref(),
+        store(),
+        &mut accounts,
+    );
+    if let Err(e) = accounts.save_renewed() {
+        eprintln!("Horizon: the accounts are not saved: {e}");
+    }
+    let pass = pass.map_err(|refusal| match refusal.keyring {
+        Some(_) => PlayError::MicrosoftSignIn,
+        None => PlayError::NotOwner,
+    })?;
+    match pass.session {
+        Some((account, secrets)) => Ok(session_json(&account, &secrets)),
+        None => Err(PlayError::MicrosoftSignIn),
+    }
 }
 
 /// The owner gate as `who`, on `accounts`, which keeps its choice of player.

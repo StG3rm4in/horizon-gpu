@@ -13,6 +13,17 @@ pub enum Appearance {
     System,
 }
 
+/// Who plays: the identity the player chose, else the rule from before the choice existed (a
+/// stored Ely.by account plays). A choice whose account has gone falls back to the other one;
+/// `Nobody` means the gate opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Who {
+    Ely,
+    Microsoft,
+    #[default]
+    Nobody,
+}
+
 /// What the launcher's window does while the game runs, as the player picks it in Settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,10 +69,25 @@ impl WhilePlaying {
     }
 }
 
+/// Which account the player plays with: an Ely.by account, or a Microsoft one. Never derived from
+/// what the machine holds: a sign-in or a launch must not silently take it over. A successful
+/// sign-in chooses its identity only when it came from the owner gate, a way in; adding an
+/// account from the Settings or the account menu leaves the choice alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Identity {
+    Ely,
+    Microsoft,
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     /// Compatibility selection for older launchers and for channels' fallback rules.
     pub selected: Option<String>,
+    /// The account the player plays with ([`Identity`]). Unset is the rule from before the
+    /// choice existed: a stored Ely.by account plays, else the Microsoft accounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
     /// Compatibility record of the last version followed by the launcher.
     #[serde(default)]
     pub following: Option<String>,
@@ -185,7 +211,9 @@ pub struct Settings {
 
 impl Settings {
     /// Takes the selection (`selected`, `following`) as `saved` has it: what the command line,
-    /// or another window, saved meanwhile.
+    /// or another window, saved meanwhile. The identity is not part of it: it is the player's
+    /// choice, already in memory, and reading the disk back here would drop the first one made
+    /// after an update.
     pub fn selection_from(&mut self, saved: &Settings) {
         self.selected = saved.selected.clone();
         self.following = saved.following.clone();
@@ -333,6 +361,12 @@ impl Settings {
                 .is_some_and(|a| serde_json::from_value::<Appearance>(a.clone()).is_err())
             {
                 fields.remove("appearance");
+            }
+            if fields
+                .get("identity")
+                .is_some_and(|i| serde_json::from_value::<Identity>(i.clone()).is_err())
+            {
+                fields.remove("identity");
             }
             if fields
                 .get("while_playing")

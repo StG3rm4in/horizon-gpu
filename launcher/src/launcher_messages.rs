@@ -1,9 +1,15 @@
 //! The backend's messages, drained every frame (`Launcher::drain`).
 use super::*;
+use crate::backend::Identity;
 
 impl Launcher {
     pub(crate) fn drain(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
-        let mut changed = self.ely_ui.poll();
+        let (chose_ely, mut changed) = self.ely_ui.poll();
+        // A sign-in that just succeeded plays that Ely.by account: the choice is saved.
+        if chose_ely {
+            self.choose_identity(Identity::Ely);
+            changed = true;
+        }
         // An Ely.by sign-in done on the gate: the account plays, the gate goes.
         if std::mem::take(&mut self.ely_ui.signed_in_now) {
             self.owner_screen_open = false;
@@ -649,9 +655,18 @@ impl Launcher {
                     self.accounts = Accounts::load();
                     self.load_profile_heads();
                     self.load_auth_statuses(false);
+                    // The gate opened this sign-in: it was a way in, not an account added from
+                    // the Settings or the account menu. Read before the gate is closed.
+                    let asked_in = self.owner_screen_open || self.ely_ui.offer_reconnect;
                     // Sign-in refuses accounts that don't own the game.
                     self.owner = Some(true);
                     self.owner_screen_open = false;
+                    self.ely_ui.offer_reconnect = false;
+                    // Signed in with Microsoft on the gate: that account plays. Adding one
+                    // elsewhere leaves the identity the player chose alone.
+                    if asked_in {
+                        self.choose_identity(Identity::Microsoft);
+                    }
                     self.client_error = None;
                     if !self.settings.owner_notice_seen {
                         self.settings.owner_notice_seen = true;

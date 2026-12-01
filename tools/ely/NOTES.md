@@ -29,7 +29,9 @@ than the newest one there. What a release must hold for that to work:
 - The launcher in a release is built with `NOELCRAFT_RELEASE_PUBLIC_KEY` (which also turns off
   Horizon's own launcher updates for it) and with `HORIZON_LAUNCHER_VERSION` set to the release's
   version without the `v` (release `v1.0.1` → `1.0.1`). A launcher whose `--version` says anything
-  older is refused before it goes in: it would be downloaded again at every start.
+  older is refused before it goes in: it would be downloaded again at every start. The same build
+  gets `HORIZON_MSA_CLIENT_ID=b0b614ff-1f45-4a7c-922c-fb5aeae9e881`, so the published launcher can
+  sign in with a Microsoft account; the run-time variable still wins over it.
 - The signature on `index.json` carries no date, so a server can keep serving an old signed
   catalogue: releases never go backwards, but nothing tells a frozen catalogue from a quiet one.
   Telling them apart needs the publisher to sign a date or a sequence number with the catalogue.

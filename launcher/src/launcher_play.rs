@@ -363,7 +363,9 @@ impl Launcher {
     }
 
     pub(crate) fn play(&mut self) {
-        if self.ely_ui.selected || self.ely_ui.playing {
+        // An account plays Noelcraft, whichever identity it is: the panel's button, the palette,
+        // a launch after a build and the versions page all come here.
+        if self.someone_plays() || self.ely_ui.playing {
             self.play_ely();
             return;
         }

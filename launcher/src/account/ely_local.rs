@@ -1,5 +1,6 @@
 //! Local game discovery and stdin handoff for Ely.by Play.
 
+use crate::backend::Who;
 use crate::i18n::{tr, trf};
 use serde_json::Value;
 use std::{
@@ -27,6 +28,10 @@ pub enum PlayError {
     Prepare(String),
     /// The stored Ely.by session is gone or refused: signing in again fixes it.
     SignIn,
+    /// The Microsoft sign-in is gone or refused: signing in again fixes it.
+    MicrosoftSignIn,
+    /// The Microsoft account signed in does not own Minecraft: Java Edition.
+    NotOwner,
     /// Anything else, in its own words.
     Other(String),
 }
@@ -41,6 +46,12 @@ impl std::fmt::Display for PlayError {
             )),
             Self::SignIn => f.write_str(tr(
                 "Votre session Ely.by a expiré ou n’est plus enregistrée. Reconnectez-vous, puis appuyez sur Jouer.",
+            )),
+            Self::MicrosoftSignIn => f.write_str(tr(
+                "Votre session Microsoft a expiré ou n’est plus enregistrée. Reconnectez-vous, puis appuyez sur Jouer.",
+            )),
+            Self::NotOwner => f.write_str(tr(
+                "Ce compte Microsoft ne possède pas Minecraft: Java Edition. Reconnectez-vous avec un compte qui le possède.",
             )),
             Self::Other(error) => f.write_str(error),
         }
@@ -372,10 +383,15 @@ fn prepare_command(
     command
 }
 
-fn client_command(program: &Path, bundle: &Path, java: Option<&Path>, server: &str) -> Command {
+fn client_command(
+    program: &Path,
+    bundle: &Path,
+    java: Option<&Path>,
+    server: &str,
+    who: Who,
+) -> Command {
     let mut command = local_command(program, bundle, java);
     command
-        .env("HORIZON_API_DISCOVERY", "ely.by")
         .env("HORIZON_COSMETICS", "0")
         .env_remove("HORIZON_COSMETICS_API")
         .env_remove("HORIZON_COSMETICS_LOCAL")
@@ -383,6 +399,16 @@ fn client_command(program: &Path, bundle: &Path, java: Option<&Path>, server: &s
         // for the Noelcraft server only (crates/horizon-protocol/src/mixed.rs).
         .env("HORIZON_MIXED_CLIENT", server)
         .env_remove("HORIZON_MIXED_PROVIDERS");
+    match who {
+        // The mixed proxy only answers for Ely.by: a Microsoft session keeps the ordinary
+        // services, so the variable an outer launcher set has to go.
+        Who::Microsoft => {
+            command.env_remove("HORIZON_API_DISCOVERY");
+        }
+        Who::Ely | Who::Nobody => {
+            command.env("HORIZON_API_DISCOVERY", "ely.by");
+        }
+    }
     command
 }
 
@@ -531,6 +557,7 @@ pub fn play(
         java_override,
         server,
         &game_dir,
+        Who::Ely,
         None,
     )
     .map_err(|error| error.to_string())
@@ -548,6 +575,7 @@ pub fn is_client_folder(dir: &Path) -> bool {
 /// [`play`] on an already resolved folder: a Noelcraft version the launcher installed
 /// (`noelcraft-vX.Y.Z`), played with the same handoff, its game files in `game_dir`. With
 /// `progress`, a preparation reports how far it is, and its failure in its own words.
+#[allow(clippy::too_many_arguments)]
 pub fn play_in(
     bundle: &Path,
     prism_instance: Option<&Path>,
@@ -555,6 +583,7 @@ pub fn play_in(
     java_override: Option<&Path>,
     server: &str,
     game_dir: &Path,
+    who: Who,
     progress: Option<&dyn Fn(f32)>,
 ) -> Result<i32, PlayError> {
     let suffix = env::consts::EXE_SUFFIX;
@@ -593,13 +622,9 @@ pub fn play_in(
     )?;
     fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
 
-    let session = super::refresh()
-        .map_err(|error| match super::needs_sign_in(&error) {
-            true => PlayError::SignIn,
-            false => PlayError::Other(error),
-        })?
-        .game_session();
-    let mut command = client_command(&client, bundle, java.as_deref(), server);
+    // The session comes once the game is ready: a long preparation does not leave it to age.
+    let session = handoff(who)?;
+    let mut command = client_command(&client, bundle, java.as_deref(), server, who);
     command
         .arg("--session-stdin")
         .arg("--resources")
@@ -611,6 +636,21 @@ pub fn play_in(
         .arg("--server")
         .arg(server);
     Ok(run_client(command, bundle, &session)?)
+}
+
+/// The session the game starts with, for the identity that plays: Ely.by's own credential, or
+/// the Microsoft account the owner gate just renewed. Both go on the game's input
+/// (`--session-stdin`), so no file with a token is left behind.
+pub fn handoff(who: Who) -> Result<serde_json::Value, PlayError> {
+    match who {
+        Who::Ely | Who::Nobody => super::refresh()
+            .map_err(|error| match super::needs_sign_in(&error) {
+                true => PlayError::SignIn,
+                false => PlayError::Other(error),
+            })
+            .map(|credential| credential.game_session()),
+        Who::Microsoft => crate::account::session_for_game_as_microsoft(),
+    }
 }
 
 /// Whether the game in `dir` can lease its own folder where it is. On Unix the holder leases a
@@ -815,6 +855,7 @@ mod tests {
             Path::new("."),
             None,
             "play.example:25565",
+            Who::Ely,
         );
         let overrides: std::collections::HashMap<_, _> = command.get_envs().collect();
         assert_eq!(
@@ -837,6 +878,29 @@ mod tests {
         ] {
             assert_eq!(overrides.get(OsStr::new(name)), Some(&None), "{name}");
         }
+    }
+
+    /// An Ely.by session keeps the mixed proxy. A Microsoft one goes to the ordinary services:
+    /// the proxy would refuse its join, and an `HORIZON_API_DISCOVERY` inherited from an outer
+    /// launcher would keep it pointed there, so it is cleared for that identity only.
+    #[test]
+    fn a_microsoft_session_leaves_the_ely_by_proxy() {
+        let build = |who| {
+            let command = client_command(
+                Path::new("horizon-client"),
+                Path::new("."),
+                None,
+                "play.example:25565",
+                who,
+            );
+            let envs: std::collections::HashMap<_, _> = command.get_envs().collect();
+            envs.get(OsStr::new("HORIZON_API_DISCOVERY"))
+                .copied()
+                .flatten()
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(build(Who::Ely).as_deref(), Some("ely.by"));
+        assert_eq!(build(Who::Microsoft), None);
     }
 
     #[test]

@@ -1,19 +1,25 @@
 //! Who plays: the top bar's quick switch (a menu under the account chip) between the signed-in
 //! Microsoft accounts.
 use super::*;
+use horizon_launcher::backend::{Identity, Who};
 
 impl Launcher {
     /// The chip's two lines: the name that plays, and how.
     pub(super) fn who_plays(&self) -> (String, &'static str) {
-        if self.ely_signed_in() {
-            if let Some(name) = self.ely_ui.profile_name() {
-                return (name, "Ely.by");
+        match self.plays_with_identity() {
+            Who::Ely => {
+                if let Some(name) = self.ely_ui.profile_name() {
+                    return (name, "Ely.by");
+                }
             }
+            Who::Microsoft => {
+                if let Some(a) = self.accounts.selected().or(self.accounts.accounts.first()) {
+                    return (a.name.clone(), tr("Microsoft account"));
+                }
+            }
+            Who::Nobody => {}
         }
-        match self.accounts.selected() {
-            Some(a) => (a.name.clone(), tr("Microsoft account")),
-            None => (String::new(), tr("Se connecter avec Ely.by")),
-        }
+        (String::new(), tr("Se connecter avec Ely.by"))
     }
 
     pub(super) fn play_as(&mut self, uuid: &str) {
@@ -23,6 +29,7 @@ impl Launcher {
             Ok(()) => {
                 self.accounts = accounts;
                 self.ely_ui.selected = false;
+                self.choose_identity(Identity::Microsoft);
             }
             Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
         }
@@ -64,7 +71,15 @@ impl Launcher {
                 cx.notify();
             }));
         for (i, (who, name, how)) in self.players().into_iter().enumerate() {
-            let chosen = !self.ely_ui.selected && Some(&who) == now.as_ref();
+            let chosen = match self.plays_with_identity() {
+                Who::Microsoft => {
+                    Some(&who)
+                        == now
+                            .as_ref()
+                            .or_else(|| self.accounts.accounts.first().map(|a| &a.uuid))
+                }
+                _ => false,
+            };
             menu = menu.child(
                 div()
                     .id(SharedString::from(format!("account-pick-{i}")))

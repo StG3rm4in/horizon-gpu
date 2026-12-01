@@ -4,6 +4,7 @@
 //! second way in (`horizon_launcher::account::launch`), its sign-in running on the gate too, code
 //! and all, when this build has a Microsoft client ID.
 use super::*;
+use horizon_launcher::backend::Who;
 
 /// What decides whether the gate covers the window ([`Launcher::asking_owner`]).
 #[derive(Clone, Copy, Default)]
@@ -15,24 +16,17 @@ struct Gate {
     asked: bool,
     /// The stored Ely.by account has been read once.
     ely_known: bool,
-    /// An Ely.by account is stored.
-    ely_stored: bool,
-    /// Whether a Microsoft account here owns the game (None while the keychain is read).
-    microsoft_owner: Option<bool>,
+    /// Who plays ([`Launcher::plays_with_identity`]).
+    who: Who,
     /// "Not now" was pressed in this run.
     dismissed: bool,
 }
 
 /// Whether the gate covers the window: whenever a sign-in was asked for, else at start for a
-/// player with no account at all (no Ely.by account stored, no Microsoft owner), until "Not
-/// now". A stored Ely.by account plays: no gate for it until Play is refused.
+/// player no account plays for, until "Not now". An Ely.by account chosen plays: no gate for it,
+/// even without a Microsoft owner.
 fn gate_shown(gate: Gate) -> bool {
-    !gate.offline
-        && (gate.asked
-            || (gate.ely_known
-                && !gate.ely_stored
-                && gate.microsoft_owner == Some(false)
-                && !gate.dismissed))
+    !gate.offline && (gate.asked || (gate.ely_known && gate.who == Who::Nobody && !gate.dismissed))
 }
 
 impl Launcher {
@@ -42,8 +36,7 @@ impl Launcher {
             offline: horizon_launcher::developer_offline::selected(),
             asked: self.owner_screen_open || self.ely_ui.offer_reconnect,
             ely_known: self.ely_ui.status_known,
-            ely_stored: self.ely_ui.profile_name().is_some(),
-            microsoft_owner: self.owner,
+            who: self.plays_with_identity(),
             dismissed: self.owner_gate_dismissed,
         };
         (gate_shown(gate) || sign_in_preview()) && !self.asking_consent() && self.opening.is_none()
@@ -607,27 +600,27 @@ fn short_link(uri: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{gate_shown, Gate};
+    use horizon_launcher::backend::Who;
 
     /// A player whose Ely.by account is stored plays: no gate until Play is refused, whatever
     /// the Microsoft side says. A player with no account at all gets it at start, once the
     /// accounts are read, until "Not now"; the developer's offline mode never.
     #[test]
     fn the_gate_asks_only_who_cannot_play() {
-        let stored = Gate {
+        let playing = Gate {
             ely_known: true,
-            ely_stored: true,
-            microsoft_owner: Some(false),
+            who: Who::Ely,
             ..Gate::default()
         };
-        assert!(!gate_shown(stored));
+        assert!(!gate_shown(playing));
         assert!(gate_shown(Gate {
             asked: true,
-            ..stored
+            ..playing
         }));
 
         let nobody = Gate {
-            ely_stored: false,
-            ..stored
+            who: Who::Nobody,
+            ..playing
         };
         assert!(gate_shown(nobody));
         assert!(!gate_shown(Gate {
@@ -638,12 +631,9 @@ mod tests {
             ely_known: false,
             ..nobody
         }));
+        // A Microsoft owner plays too: no gate for it.
         assert!(!gate_shown(Gate {
-            microsoft_owner: None,
-            ..nobody
-        }));
-        assert!(!gate_shown(Gate {
-            microsoft_owner: Some(true),
+            who: Who::Microsoft,
             ..nobody
         }));
         assert!(!gate_shown(Gate {

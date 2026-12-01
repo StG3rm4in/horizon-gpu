@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::glass_ui::{self as ui, white, Tone};
+use horizon_launcher::backend::Identity;
 use horizon_theme::glass::{ink, radius};
 
 /// The player's name, or what stands in its place, as the Account card's head line.
@@ -80,6 +81,7 @@ impl Launcher {
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.ely_ui.selected = false;
+                    this.choose_identity(Identity::Microsoft);
                     cx.notify();
                 }))
             });
@@ -191,6 +193,7 @@ impl Launcher {
                     button("ely-select", tr("Jouer en tant que"), Kind::Secondary, &t).on_click(
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.ely_ui.selected = true;
+                            this.choose_identity(Identity::Ely);
                             cx.notify();
                         }),
                     ),

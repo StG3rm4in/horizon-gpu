@@ -136,7 +136,7 @@ impl Launcher {
         self.palette_close(window, cx);
         match run {
             Run::Play(id) => {
-                if self.ely_ui.selected || self.ely_ui.playing {
+                if self.someone_plays() || self.ely_ui.playing {
                     self.go(Page::Play);
                     self.play();
                     return;

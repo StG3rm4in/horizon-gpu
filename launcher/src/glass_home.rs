@@ -81,9 +81,9 @@ impl Launcher {
                     })),
             )
         };
-        // An Ely.by account plays Noelcraft: its own Play, progress and problems, not the
-        // Horizon instance's (which would ask for a Microsoft owner).
-        let actions = if self.ely_signed_in() || self.ely_ui.playing {
+        // An account plays Noelcraft, whatever it is: its own Play, progress and problems, not
+        // the Horizon instance's (which would ask for a Microsoft owner).
+        let actions = if self.someone_plays() || self.ely_ui.playing {
             div().mt(px(16.)).child(self.ely_play_panel(cx))
         } else if wide {
             div()

@@ -1,6 +1,7 @@
 //! The desktop form and Play controls for the separate Ely.by credential slot.
 use super::*;
 use horizon_launcher::account::ely::{self, SignInAttempt, SignInError};
+use horizon_launcher::backend::{Identity, Who};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -90,8 +91,9 @@ enum PlayResult {
     Done,
     Error(String),
     MissingGame(Option<PathBuf>),
-    /// The stored Ely.by session is gone or refused: the panel offers to sign in again.
-    SignIn,
+    /// The session of the identity that plays is gone or refused: the panel offers to sign in
+    /// again.
+    SignIn(ely::PlayError),
     /// A newer launcher replaced this one: restart into it and play from there.
     Restart,
 }
@@ -261,8 +263,9 @@ impl ElyUi {
         });
     }
 
-    /// Takes what finished and the update's progress; true when the window has to redraw.
-    pub(super) fn poll(&mut self) -> bool {
+    /// Takes what finished and the update's progress: whether an Ely.by sign-in just succeeded
+    /// (the caller saves the choice), and whether the window has to redraw.
+    pub(super) fn poll(&mut self) -> (bool, bool) {
         let progress = self
             .progress
             .lock()
@@ -280,19 +283,24 @@ impl ElyUi {
             self.catalogue = catalogue;
         }
         self.installed_changed |= installed;
-        self.poll_answer() || moved || learned
+        let (chose_ely, redraw) = self.poll_answer();
+        (chose_ely, redraw || moved || learned)
     }
 
-    fn poll_answer(&mut self) -> bool {
+    /// Applies the answer that arrived: whether an Ely.by sign-in just succeeded (the caller saves
+    /// the choice), and whether the window has to redraw.
+    fn poll_answer(&mut self) -> (bool, bool) {
         let Some(pending) = &self.pending else {
-            return false;
+            return (false, false);
         };
         let answer = match pending.try_recv() {
             Ok(answer) => Some(answer),
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return (false, false),
             Err(TryRecvError::Disconnected) => None,
         };
         self.pending = None;
+        // Whether a sign-in just succeeded here; the caller saves that choice.
+        let mut chose_ely = false;
         match answer {
             // A player already signed in is ready to play: the account read at start plays.
             Some(Answer::Status(Ok(profile))) => {
@@ -315,6 +323,8 @@ impl ElyUi {
                 self.offer_reconnect = false;
                 self.play_error = None;
                 self.signed_in_now = true;
+                // Signed in from here: that account plays, saved by the caller ([`ElyUi::poll`]).
+                chose_ely = true;
             }
             Some(Answer::SignedIn(Err(error), attempt)) => self.form.refused(attempt, error),
             Some(Answer::SignedOut(Ok(()))) => {
@@ -337,8 +347,8 @@ impl ElyUi {
                         self.play_error = Some(ely::PlayError::MissingGame.to_string());
                         self.prism = prism;
                     }
-                    PlayResult::SignIn => {
-                        self.play_error = Some(ely::PlayError::SignIn.to_string());
+                    PlayResult::SignIn(error) => {
+                        self.play_error = Some(error.to_string());
                         self.offer_reconnect = true;
                     }
                     // A new launcher is in place: the window quits and the new one plays.
@@ -352,7 +362,7 @@ impl ElyUi {
             }
             None => self.account_error = Some(tr("L’opération Ely.by a été interrompue.")),
         }
-        true
+        (chose_ely, true)
     }
 }
 
@@ -524,11 +534,21 @@ pub(super) enum ChannelUpdate {
     Failed(String),
 }
 
-/// Whether an Ely.by account plays: one is stored, and the player has not switched to a chosen
-/// Microsoft account ("Revenir au compte Microsoft" leaves `selected` false while one is). Not
-/// `selected` alone: a stored account plays from the moment it is read.
-fn ely_plays(stored: bool, selected: bool, microsoft_chosen: bool) -> bool {
-    stored && (selected || !microsoft_chosen)
+/// [`Who`] from the saved choice and what the machine holds. Pure, so the whole table is tested.
+/// A Microsoft account that does not own the game is still `Microsoft`: switching to Ely.by would
+/// change the UUID, the name and the data without the player asking.
+fn who_from(choice: Option<Identity>, ely_stored: bool, microsoft_here: bool) -> Who {
+    match choice {
+        Some(Identity::Ely) if ely_stored => Who::Ely,
+        Some(Identity::Ely) if microsoft_here => Who::Microsoft,
+        Some(Identity::Ely) => Who::Nobody,
+        Some(Identity::Microsoft) if microsoft_here => Who::Microsoft,
+        Some(Identity::Microsoft) if ely_stored => Who::Ely,
+        Some(Identity::Microsoft) => Who::Nobody,
+        None if ely_stored => Who::Ely,
+        None if microsoft_here => Who::Microsoft,
+        None => Who::Nobody,
+    }
 }
 
 /// What Play says to a player no account plays for: while the stored Ely.by account is still
@@ -569,7 +589,7 @@ pub(super) fn restart_after_update(play: bool) -> Result<(), String> {
         })
 }
 
-fn play_bundle(progress: &SharedProgress, learned: &SharedLearned) -> PlayResult {
+fn play_bundle(progress: &SharedProgress, learned: &SharedLearned, who: Who) -> PlayResult {
     match bring_up_to_date(progress, learned) {
         Ok(false) => {}
         // A launcher replaced itself on disk: this process still runs the old code, so it hands
@@ -606,6 +626,7 @@ fn play_bundle(progress: &SharedProgress, learned: &SharedLearned) -> PlayResult
         None,
         &server,
         &player,
+        who,
         Some(&preparing),
     );
     set_step(progress, None);
@@ -616,7 +637,9 @@ fn play_bundle(progress: &SharedProgress, learned: &SharedLearned) -> PlayResult
             &[("code", &code.to_string())],
         )),
         Err(ely::PlayError::MissingGame) => PlayResult::MissingGame(prism_executable()),
-        Err(ely::PlayError::SignIn) => PlayResult::SignIn,
+        Err(error @ (ely::PlayError::SignIn | ely::PlayError::MicrosoftSignIn)) => {
+            PlayResult::SignIn(error)
+        }
         Err(error) => PlayResult::Error(trf(
             "Impossible de lancer Noelcraft.\n{error}",
             &[("error", &error.to_string())],
@@ -708,21 +731,23 @@ impl Launcher {
     }
 
     /// The launcher an update has just started (`--play-ely`) plays Noelcraft as soon as the
-    /// stored Ely.by account has been read, with that account selected: the window opens on
-    /// neither, and Play would otherwise start Horizon. With no account stored, it only opens.
+    /// accounts have been read, with the saved identity: the window opens on neither, and Play
+    /// would otherwise start Horizon. With no account stored, it only opens.
     pub(super) fn play_after_update(&mut self) {
-        if !self.play_after_start || self.ely_ui.pending.is_some() {
+        if !self.play_after_start || self.ely_ui.pending.is_some() || !self.ely_ui.status_known {
             return;
         }
         self.play_after_start = false;
-        if self.ely_ui.profile.is_some() {
-            self.ely_ui.selected = true;
+        if self.plays_with_identity() != Who::Nobody {
             self.play_ely();
         }
     }
 
     pub(super) fn play_ely(&mut self) {
-        if self.ely_can_start() && self.ely_ui.profile.is_some() {
+        // The identity is fixed here, once: what the window shows is what plays, even if the
+        // keychain or the settings file stops answering while the game prepares.
+        let who = self.plays_with_identity();
+        if self.ely_can_start() && who != Who::Nobody {
             self.ely_ui.play_error = None;
             self.ely_ui.prism = None;
             self.ely_ui.offer_reconnect = false;
@@ -733,7 +758,7 @@ impl Launcher {
             let progress = self.ely_ui.progress.clone();
             let learned = self.ely_ui.learned.clone();
             self.ely_ui
-                .start(move || Answer::Play(play_bundle(&progress, &learned)));
+                .start(move || Answer::Play(play_bundle(&progress, &learned, who)));
         }
     }
 
@@ -861,11 +886,13 @@ impl Launcher {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Ely.by"));
         if let Some(name) = self.ely_ui.profile.clone() {
             card = card.child(div().child(name));
-            if self.ely_ui.selected {
+            if self.plays_with_identity() == Who::Ely {
                 card = card.child(tr("Compte sélectionné pour Noelcraft"));
+            } else if self.someone_plays() {
+                card = card.child(tr("Compte enregistré pour Noelcraft"));
             }
             if !busy {
-                let select = if self.ely_ui.selected {
+                let select = if self.plays_with_identity() == Who::Ely {
                     Some(
                         button(
                             "ely-use-microsoft",
@@ -876,6 +903,7 @@ impl Launcher {
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 this.ely_ui.selected = false;
+                                this.choose_identity(Identity::Microsoft);
                                 cx.notify();
                             },
                         )),
@@ -886,6 +914,7 @@ impl Launcher {
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 if this.ely_can_start() && this.ely_ui.profile.is_some() {
                                     this.ely_ui.selected = true;
+                                    this.choose_identity(Identity::Ely);
                                 }
                                 cx.notify();
                             })),
@@ -932,7 +961,9 @@ impl Launcher {
     /// sign-in gate over the window with Ely.by's form open on it, where the player clicked.
     /// Never Microsoft: its sign-in stays on the gate, in Settings and in the account menu.
     pub(super) fn sign_in_ely(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The gate, whichever button asked: the account picker would not close it.
         self.owner_screen_open = true;
+        self.ely_ui.offer_reconnect = false;
         self.open_ely_form(window, cx);
     }
 
@@ -1106,14 +1137,34 @@ impl Launcher {
         });
     }
 
-    /// Whether an Ely.by account plays ([`ely_plays`]): Home shows its panel, the top bar and the
-    /// Account page its name.
+    /// Whether an Ely.by account plays ([`who_from`]): the top bar, the Account page and the
+    /// Settings show its name.
     pub(super) fn ely_signed_in(&self) -> bool {
-        ely_plays(
+        self.plays_with_identity() == Who::Ely
+    }
+
+    /// Whether an account plays at all: Home shows the Noelcraft Play, which plays the client on
+    /// the Noelcraft server with the saved identity, whatever it is.
+    pub(super) fn someone_plays(&self) -> bool {
+        self.plays_with_identity() != Who::Nobody
+    }
+
+    /// Who plays now ([`who_from`]), from the saved choice and what the machine holds.
+    pub(super) fn plays_with_identity(&self) -> Who {
+        who_from(
+            self.settings.identity,
             self.ely_ui.profile.is_some(),
-            self.ely_ui.selected,
-            self.accounts.selected().is_some(),
+            !self.accounts.accounts.is_empty(),
         )
+    }
+
+    /// Remembers the identity the player picked. Written before anything is launched from it.
+    pub(super) fn choose_identity(&mut self, identity: Identity) {
+        if self.settings.identity == Some(identity) {
+            return;
+        }
+        self.settings.identity = Some(identity);
+        self.save_settings();
     }
 
     /// Whether the stored Ely.by account is still being read.
@@ -1302,7 +1353,7 @@ mod tests {
         let (mut ui, tx) = ely_ui(cx);
         assert!(!ui.status_known);
         tx.send(Answer::Status(Ok(Some("Player".into())))).unwrap();
-        assert!(ui.poll());
+        assert!(ui.poll().1);
         assert!(ui.status_known && ui.selected);
         assert_eq!(ui.profile_name().as_deref(), Some("Player"));
 
@@ -1358,14 +1409,28 @@ mod tests {
         assert_eq!(sign_in_label(false), "Connectez-vous pour jouer");
     }
 
-    /// A stored Ely.by account plays, and Home and the Account page show it, also before it
-    /// was chosen; a Microsoft account chosen instead ("Revenir au compte Microsoft") plays then.
+    /// A stored Ely.by account plays without being chosen; a Microsoft account chosen instead
+    /// ("Revenir au compte Microsoft") plays then. A choice whose account has gone falls back to
+    /// the other one, and a Microsoft account that does not own the game stays the one that
+    /// plays. With neither account, nobody plays and the gate opens.
     #[test]
-    fn a_stored_ely_account_plays_without_being_chosen() {
-        assert!(ely_plays(true, false, false));
-        assert!(ely_plays(true, true, true));
-        assert!(!ely_plays(true, false, true));
-        assert!(!ely_plays(false, true, false));
+    fn the_saved_identity_decides_who_plays() {
+        use Identity::{Ely, Microsoft};
+        // Nothing chosen: the rule from before the choice, a stored Ely.by account first.
+        assert_eq!(who_from(None, true, false), Who::Ely);
+        assert_eq!(who_from(None, true, true), Who::Ely);
+        assert_eq!(who_from(None, false, true), Who::Microsoft);
+        assert_eq!(who_from(None, false, false), Who::Nobody);
+        // Ely.by chosen: it plays while its account is stored, else Microsoft when it is there.
+        assert_eq!(who_from(Some(Ely), true, true), Who::Ely);
+        assert_eq!(who_from(Some(Ely), true, false), Who::Ely);
+        assert_eq!(who_from(Some(Ely), false, true), Who::Microsoft);
+        assert_eq!(who_from(Some(Ely), false, false), Who::Nobody);
+        // Microsoft chosen: the same, the other way round.
+        assert_eq!(who_from(Some(Microsoft), true, true), Who::Microsoft);
+        assert_eq!(who_from(Some(Microsoft), false, true), Who::Microsoft);
+        assert_eq!(who_from(Some(Microsoft), true, false), Who::Ely);
+        assert_eq!(who_from(Some(Microsoft), false, false), Who::Nobody);
     }
 
     /// A launcher restarted after an update that updates again keeps one `--play-ely`.

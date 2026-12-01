@@ -3,7 +3,7 @@ use super::*;
 
 impl Launcher {
     pub(crate) fn play_page(&mut self, cx: &mut Context<Self>) -> Div {
-        if self.ely_ui.selected || self.ely_ui.playing {
+        if self.someone_plays() || self.ely_ui.playing {
             return self.ely_play_panel(cx);
         }
         let t = self.theme;

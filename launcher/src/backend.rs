@@ -4777,7 +4777,7 @@ pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String>
 }
 
 mod settings;
-pub use settings::{Appearance, Settings, WhilePlaying};
+pub use settings::{Appearance, Identity, Settings, WhilePlaying, Who};
 
 #[cfg(test)]
 #[path = "backend/release_loading_tests.rs"]
@@ -6151,6 +6151,36 @@ pub fn {f}("
         assert_eq!(offered(before, &["v0.2.0"]), None);
         assert_eq!(offered(before, &["v0.2.12", "v0.2.0"]), None);
         assert_eq!(CHECK_EVERY.as_secs(), 30 * 60);
+    }
+
+    /// The identity is saved, and stays through a restart: a settings file without one keeps the
+    /// old rule (nobody chose), while a value this launcher does not know yet is dropped alone.
+    #[test]
+    fn the_chosen_identity_survives_a_restart() {
+        assert_eq!(
+            Settings::parse(r#"{"identity":"ely"}"#).identity,
+            Some(Identity::Ely)
+        );
+        let ms = Settings::parse(r#"{"identity":"microsoft","game_args":"--x"}"#);
+        assert_eq!(ms.identity, Some(Identity::Microsoft));
+        assert_eq!(ms.game_args, "--x");
+        assert_eq!(Settings::parse(r#"{"game_args":"--x"}"#).identity, None);
+        let future = Settings::parse(r#"{"identity":"ely-by-ssh","game_args":"--x"}"#);
+        assert_eq!((future.identity, future.game_args.as_str()), (None, "--x"));
+    }
+
+    /// Saving reads the stored selection back before writing, for the instance-version migration.
+    /// The identity is the player's choice and must not be taken from the disk there: the first
+    /// choice made after an update would be dropped.
+    #[test]
+    fn a_save_time_reread_keeps_the_chosen_identity() {
+        let mut memory = Settings {
+            identity: Some(Identity::Microsoft),
+            ..Settings::default()
+        };
+        let disk = Settings::parse(r#"{"identity":"ely"}"#);
+        memory.selection_from(&disk);
+        assert_eq!(memory.identity, Some(Identity::Microsoft));
     }
 
     #[test]

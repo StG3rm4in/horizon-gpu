@@ -11,7 +11,9 @@ use std::{
 
 #[path = "ely_local.rs"]
 mod local;
-pub use local::{is_client_folder, leasable_in_place, play, play_in, server_address, PlayError};
+pub use local::{
+    handoff, is_client_folder, leasable_in_place, play, play_in, server_address, PlayError,
+};
 
 // Microsoft account operations look up Secrets by profile UUID.
 const ENTRY: &str = "noelcraft-ely-v1";
