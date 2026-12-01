@@ -2,7 +2,7 @@
 use super::*;
 use horizon_launcher::account::ely::{self, SignInAttempt, SignInError};
 use std::{
-    env, fs,
+    env,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
@@ -228,10 +228,9 @@ impl ElyUi {
 }
 
 fn preset_server(bundle: &Path) -> Result<String, Notice> {
-    let text = fs::read_to_string(bundle.join("noelcraft.json")).map_err(|_| SERVER_ERROR)?;
-    let config: serde_json::Value = serde_json::from_str(&text).map_err(|_| SERVER_ERROR)?;
-    let address = config["server"].as_str().ok_or(SERVER_ERROR)?;
-    ely::server_address(address.trim()).map_err(|_| SERVER_ERROR)
+    horizon_launcher::backend::noelcraft_servers(bundle)
+        .and_then(|servers| servers.into_iter().next())
+        .ok_or(SERVER_ERROR)
 }
 
 fn play_bundle() -> PlayResult {
@@ -597,6 +596,7 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn totp_is_visible_only_after_a_challenge_for_the_open_form() {

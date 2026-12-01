@@ -135,18 +135,16 @@ fn client_enabled_for_with(address: &str, var: impl Fn(&str) -> Option<String>) 
     let Some(configured) = var("HORIZON_MIXED_CLIENT") else {
         return false;
     };
-    if !configured.contains(':') {
+    let Some((host, actual_port)) = crate::servers::parse_address(address) else {
         return false;
-    }
-    match (
-        crate::servers::parse_address(&configured),
-        crate::servers::parse_address(address),
-    ) {
-        (Some((expected, port)), Some((host, actual_port))) => {
+    };
+    configured
+        .split(',')
+        .filter(|entry| entry.contains(':'))
+        .filter_map(crate::servers::parse_address)
+        .any(|(expected, port)| {
             !expected.is_empty() && port == actual_port && expected.eq_ignore_ascii_case(&host)
-        }
-        _ => false,
-    }
+        })
 }
 
 /// Set explicitly by the supervisor on the private engine process.
@@ -165,6 +163,12 @@ fn reviewed_mixed_client_enablement_requires_address_and_cosmetics_off() {
         })
     };
     let deployment = Some("play.example:25565");
+    let aliases = Some("lan.example:25576,PLAY.Example:25565,,unconfigured.example");
+    assert!(enabled("play.example:25565", aliases, Some("0")));
+    assert!(!enabled("play.example:25566", aliases, Some("0")));
+    assert!(!enabled("play.example:25565", Some(",,"), Some("0")));
+    assert!(!enabled("unconfigured.example:25565", aliases, Some("0")));
+    assert!(!enabled("play.example:25565", aliases, Some("1")));
     assert!(enabled("PLAY.Example", deployment, Some("0")));
     assert!(enabled("play.example:25565", deployment, Some("0")));
     assert!(!enabled("play.example:25566", deployment, Some("0")));

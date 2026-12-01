@@ -26,6 +26,10 @@
             "http://skinsystem.ely.by/textures/{textureId}",
             "http://skinsystem.ely.by/skins/{textureId}",
             "http://skinsystem.ely.by/cloaks/{textureId}",
+            "https://ely.by/storage/skins/{textureId}",
+            "https://ely.by/storage/cloaks/{textureId}",
+            "http://ely.by/storage/skins/{textureId}",
+            "http://ely.by/storage/cloaks/{textureId}",
             "https://textures.minecraft.net/texture/{textureId}",
             "http://textures.minecraft.net/texture/{textureId}"
           ]
