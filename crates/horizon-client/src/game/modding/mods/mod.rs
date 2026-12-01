@@ -2672,6 +2672,54 @@ mod tests {
         );
     }
 
+    /// A content mod's living type (an `entity-types.json` row with a `template`) gets its
+    /// row in the attribute catalog, so `minecraft:scale` and the type's other attributes
+    /// can be written, saved and synced. A vanilla row, a type the catalog already has and a
+    /// row naming an unknown template are left as they were.
+    #[test]
+    #[ignore = "daily"]
+    fn a_content_types_row_joins_the_attribute_catalog() {
+        use horizon_world::attributes::entity::Catalog;
+
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let catalog = std::sync::Arc::new(
+            Catalog::from_json(
+                &horizon_world::json_file::read(&root.join("attributes.json")).unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(catalog.entity_row("ruby:moose").is_none());
+        let mut wolf = catalog.entity_row("minecraft:wolf").unwrap();
+        wolf.insert("minecraft:max_health".into(), 40.0);
+        let entity_types = serde_json::json!({
+            "minecraft:wolf": {"attributes": catalog.entity_row("minecraft:wolf").unwrap()},
+            "ruby:moose": {"template": "minecraft:wolf", "attributes": wolf},
+            "ruby:ghost": {"template": "ruby:nothing", "attributes": {}},
+            "ruby:bolt": {"template": "minecraft:snowball"},
+        });
+        let merged = super::super::resource_load::with_content_type_rows(&catalog, &entity_types);
+        let base = |name: &str| merged.default_base("ruby:moose", merged.id(name).unwrap());
+        assert_eq!(base("minecraft:max_health"), Some(40.0), "its own value");
+        assert_eq!(base("minecraft:scale"), Some(1.0), "its template's");
+        let map = merged
+            .create("ruby:moose")
+            .expect("a live map for the type");
+        let scale = merged.id("minecraft:scale").unwrap();
+        assert!(map.has(scale));
+        assert_eq!(
+            merged.entity_row("minecraft:wolf"),
+            catalog.entity_row("minecraft:wolf")
+        );
+        assert!(merged.entity_row("ruby:ghost").is_none());
+        assert!(merged.entity_row("ruby:bolt").is_none());
+        // Run again on its own result: nothing changes.
+        let again = super::super::resource_load::with_content_type_rows(&merged, &entity_types);
+        assert_eq!(
+            again.entity_row("ruby:moose"),
+            merged.entity_row("ruby:moose")
+        );
+    }
+
     /// An addition the catalog cannot place (an attribute it does not know,
     /// or a type with no attribute row) refuses the resource load, naming
     /// the type.

@@ -379,6 +379,15 @@ pub(super) fn gameplay_tables(
                 motion.attributes =
                     std::sync::Arc::new(with_mod_widened_bounds(&motion.attributes, widenings)?);
             }
+            // A content mod's living types (`entity-types.json` rows with a `template`, the
+            // template's row with the type's own values on top, as the content root wrote
+            // them) get the same row here. Without one, a content mob had no attribute map:
+            // a write outside finalize's nine (`minecraft:scale`) was refused, its attribute
+            // sync sent nothing, and its equipment's modifiers were looked up in vain. The
+            // declared sets below still replace a row of the same type.
+            let entity_types: serde_json::Value =
+                horizon_world::json_file::read(&root.join("entity-types.json")).unwrap_or_default();
+            motion.attributes = with_content_type_rows(&motion.attributes, &entity_types);
             // arismoko/horizon#845: a mod's declared attribute sets
             // (`EntityAttributeCreationEvent`) become their entity types' rows
             // in the live attribute map's catalog — the one record the mob
@@ -420,6 +429,41 @@ pub(super) fn gameplay_tables(
         facts,
         gameplay_projection,
     })
+}
+
+/// The catalog with a row for each content mod living type of `entity_types` (the root's
+/// `entity-types.json`): its `template`'s row with every value of its own row on top. A type
+/// the catalog already has keeps its row; a row without a template or attributes is not a
+/// content mob's; a row the catalog refuses is left out with a warning, and that type keeps
+/// no row, as before.
+pub(super) fn with_content_type_rows(
+    catalog: &std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+    entity_types: &serde_json::Value,
+) -> std::sync::Arc<horizon_world::attributes::entity::Catalog> {
+    let mut out = catalog.clone();
+    let Some(rows) = entity_types.as_object() else {
+        return out;
+    };
+    for (id, row) in rows {
+        let (Some(template), Some(attributes)) = (
+            row.get("template").and_then(serde_json::Value::as_str),
+            row.get("attributes").and_then(serde_json::Value::as_object),
+        ) else {
+            continue;
+        };
+        if out.entity_row(id).is_some() {
+            continue;
+        }
+        let values: Vec<(String, f64)> = attributes
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_f64()?)))
+            .collect();
+        match out.with_entity_row(id, template, &values) {
+            Ok(merged) => out = std::sync::Arc::new(merged),
+            Err(error) => log::warn!("content entity attributes of {id}: {error}"),
+        }
+    }
+    out
 }
 
 /// The catalog with the attribute types mods declared (arismoko/horizon#812,
