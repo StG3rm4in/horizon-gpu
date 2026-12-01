@@ -266,13 +266,21 @@ pub fn mixed_texture_signature(id: u128, value: &str, signature: Option<&str>) -
 // Only produced by mixed_texture_url after a mixed signature and path check.
 const MIXED_DOWNLOAD: &str = "horizon-mixed:";
 const MOJANG_PATH: &str = "textures.minecraft.net/texture/";
-const ELY_PATHS: [&str; 5] = [
+const ELY_PATHS: [&str; 3] = [
     "skinsystem.ely.by/textures/",
     "skinsystem.ely.by/skins/",
     "skinsystem.ely.by/cloaks/",
-    "ely.by/storage/skins/",
-    "ely.by/storage/cloaks/",
 ];
+const ELY_STORAGE_PATHS: [&str; 2] = ["ely.by/storage/skins/", "ely.by/storage/cloaks/"];
+
+fn valid_texture_stem(texture: &str) -> bool {
+    let stem = texture.strip_suffix(".png").unwrap_or(texture);
+    !stem.is_empty()
+        && stem.len() <= 128
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 
 fn mixed_texture_url(provider: Provider, url: &str) -> Option<String> {
     let (scheme, path) = url.split_once("://")?;
@@ -281,16 +289,15 @@ fn mixed_texture_url(provider: Provider, url: &str) -> Option<String> {
     }
     let texture = path.strip_prefix(MOJANG_PATH).or_else(|| {
         (provider == Provider::Ely)
-            .then(|| ELY_PATHS.iter().find_map(|&base| path.strip_prefix(base)))
+            .then(|| {
+                ELY_PATHS
+                    .iter()
+                    .chain(&ELY_STORAGE_PATHS)
+                    .find_map(|&base| path.strip_prefix(base))
+            })
             .flatten()
     })?;
-    let stem = texture.strip_suffix(".png").unwrap_or(texture);
-    if stem.is_empty()
-        || stem.len() > 128
-        || !stem
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
+    if !valid_texture_stem(texture) {
         return None;
     }
     Some(format!("{MIXED_DOWNLOAD}https://{path}"))
@@ -617,10 +624,7 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[impl AsRef<str>])
             };
             url
         } else {
-            if !valid_uris
-                .iter()
-                .any(|u| url.starts_with(&u.as_ref().replace("{textureId}", "")))
-            {
+            if !texture_uri_allowed(url, valid_uris) {
                 return empty;
             }
             url.to_owned()
@@ -641,6 +645,20 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[impl AsRef<str>])
         *slot = Some(url);
     }
     out
+}
+
+fn texture_uri_allowed(url: &str, valid_uris: &[impl AsRef<str>]) -> bool {
+    valid_uris.iter().any(|uri| {
+        let prefix = uri.as_ref().replace("{textureId}", "");
+        let Some(texture) = url.strip_prefix(prefix.as_str()) else {
+            return false;
+        };
+        // The Ely.by storage templates authorize one texture ID under each path.
+        let ely_storage = prefix
+            .split_once("://")
+            .is_some_and(|(_, path)| ELY_STORAGE_PATHS.contains(&path));
+        !ely_storage || valid_texture_stem(texture)
+    })
 }
 
 /// The skin URL of a `minecraft:profile` component's property list. Player
@@ -666,11 +684,7 @@ pub fn services_profile_textures(profile: &serde_json::Value) -> Textures {
     let skin = skin_entry
         .and_then(|t| t.get("url"))
         .and_then(|u| u.as_str())
-        .filter(|url| {
-            texture_uris()
-                .iter()
-                .any(|u| url.starts_with(&u.replace("{textureId}", "")))
-        })
+        .filter(|url| texture_uri_allowed(url, texture_uris()))
         .map(str::to_owned);
     let slim = skin_entry
         .and_then(|t| t.get("variant"))
@@ -679,11 +693,7 @@ pub fn services_profile_textures(profile: &serde_json::Value) -> Textures {
     let cape = active("capes")
         .and_then(|t| t.get("url"))
         .and_then(|u| u.as_str())
-        .filter(|url| {
-            texture_uris()
-                .iter()
-                .any(|u| url.starts_with(&u.replace("{textureId}", "")))
-        })
+        .filter(|url| texture_uri_allowed(url, texture_uris()))
         .map(str::to_owned);
     Textures {
         skin,
@@ -2582,6 +2592,40 @@ mod tests {
         assert_eq!(discovery_texture_uris(&none), None);
         let empty = serde_json::json!({"discovery": {"profiles": {"endpoints": {"getTexture": {"validUris": []}}}}});
         assert_eq!(discovery_texture_uris(&empty), None);
+    }
+
+    #[test]
+    fn ely_own_textures_accept_the_builtin_storage_paths() {
+        use super::{Signature, discovery_texture_uris, unpack};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let doc = serde_json::from_str(include_str!(
+            "../../horizon-protocol/src/ely-discovery.json"
+        ))
+        .unwrap();
+        let uris = discovery_texture_uris(&doc).unwrap();
+        for scheme in ["http", "https"] {
+            let skin = format!("{scheme}://ely.by/storage/skins/0123abcd.png");
+            let cape = format!("{scheme}://ely.by/storage/cloaks/abcd0123.png");
+            let payload = serde_json::json!({"textures": {
+                "SKIN": {"url": &skin},
+                "CAPE": {"url": &cape},
+            }});
+            let value = STANDARD.encode(payload.to_string());
+            let textures = unpack(&value, Signature::Signed, &uris);
+            assert_eq!(textures.skin.as_deref(), Some(skin.as_str()));
+            assert_eq!(textures.cape.as_deref(), Some(cape.as_str()));
+        }
+
+        for url in [
+            "https://other.example/storage/skins/0123abcd.png",
+            "https://ely.by/storage/other/0123abcd.png",
+            "https://ely.by/storage/skins/../other/0123abcd.png",
+        ] {
+            let payload = serde_json::json!({"textures": {"SKIN": {"url": url}}});
+            let value = STANDARD.encode(payload.to_string());
+            assert_eq!(unpack(&value, Signature::Signed, &uris).skin, None, "{url}");
+        }
     }
 
     /// `MinecraftProfileTexture.getMetadata("model")`: `slim` marks a slim

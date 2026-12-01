@@ -194,6 +194,7 @@ impl Game<'_> {
         }
         if before > count
             && let Some(lan) = self.lan.as_mut()
+            && !lan.hub.native_menu_resend_pending(conn, window)
         {
             lan.hub.resend_menu(conn, window, &self.world);
         }
@@ -459,6 +460,7 @@ impl Game<'_> {
         }
         if self.refresh_menu_places(conn, uuid, menu)
             && let Some(lan) = self.lan.as_mut()
+            && !lan.hub.native_menu_resend_pending(conn, window)
         {
             lan.hub.resend_menu(conn, window, &self.world);
         }
@@ -840,7 +842,11 @@ mod tests {
             );
             assert!(game.place_menu_click(123, window, 27, 0, 1));
             let host: &mut dyn ServerHost = game;
-            assert_eq!(held_slot(0).amount(host), 64, "the box in the hand holds it");
+            assert_eq!(
+                held_slot(0).amount(host),
+                64,
+                "the box in the hand holds it"
+            );
             let guest = game.lan.as_ref().unwrap().hub.guest(1).unwrap();
             let boxes = guest
                 .inventory
@@ -1032,7 +1038,11 @@ mod tests {
                 player: 123,
                 slot: 9,
             };
-            assert_eq!(carried.amount(host), 64, "the stone stayed in the inventory");
+            assert_eq!(
+                carried.amount(host),
+                64,
+                "the stone stayed in the inventory"
+            );
         });
     }
 }

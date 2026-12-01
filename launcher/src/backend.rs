@@ -3224,6 +3224,49 @@ fn strip_launcher_render_env(cmd: &mut Command) {
     }
 }
 
+/// The primary Noelcraft address followed by up to eight distinct aliases.
+pub fn noelcraft_servers(bundle: &Path) -> Option<Vec<String>> {
+    let config = read_json(&bundle.join("noelcraft.json"))?;
+    let validate =
+        |address: &serde_json::Value| account::ely::server_address(address.as_str()?.trim()).ok();
+    let primary = validate(&config["server"])?;
+    let mut seen = std::collections::BTreeSet::from([noelcraft_address_key(&primary)]);
+    let aliases = config["mixed_servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(validate)
+        .filter(|address| seen.insert(noelcraft_address_key(address)))
+        .take(8);
+    let mut servers = vec![primary];
+    servers.extend(aliases);
+    Some(servers)
+}
+
+fn noelcraft_address_key(address: &str) -> Option<(String, u16)> {
+    let (host, port) = address.rsplit_once(':')?;
+    Some((host.to_ascii_lowercase(), port.parse().ok()?))
+}
+
+pub(crate) fn apply_noelcraft_client_env(cmd: &mut Command, bundle: &Path, server: Option<&str>) {
+    let configured = noelcraft_servers(bundle).filter(|servers| {
+        server.is_none_or(|address| {
+            noelcraft_address_key(address) == noelcraft_address_key(&servers[0])
+        })
+    });
+    let addresses = match configured {
+        Some(servers) => servers.join(","),
+        None => match server {
+            Some(address) => address.to_owned(),
+            None => return,
+        },
+    };
+    cmd.env("HORIZON_MIXED_CLIENT", addresses)
+        .env("HORIZON_COSMETICS", "0")
+        .env_remove("HORIZON_COSMETICS_API")
+        .env_remove("HORIZON_COSMETICS_LOCAL");
+}
+
 pub fn client_command(tag: &str) -> Command {
     let home = game_home();
     let _ = fs::create_dir_all(&home);
@@ -3241,6 +3284,9 @@ pub fn client_command(tag: &str) -> Command {
         .arg(resources(tag));
     // How the game asks for a renewed session (`account session`) while it runs.
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(bundle) = exe.parent() {
+            apply_noelcraft_client_env(&mut cmd, bundle, None);
+        }
         cmd.env("HORIZON_LAUNCHER_EXE", exe);
     }
     // PipeWire remembers volume and mute per application name. The game's own name is
@@ -4792,6 +4838,74 @@ mod tests {
     use super::*;
     use std::cmp::Ordering::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn noelcraft_aliases_are_validated_deduplicated_and_bounded() {
+        let bundle = tempfile::tempdir().unwrap();
+        let config = bundle.path().join("noelcraft.json");
+        fs::write(&config, r#"{"server":"primary.example:25565"}"#).unwrap();
+        assert_eq!(
+            noelcraft_servers(bundle.path()).unwrap(),
+            ["primary.example:25565"]
+        );
+
+        fs::write(
+            config,
+            r#"{"server":"primary.example:25565","mixed_servers":[
+                "PRIMARY.example:25565", "missing-port.example", 42, "[::1]:0",
+                " lan.example:25576 ", "LAN.example:25576",
+                "[::1]:02565", "[::1]:2565", "a:1", "b:2", "c:3",
+                "d:4", "e:5", "f:6", "overflow.example:25565"
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            noelcraft_servers(bundle.path()).unwrap(),
+            [
+                "primary.example:25565",
+                "lan.example:25576",
+                "[::1]:02565",
+                "a:1",
+                "b:2",
+                "c:3",
+                "d:4",
+                "e:5",
+                "f:6",
+            ]
+        );
+    }
+
+    #[test]
+    fn normal_client_uses_mixed_environment_only_for_a_valid_bundle() {
+        let bundle = tempfile::tempdir().unwrap();
+        let config = bundle.path().join("noelcraft.json");
+        let mut command = Command::new("horizon-client");
+        apply_noelcraft_client_env(&mut command, bundle.path(), None);
+        assert!(command.get_envs().next().is_none());
+
+        fs::write(&config, r#"{"server":"primary.example"}"#).unwrap();
+        apply_noelcraft_client_env(&mut command, bundle.path(), None);
+        assert!(command.get_envs().next().is_none());
+
+        fs::write(
+            config,
+            r#"{"server":"primary.example:25565","mixed_servers":["lan.example:25576"]}"#,
+        )
+        .unwrap();
+        apply_noelcraft_client_env(&mut command, bundle.path(), None);
+        let overrides: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            overrides.get(OsStr::new("HORIZON_MIXED_CLIENT")),
+            Some(&Some(OsStr::new("primary.example:25565,lan.example:25576")))
+        );
+        assert_eq!(
+            overrides.get(OsStr::new("HORIZON_COSMETICS")),
+            Some(&Some(OsStr::new("0")))
+        );
+        for key in ["HORIZON_COSMETICS_API", "HORIZON_COSMETICS_LOCAL"] {
+            assert_eq!(overrides.get(OsStr::new(key)), Some(&None));
+        }
+    }
 
     fn pe_architecture(bytes: &[u8]) -> Option<GameArchitecture> {
         if bytes.get(..2)? != b"MZ" {

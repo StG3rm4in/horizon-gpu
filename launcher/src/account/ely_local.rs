@@ -391,6 +391,7 @@ fn client_command(
     who: Who,
 ) -> Command {
     let mut command = local_command(program, bundle, java);
+    crate::backend::apply_noelcraft_client_env(&mut command, bundle, Some(server));
     command
         .env("HORIZON_COSMETICS", "0")
         .env_remove("HORIZON_COSMETICS_API")
@@ -398,6 +399,7 @@ fn client_command(
         // Mixed Microsoft and Ely.by mode: the client checks the profile provider and the skins
         // for the Noelcraft server only (crates/horizon-protocol/src/mixed.rs).
         .env("HORIZON_MIXED_CLIENT", server)
+        .env("HORIZON_API_DISCOVERY", "ely.by")
         .env_remove("HORIZON_MIXED_PROVIDERS");
     match who {
         // The mixed proxy only answers for Ely.by: a Microsoft session keeps the ordinary
@@ -850,14 +852,20 @@ mod tests {
 
     #[test]
     fn ely_client_disables_cosmetics_and_clears_overrides() {
+        let bundle = tempfile::tempdir().unwrap();
+        fs::write(
+            bundle.path().join("noelcraft.json"),
+            r#"{"server":"play.example:25565","mixed_servers":["lan.example:25576"]}"#,
+        )
+        .unwrap();
         let command = client_command(
             Path::new("horizon-client"),
-            Path::new("."),
+            bundle.path(),
             None,
             "play.example:25565",
             Who::Ely,
         );
-        let overrides: std::collections::HashMap<_, _> = command.get_envs().collect();
+        let overrides: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         assert_eq!(
             overrides.get(OsStr::new("HORIZON_API_DISCOVERY")),
             Some(&Some(OsStr::new("ely.by")))
@@ -868,7 +876,7 @@ mod tests {
         );
         assert_eq!(
             overrides.get(OsStr::new("HORIZON_MIXED_CLIENT")),
-            Some(&Some(OsStr::new("play.example:25565")))
+            Some(&Some(OsStr::new("play.example:25565,lan.example:25576")))
         );
         for name in [
             "HORIZON_COSMETICS_API",

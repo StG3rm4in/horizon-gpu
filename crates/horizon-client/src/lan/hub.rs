@@ -366,6 +366,7 @@ pub struct Hub {
     pub payload_player_epoch: Option<mod_api::WorldEpoch>,
     /// Clicks on and closings of native mods' menus, for the game.
     pub native_menu_events: Vec<super::menu::NativeMenuEvent>,
+    pub(super) pending_native_menu_resends: std::collections::BTreeSet<(u32, i32)>,
     /// The chunks players started and stopped watching, for the mods
     /// (`chunk_watch`): recorded only while a mod listens.
     pub chunk_watches: ChunkWatchLog,
@@ -891,6 +892,7 @@ impl Hub {
             mod_commands: (serde_json::Value::Null, None),
             selector_tokens: Vec::new(),
             native_menu_events: Vec::new(),
+            pending_native_menu_resends: Default::default(),
             chunk_watches: ChunkWatchLog::default(),
             terrain: None,
             packet_drain: None,
@@ -2716,6 +2718,7 @@ impl Hub {
             .as_ref()
             .filter(|m| m.slots == super::menu::Slots::Native)
         {
+            self.pending_native_menu_resends.remove(&(g.conn, m.window));
             self.native_menu_events
                 .push(super::menu::NativeMenuEvent::Closed {
                     uuid: g.uuid,
