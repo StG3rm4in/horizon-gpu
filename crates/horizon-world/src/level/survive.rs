@@ -319,6 +319,25 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if b.is_block(below_state, block) {
                     return Some(true);
                 }
+                // As in `block_survival.rs`: a content mod's plant on this template asks the
+                // parts for its ground, the soil's first; vanilla's sugar cane keeps its rule.
+                if b.table.name(state) != "minecraft:sugar_cane" {
+                    let ground_pos = below(pos);
+                    let mut answer = None;
+                    self.level.before_can_sustain_plant(
+                        state,
+                        below_state,
+                        ground_pos,
+                        &mut answer,
+                    );
+                    if answer.is_none() {
+                        self.level
+                            .before_may_place_on(state, below_state, ground_pos, &mut answer);
+                    }
+                    if let Some(answer) = answer {
+                        return Some(answer);
+                    }
+                }
                 if b.in_set(below_state, &t.supports_sugar_cane) {
                     let below = below(pos);
                     for direction in HORIZONTAL {

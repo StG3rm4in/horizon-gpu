@@ -1094,6 +1094,15 @@ impl<'r> BlockSurvivalRegistry<'r> {
                 {
                     return Ok(true);
                 }
+                // A content mod's plant on the sugar cane template: its parts answer for the
+                // ground it stands on (the soil's `can_sustain_plant_v2`, then the plant's own
+                // `may_place_on_v2`), as a vegetation plant's do, since `can_survive_v2` can't
+                // see the ground. Vanilla's sugar cane keeps its own rule. Diverges from upstream.
+                if self.registry.state(state).unwrap().name != "minecraft:sugar_cane"
+                    && let Some(may) = Self::plant_place_on(state, neighbor, below)
+                {
+                    return Ok(may);
+                }
                 if !self.sugar_cane.contains(&neighbor) {
                     return Ok(false);
                 }
