@@ -292,13 +292,13 @@ fn java_executable(home: &Path) -> PathBuf {
         .join(format!("java{}", env::consts::EXE_SUFFIX))
 }
 
-fn managed_java(root: &Path) -> Option<PathBuf> {
+fn managed_java(root: &Path) -> Vec<PathBuf> {
     let mut folders = vec![root.to_path_buf()];
     let mut candidates = Vec::new();
     while let Some(home) = folders.pop() {
         if java_executable(&home).is_file() {
-            if let Some(version) = java_version(&home).filter(|version| version[0] >= JAVA_MAJOR) {
-                candidates.push((version[0] == JAVA_MAJOR, version, home.clone()));
+            if let Some(version) = java_version(&home).filter(|version| version[0] == JAVA_MAJOR) {
+                candidates.push((version, home.clone()));
             }
         }
         folders.extend(
@@ -310,36 +310,39 @@ fn managed_java(root: &Path) -> Option<PathBuf> {
                 .map(|entry| entry.path()),
         );
     }
-    candidates.into_iter().max().map(|(_, _, home)| home)
-}
-
-fn checked_java_home(home: &Path) -> Result<PathBuf, String> {
-    home.canonicalize()
-        .ok()
-        .filter(|home| {
-            java_executable(home).is_file()
-                && java_version(home).is_none_or(|version| version[0] >= JAVA_MAJOR)
-        })
-        .ok_or_else(|| {
-            tr("--java-home doit désigner un dossier Java 25 ou supérieur avec bin/java.").into()
-        })
+    candidates.sort_by(|a, b| b.cmp(a));
+    candidates.into_iter().map(|(_, home)| home).collect()
 }
 
 fn discover_java(
-    source: Option<&Source>,
+    sources: &[Source],
     appdata: Option<&Path>,
     localappdata: Option<&Path>,
-) -> Option<PathBuf> {
-    let instance_java = match source {
-        Some(Source::Prism(instance)) => prism_root(instance).map(|root| root.join("java")),
-        Some(Source::Official(_)) | None => None,
-    };
-    instance_java
-        .into_iter()
-        .chain(appdata.map(|path| path.join("PrismLauncher/java")))
-        .chain(appdata.map(|path| path.join(".minecraft/runtime")))
-        .chain(localappdata.map(|path| path.join(STORE_RUNTIME)))
-        .find_map(|root| managed_java(&root)?.canonicalize().ok())
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for source in sources {
+        if let Source::Prism(instance) = source {
+            if let Some(root) = prism_root(instance) {
+                let java = root.join("java");
+                if !roots.contains(&java) {
+                    roots.push(java);
+                }
+            }
+        }
+    }
+    for root in [
+        appdata.map(|p| p.join("PrismLauncher/java")),
+        appdata.map(|p| p.join(".minecraft/runtime")),
+        localappdata.map(|p| p.join(STORE_RUNTIME)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots.iter().flat_map(|root| managed_java(root)).collect()
 }
 
 fn local_command(program: &Path, bundle: &Path, java: Option<&Path>) -> Command {
@@ -500,25 +503,28 @@ fn ensure_prepared(
     bundle: &Path,
     resources: &Path,
     sources: Result<Vec<Source>, PlayError>,
-    java_for: impl Fn(Option<&Source>) -> Option<PathBuf>,
+    java_for: impl FnOnce(&[Source]) -> Result<Option<PathBuf>, String>,
     authorize_download: impl FnOnce() -> Result<(), PlayError>,
     progress: Option<&dyn Fn(f32)>,
-) -> Result<Option<PathBuf>, PlayError> {
+) -> Result<(), PlayError> {
     if prepared(prepare, bundle, resources) {
-        return Ok(java_for(sources.as_deref().ok().and_then(|s| s.first())));
+        return Ok(());
     }
     let sources = sources?;
-    let prepare_from = |source: Option<&Source>| {
-        let java = java_for(source);
-        let command = prepare_command(prepare, bundle, resources, source, java.as_deref());
-        run_prepare(command, progress)?;
-        Ok(java)
-    };
     if sources.is_empty() {
         authorize_download()?;
-        return prepare_from(None).map_err(PlayError::Prepare);
     }
-    prepare_first(&sources, |source| prepare_from(Some(source)))
+    let java = java_for(&sources).map_err(PlayError::Prepare)?;
+    let prepare_from = |source: Option<&Source>| {
+        let command = prepare_command(prepare, bundle, resources, source, java.as_deref());
+        run_prepare(command, progress)
+    };
+    if sources.is_empty() {
+        prepare_from(None).map_err(PlayError::Prepare)?;
+    } else {
+        prepare_first(&sources, |source| prepare_from(Some(source)))?;
+    }
+    Ok(())
 }
 
 pub fn server_address(text: &str) -> Result<String, String> {
@@ -590,6 +596,58 @@ pub fn play_in(
     who: Who,
     progress: Option<&dyn Fn(f32)>,
 ) -> Result<i32, PlayError> {
+    play_in_with_java(
+        bundle,
+        prism_instance,
+        minecraft,
+        java_override,
+        server,
+        game_dir,
+        who,
+        progress,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn play_in_with_java(
+    bundle: &Path,
+    prism_instance: Option<&Path>,
+    minecraft: Option<&Path>,
+    java_override: Option<&Path>,
+    server: &str,
+    game_dir: &Path,
+    who: Who,
+    progress: Option<&dyn Fn(f32)>,
+    runtime: Option<&crate::noelcraft_java::Interaction>,
+) -> Result<i32, PlayError> {
+    play_with_session(
+        bundle,
+        prism_instance,
+        minecraft,
+        java_override,
+        server,
+        game_dir,
+        who,
+        progress,
+        runtime,
+        handoff,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_with_session(
+    bundle: &Path,
+    prism_instance: Option<&Path>,
+    minecraft: Option<&Path>,
+    java_override: Option<&Path>,
+    server: &str,
+    game_dir: &Path,
+    who: Who,
+    progress: Option<&dyn Fn(f32)>,
+    runtime: Option<&crate::noelcraft_java::Interaction>,
+    session_for: impl Fn(Who) -> Result<Value, PlayError>,
+) -> Result<i32, PlayError> {
     let suffix = env::consts::EXE_SUFFIX;
     let prepare = bundle.join(format!("horizon-prepare{suffix}"));
     let client = bundle.join(format!("horizon-client{suffix}"));
@@ -610,20 +668,44 @@ pub fn play_in(
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
     let sources = game_sources(prism_instance, minecraft, appdata.as_deref());
-    let java_override = java_override.map(checked_java_home).transpose()?;
+
     let resources = bundle.join(".local/ely-resources");
-    let java = ensure_prepared(
+    ensure_prepared(
         &prepare,
         bundle,
         &resources,
         sources,
-        |source| {
-            java_override
-                .clone()
-                .or_else(|| discover_java(source, appdata.as_deref(), localappdata.as_deref()))
+        |sources| {
+            let candidates = || {
+                let mut candidates = Vec::new();
+                if let Some(home) = java_override {
+                    candidates.push(home.to_path_buf());
+                }
+                candidates.extend(
+                    env::var_os("JAVA_HOME")
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from),
+                );
+                candidates.extend(discover_java(
+                    sources,
+                    appdata.as_deref(),
+                    localappdata.as_deref(),
+                ));
+                candidates.extend(
+                    crate::java::mojang_runtimes(&crate::java::runtimes_dir())
+                        .into_iter()
+                        .map(|r| r.home),
+                );
+                candidates
+            };
+            let home = crate::noelcraft_java::resolve(bundle, candidates, runtime)?;
+            if let Some(ui) = runtime {
+                (ui.report)(crate::noelcraft_java::Stage::Prepare);
+            }
+            Ok(Some(home))
         },
         || match who {
-            Who::Microsoft => crate::account::session_for_game_as_microsoft().map(drop),
+            Who::Microsoft => session_for(who).map(drop),
             Who::Ely | Who::Nobody => Err(PlayError::MissingGame),
         },
         progress,
@@ -631,8 +713,11 @@ pub fn play_in(
     fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
 
     // Renew the session for handoff after a potentially long preparation.
-    let session = handoff(who)?;
-    let mut command = client_command(&client, bundle, java.as_deref(), server, who);
+    let session = session_for(who)?;
+    if let Some(ui) = runtime {
+        (ui.report)(crate::noelcraft_java::Stage::Launch);
+    }
+    let mut command = client_command(&client, bundle, None, server, who);
     command
         .arg("--session-stdin")
         .arg("--resources")
@@ -851,9 +936,7 @@ mod tests {
         for (name, release) in [("a", "25.0.2"), ("b", "25.0.10"), ("c", "26"), ("d", "21")] {
             java_fixture(&root.join(name), release);
         }
-        assert_eq!(managed_java(&root), Some(root.join("b")));
-        assert_eq!(checked_java_home(&root.join("c")).unwrap(), root.join("c"));
-        assert!(checked_java_home(&root.join("d")).is_err());
+        assert_eq!(managed_java(&root), vec![root.join("b"), root.join("a")]);
     }
 
     #[test]
@@ -924,8 +1007,14 @@ mod tests {
         let appdata = root.join("Roaming");
         let localappdata = root.join("Local");
         let source = Source::Official(appdata.join(".minecraft"));
-        let discover = || discover_java(Some(&source), Some(&appdata), Some(&localappdata));
-        assert_eq!(discover(), None);
+        let discover = || {
+            discover_java(
+                std::slice::from_ref(&source),
+                Some(&appdata),
+                Some(&localappdata),
+            )
+        };
+        assert!(discover().is_empty());
         let program = Path::new("horizon-prepare");
         let resources = root.join("resources");
         let command = prepare_command(program, &root, &resources, Some(&source), None);
@@ -940,13 +1029,13 @@ mod tests {
             .join("component/windows-x64/component");
         java_fixture(&store, "25.0.1");
         assert_eq!(
-            discover_java(None, Some(&appdata), Some(&localappdata)),
-            Some(store.clone())
+            discover_java(&[], Some(&appdata), Some(&localappdata)),
+            vec![store.clone()]
         );
-        assert_eq!(discover(), Some(store));
+        assert_eq!(discover(), vec![store.clone()]);
         let official = appdata.join(".minecraft/runtime/component/windows-x64/component");
         java_fixture(&official, "25.0.2");
-        assert_eq!(discover(), Some(official.clone()));
+        assert_eq!(discover(), vec![official.clone(), store]);
         let command = prepare_command(program, &root, &resources, Some(&source), Some(&official));
         assert!(command
             .get_args()
@@ -1074,7 +1163,7 @@ mod tests {
                 &bundle,
                 &resources,
                 game_sources(Some(&bundle.join("missing")), None, None),
-                |_| None,
+                |_| Ok(None),
                 || panic!("local or already prepared"),
                 Some(&progress)
             ),
@@ -1087,7 +1176,7 @@ mod tests {
                 &bundle,
                 &resources,
                 source(),
-                |_| None,
+                |_| Ok(None),
                 || panic!("local or already prepared"),
                 Some(&progress)
             ),
@@ -1100,28 +1189,27 @@ mod tests {
                 &bundle,
                 &resources,
                 source(),
-                |_| None,
+                |_| Ok(None),
                 || panic!("local or already prepared"),
                 Some(&progress)
             ),
-            Ok(None)
+            Ok(())
         );
         assert_eq!(runs(), 2);
         assert_eq!(*fractions.borrow(), [0.5, 1.0]);
 
         // Ready: the next Play starts without preparing, even with the game gone from here.
-        let java = bundle.join("java");
         assert_eq!(
             ensure_prepared(
                 &prepare,
                 &bundle,
                 &resources,
                 Err(PlayError::MissingGame),
-                |_| Some(java.clone()),
+                |_| panic!("ready resources need no Java"),
                 || panic!("local or already prepared"),
                 Some(&progress)
             ),
-            Ok(Some(java))
+            Ok(())
         );
         assert_eq!(runs(), 2);
     }
@@ -1138,7 +1226,7 @@ mod tests {
                 &bundle,
                 &bundle.join(".local/ely-resources"),
                 game_sources(None, None, Some(&bundle)),
-                |_| None,
+                |_| Ok(None),
                 || permission,
                 Some(&|_| {}),
             )
@@ -1150,7 +1238,7 @@ mod tests {
         fs::write(bundle.join("failure"), "no Java 25").unwrap();
         assert_eq!(run(Ok(())), Err(PlayError::Prepare("no Java 25".into())));
         fs::remove_file(bundle.join("failure")).unwrap();
-        assert_eq!(run(Ok(())), Ok(None));
+        assert_eq!(run(Ok(())), Ok(()));
         let args = fs::read_to_string(bundle.join("args")).unwrap();
         assert!(args.lines().any(|arg| arg == "--prepare"));
         assert!(args.lines().any(|arg| arg == "--complete"));
@@ -1158,6 +1246,85 @@ mod tests {
             .lines()
             .any(|arg| matches!(arg, "--prism-dir" | "--official-local" | "--no-download")));
         assert!(bundle.join("ready").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn both_accounts_prepare_then_start_again_without_java() {
+        use crate::noelcraft_java::{Interaction, Stage};
+        use std::{cell::Cell, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+        for who in [Who::Microsoft, Who::Ely] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let bundle = root.join("bundle");
+            put(
+                &bundle,
+                "research-lock.json",
+                r#"{"minecraft":{"version":"26.3","java_major":25}}"#,
+            );
+            fake_client(&bundle, 0, "started");
+            fake_preparer(&bundle);
+            fs::create_dir_all(bundle.join(".local/ely-resources")).unwrap();
+            let jdk = root.join("Java 25");
+            put(&jdk, "lib/tzdb.dat", "fixture");
+            for (name, version) in [("java", "openjdk version 25"), ("javac", "javac 25")] {
+                put(
+                    &jdk,
+                    &format!("bin/{name}"),
+                    &format!("#!/bin/sh\necho '{version}'\n"),
+                );
+                fs::set_permissions(
+                    jdk.join("bin").join(name),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            let source = (who == Who::Ely).then(|| game_fixture(&root).0);
+            let sessions = Cell::new(0);
+            let searches = Cell::new(0);
+            let ui = Interaction {
+                confirm: &|_| panic!("compatible runtime already configured"),
+                report: &|step| {
+                    if matches!(step, Stage::Search) {
+                        searches.set(searches.get() + 1)
+                    }
+                },
+                cancel: &AtomicBool::new(false),
+            };
+            let play = || {
+                play_with_session(
+                    &bundle,
+                    None,
+                    source.as_deref(),
+                    Some(&jdk),
+                    "localhost:25565",
+                    &root.join("player"),
+                    who,
+                    None,
+                    Some(&ui),
+                    |identity| {
+                        assert_eq!(identity, who);
+                        sessions.set(sessions.get() + 1);
+                        Ok(serde_json::json!({"accessToken":"fixture-session"}))
+                    },
+                )
+            };
+            assert_eq!(play(), Ok(0));
+            let args = fs::read_to_string(bundle.join("args")).unwrap();
+            assert!(args.lines().any(|arg| arg == jdk.to_str().unwrap()));
+            assert_eq!(
+                args.lines().any(|arg| arg == "--official-local"),
+                who == Who::Ely
+            );
+            assert_eq!(sessions.get(), if who == Who::Microsoft { 2 } else { 1 });
+            fs::remove_dir_all(&jdk).unwrap();
+            assert_eq!(play(), Ok(0));
+            assert_eq!(searches.get(), 1);
+            assert_eq!(
+                fs::read_to_string(bundle.join("runs")).unwrap(),
+                "prepared\n"
+            );
+        }
     }
 
     /// The Ely.by Play starts the client as the ordinary Play does: marked as Horizon's own game

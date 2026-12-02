@@ -61,6 +61,7 @@ pub struct Release {
 pub mod api_fallback;
 mod look_settings;
 mod noelcraft_channel;
+pub(crate) use noelcraft_channel::safe_component;
 pub use noelcraft_channel::{is_channel_tag, LauncherState};
 mod play_log;
 mod release_assets;

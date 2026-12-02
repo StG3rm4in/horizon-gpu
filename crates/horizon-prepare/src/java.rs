@@ -243,21 +243,75 @@ pub fn runtime_home(dir: &Path) -> Option<PathBuf> {
 /// `/usr/libexec/java_home -v <major>` reports, else the homes in `more` (the launcher's pick,
 /// Minecraft's own runtimes), else the folders installers use (`jdk_parents`).
 pub fn find(major: i64, more: &[PathBuf]) -> Result<Jdk, String> {
-    find_tools(major, more, true)
+    find_tools(major, more, true, false)
 }
 
 /// Finds a compatible runtime; precompiled exporters do not need javac.
 pub fn find_runtime(major: i64, more: &[PathBuf]) -> Result<Jdk, String> {
-    find_tools(major, more, false)
+    find_tools(major, more, false, false)
 }
 
-fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, String> {
+/// Find the pinned major, trying the launcher's preferred homes before system candidates.
+pub fn find_exact(major: i64, preferred: &[PathBuf], compiler: bool) -> Result<Jdk, String> {
+    find_tools(major, preferred, compiler, true)
+}
+
+// A truncated runtime can still print a version. The exporters also load timezone data
+// and Java modules, so exercise the module image before selecting it for Noelcraft.
+fn validate_image(java: &Path) -> Result<(), String> {
+    let tzdb = java
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("lib/tzdb.dat"));
+    if !tzdb.is_some_and(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)) {
+        return Err(format!("{}: missing timezone data", java.display()));
+    }
+    let status = command(java)
+        .arg("--validate-modules")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} --validate-modules: {status}", java.display()))
+    }
+}
+
+/// Probe the executables in this home without falling back to another installation.
+pub fn compatible_home(home: &Path, major: i64, compiler: bool) -> bool {
+    let bin = home.join("bin");
+    ["java", "javac"]
+        .into_iter()
+        .take(if compiler { 2 } else { 1 })
+        .all(|name| {
+            tool_major(&executable(&bin, name), name).is_ok_and(|found| i64::from(found) == major)
+        })
+        && validate_image(&executable(&bin, "java")).is_ok()
+}
+
+fn find_tools(major: i64, more: &[PathBuf], compiler: bool, exact: bool) -> Result<Jdk, String> {
     let tool = if compiler { "javac" } else { "java" };
     let need = format!(
         "Java {major} is needed ({tool}, e.g. Eclipse Temurin {major}). \
          Install it, or set JAVA_HOME to it, and try again."
     );
     let mut candidates = Vec::new();
+    let homes = || {
+        more.iter().map(|home| {
+            let bin = home.join("bin");
+            (
+                executable(&bin, "javac"),
+                executable(&bin, "java"),
+                "launcher",
+            )
+        })
+    };
+    if exact {
+        candidates.extend(homes());
+    }
     if let Some(home) = std::env::var_os("JAVA_HOME").filter(|h| !h.is_empty()) {
         let bin = Path::new(&home).join("bin");
         candidates.push((
@@ -289,13 +343,8 @@ fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, Strin
             }
         }
     }
-    for home in more {
-        let bin = home.join("bin");
-        candidates.push((
-            executable(&bin, "javac"),
-            executable(&bin, "java"),
-            "Minecraft's Java",
-        ));
+    if !exact {
+        candidates.extend(homes());
     }
     for home in installed_jdks(&jdk_parents(), major, tool) {
         let bin = home.join("bin");
@@ -319,12 +368,13 @@ fn find_tools(major: i64, more: &[PathBuf], compiler: bool) -> Result<Jdk, Strin
             .filter(|(_, name)| compiler || *name == "java")
             .try_for_each(|(program, name)| {
                 let found = tool_major(program, name)?;
-                if i64::from(found) >= major {
+                if i64::from(found) == major || (!exact && i64::from(found) > major) {
                     Ok(())
                 } else {
                     Err(format!("{name} {found} ({})", program.display()))
                 }
             });
+        let checked = checked.and_then(|()| if exact { validate_image(&java) } else { Ok(()) });
         match checked {
             // Absolute: the exporters run in another working directory, where a relative
             // `JAVA_HOME`, `--java-home` or `PATH` entry would name nothing.

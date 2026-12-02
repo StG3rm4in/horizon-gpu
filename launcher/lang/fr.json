@@ -1369,5 +1369,21 @@
   "Performance mode draws solid panels, without glass or blur.": "Mode performance dessine des panneaux unis, sans verre ni flou.",
   "This theme's night draws solid panels, without glass or blur.": "La nuit de ce thème dessine des panneaux unis, sans verre ni flou.",
   "The server gets a copy: your single-player world stays as it is.": "Le serveur en reçoit une copie, votre monde solo reste tel quel.",
-  "You have no single-player world yet: play one first, or choose New world.": "Vous n'avez pas encore de monde solo : créez-en un ou sélectionnez Nouveau Monde"
+  "You have no single-player world yet: play one first, or choose New world.": "Vous n'avez pas encore de monde solo : créez-en un ou sélectionnez Nouveau Monde",
+  "Horizon needs Java 25 to prepare game resources.\n\nNo compatible Java runtime was found on your computer.\n\nDownload and install Java 25 in Noelcraft's local folder?\n\nThis installation requires no administrator privileges, does not change your system, and will be used only by Noelcraft.\n\nJava is not needed while the game is running.\n\nDistribution: Eclipse Temurin — OpenJDK 25 ({version}, {image})\nDownload size: {size} bytes\nLocation: {path}": "Horizon nécessite Java 25 pour préparer les ressources du jeu.\n\nAucun environnement Java compatible n’a été détecté sur votre ordinateur.\n\nSouhaitez-vous télécharger et installer automatiquement Java 25 dans le dossier local de Noelcraft ?\n\nCette installation ne nécessite aucun droit administrateur, ne modifie pas votre système et sera utilisée uniquement par Noelcraft.\n\nJava n’est pas nécessaire pendant l’exécution du jeu.\n\nDistribution : Eclipse Temurin — OpenJDK 25 ({version}, {image})\nTaille : {size} octets\nEmplacement : {path}",
+  "Temurin does not support this operating system.": "Système non pris en charge par Temurin.",
+  "Temurin does not support this CPU architecture.": "Architecture non prise en charge par Temurin.",
+  "No compatible Temurin 25 archive is available for {os}/{arch}.": "Aucune archive Temurin 25 compatible pour {os}/{arch}.",
+  "Java 25 is required. Open Noelcraft to install Java or specify --java-home.": "Java 25 est nécessaire. Ouvrez Noelcraft pour installer Java ou indiquez --java-home.",
+  "Could not look up Java 25 at Adoptium: {error}": "Impossible de rechercher Java 25 chez Adoptium : {error}",
+  "The Java download failed its SHA-256 check. Please try again.": "La somme SHA-256 du téléchargement de Java est incorrecte. Réessayez.",
+  "The extracted archive does not contain a working Java 25 runtime.": "L’archive extraite ne fournit pas un environnement Java 25 fonctionnel.",
+  "Looking for a compatible Java runtime…": "Recherche d'un environnement Java compatible…",
+  "Downloading Java 25: {percent}% · {bytes}/{total} MB · {speed} MB/s": "Téléchargement de Java 25 : {percent} % · {bytes}/{total} Mo · {speed} Mo/s",
+  "Checking the Java download…": "Vérification de l'intégrité de Java…",
+  "Extracting Java…": "Extraction de Java…",
+  "Checking the Java installation…": "Vérification de l'installation de Java…",
+  "Starting Noelcraft…": "Lancement de Noelcraft…",
+  "Java 25 is required": "Java 25 est nécessaire",
+  "Download and install": "Télécharger et installer"
 }

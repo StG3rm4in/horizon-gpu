@@ -357,6 +357,82 @@ impl Downloader {
         }
         Err(Failure::permanent("Too many redirects"))
     }
+    /// Resume a content-addressed package across launches. The caller holds its file lock and
+    /// verifies the pinned SHA-256 before extraction, including after a resumed response.
+    pub(crate) async fn package(
+        &self,
+        url: &str,
+        path: &Path,
+        size: u64,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(u64),
+    ) -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .await
+            .map_err(|error| error.to_string())?;
+        let transfer = async {
+            let mut offset = file.metadata().await?.len();
+            if offset == size {
+                return Ok(());
+            }
+            if offset > size {
+                file.set_len(0).await?;
+                offset = 0;
+            }
+            let range = (offset > 0).then_some((offset, size - 1));
+            let mut conn = match self.request(url, range, None).await {
+                Err(e) if range.is_some() && e.range => self.request(url, None, None).await?,
+                result => result?,
+            };
+            let response = &mut conn.response;
+            if response.status() == StatusCode::OK {
+                offset = 0;
+                file.set_len(0).await?;
+            } else if range.is_none()
+                || response.status() != StatusCode::PARTIAL_CONTENT
+                || response
+                    .headers()
+                    .get(header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    != Some(format!("bytes {offset}-{}/{size}", size - 1).as_str())
+            {
+                return Err(Failure::permanent("Invalid package byte range"));
+            }
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+            progress(offset);
+            while let Some(bytes) = response.chunk().await? {
+                if cancel.load(Relaxed) {
+                    return Err(Failure::permanent(CANCELLED));
+                }
+                if bytes.len() as u64 > size - offset {
+                    return Err(Failure::permanent("Oversized package"));
+                }
+                file.write_all(&bytes).await?;
+                offset += bytes.len() as u64;
+                progress(offset);
+                if cancel.load(Relaxed) {
+                    return Err(Failure::permanent(CANCELLED));
+                }
+            }
+            if offset != size {
+                return Err(Failure::transient("Incomplete package download"));
+            }
+            Ok(())
+        };
+        let result = tokio::select! { biased;
+            _ = cancelled(cancel) => Err(CANCELLED.into()),
+            result = transfer => result.map_err(|e: Failure| e.message),
+        };
+        // Tokio can finish a write on the blocking pool after write_all returns.
+        // Persist the accepted bytes before a cancelled operation releases its install lock.
+        file.flush().await.map_err(|error| error.to_string())?;
+        result
+    }
+
     async fn pause(&self, attempt: u32, after: Duration) {
         self.metrics.counters.retried.fetch_add(1, Relaxed);
         let mut random = [0; 8];

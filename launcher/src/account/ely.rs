@@ -12,7 +12,8 @@ use std::{
 #[path = "ely_local.rs"]
 mod local;
 pub use local::{
-    handoff, is_client_folder, leasable_in_place, play, play_in, server_address, PlayError,
+    handoff, is_client_folder, leasable_in_place, play, play_in, play_in_with_java, server_address,
+    PlayError,
 };
 
 // Microsoft account operations look up Secrets by profile UUID.

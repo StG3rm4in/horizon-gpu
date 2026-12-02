@@ -4,6 +4,7 @@ use crate::backend::Identity;
 
 impl Launcher {
     pub(crate) fn drain(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+        self.prompt_java(window, cx);
         let (chose_ely, mut changed) = self.ely_ui.poll();
         // A sign-in that just succeeded plays that Ely.by account: the choice is saved.
         if chose_ely {

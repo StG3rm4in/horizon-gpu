@@ -406,7 +406,7 @@ fn unpack(file: fs::File, prefix: &str, dest: &Path) -> Result<(), String> {
     zip.extract(dest).map_err(|e| e.to_string())
 }
 
-fn safe_component(part: &str) -> bool {
+pub(crate) fn safe_component(part: &str) -> bool {
     if part.is_empty()
         || part == "."
         || part == ".."
@@ -429,7 +429,12 @@ fn safe_component(part: &str) -> bool {
     ) && !stem
         .strip_prefix("COM")
         .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 /// Whether the launcher in place, which reports version `in_place` (`horizon-launcher

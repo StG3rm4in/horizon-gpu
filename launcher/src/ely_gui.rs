@@ -2,11 +2,18 @@
 use super::*;
 use horizon_launcher::account::ely::{self, SignInAttempt, SignInError};
 use horizon_launcher::backend::{Identity, Who};
+use horizon_launcher::noelcraft_java::{Interaction, Stage};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{
     env,
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
+
+type JavaQuestion = (String, mpsc::Sender<bool>);
 
 const STORE_ERROR: &str = "Impossible d’accéder au compte Ely.by dans le coffre du système.";
 const SERVER_ERROR: &str = "Adresse du serveur Noelcraft absente ou invalide dans noelcraft.json.";
@@ -132,6 +139,8 @@ pub(super) struct ElyUi {
     pub(super) restart: bool,
     /// What the update before playing is doing, written by the thread that plays.
     progress: SharedProgress,
+    java_question: Option<Receiver<JavaQuestion>>,
+    cancel_java: Arc<AtomicBool>,
     /// The last `progress` the panel drew, so a change redraws it.
     shown: Progress,
     /// A play ended, and it may have installed or removed Noelcraft versions: `Launcher::drain`
@@ -174,6 +183,8 @@ impl ElyUi {
             form_before_status: false,
             restart: false,
             progress: SharedProgress::default(),
+            java_question: None,
+            cancel_java: Arc::default(),
             shown: Progress::default(),
             installed_changed: false,
             learned: SharedLearned::default(),
@@ -339,6 +350,7 @@ impl ElyUi {
             Some(Answer::SignedOut(Err(_))) => self.account_error = Some(STORE_ERROR),
             Some(Answer::Play(result)) => {
                 self.playing = false;
+                self.java_question = None;
                 self.installed_changed = true;
                 match result {
                     PlayResult::Done => {}
@@ -406,6 +418,8 @@ fn play_folder() -> Option<PathBuf> {
 pub(super) struct Progress {
     /// The step under way and how far it is, in whole percent.
     step: Option<(&'static str, u8)>,
+    java_status: Option<String>,
+    downloading_java: bool,
     /// An update that failed while the build already here plays anyway.
     notice: Option<String>,
 }
@@ -588,7 +602,13 @@ pub(super) fn restart_after_update(play: bool) -> Result<(), String> {
         })
 }
 
-fn play_bundle(progress: &SharedProgress, learned: &SharedLearned, who: Who) -> PlayResult {
+fn play_bundle(
+    progress: &SharedProgress,
+    learned: &SharedLearned,
+    who: Who,
+    questions: mpsc::Sender<JavaQuestion>,
+    cancel: &AtomicBool,
+) -> PlayResult {
     match bring_up_to_date(progress, learned) {
         Ok(false) => {}
         // A launcher replaced itself on disk: this process still runs the old code, so it hands
@@ -618,7 +638,46 @@ fn play_bundle(progress: &SharedProgress, learned: &SharedLearned, who: Who) -> 
         let step = (done < 1.0).then(|| (tr("Préparation de Noelcraft…"), done));
         set_step(progress, step);
     };
-    let played = ely::play_in(
+    let confirm = |detail: &str| {
+        let (reply, answer) = mpsc::channel();
+        questions.send((detail.to_owned(), reply)).is_ok() && answer.recv() == Ok(true)
+    };
+    let report = |stage: Stage| {
+        if let Ok(mut shown) = progress.lock() {
+            shown.downloading_java = matches!(stage, Stage::Download { .. });
+            shown.java_status = Some(match stage {
+                Stage::Search => tr("Looking for a compatible Java runtime…").into(),
+                Stage::Download {
+                    bytes,
+                    total,
+                    bytes_per_second,
+                } => trf(
+                    "Downloading Java 25: {percent}% · {bytes}/{total} MB · {speed} MB/s",
+                    &[
+                        ("percent", &(100 * bytes / total).to_string()),
+                        ("bytes", &format!("{:.1}", bytes as f64 / 1e6)),
+                        ("total", &format!("{:.1}", total as f64 / 1e6)),
+                        ("speed", &format!("{:.1}", bytes_per_second / 1e6)),
+                    ],
+                ),
+                Stage::Verify => tr("Checking the Java download…").into(),
+                Stage::Extract => tr("Extracting Java…").into(),
+                Stage::Probe => tr("Checking the Java installation…").into(),
+                Stage::Prepare => {
+                    shown.step = Some((tr("Préparation de Noelcraft…"), 0));
+                    shown.java_status = None;
+                    return;
+                }
+                Stage::Launch => tr("Starting Noelcraft…").into(),
+            });
+        }
+    };
+    let runtime = Interaction {
+        confirm: &confirm,
+        report: &report,
+        cancel,
+    };
+    let played = ely::play_in_with_java(
         &bundle,
         None,
         None,
@@ -627,7 +686,11 @@ fn play_bundle(progress: &SharedProgress, learned: &SharedLearned, who: Who) -> 
         &player,
         who,
         Some(&preparing),
+        Some(&runtime),
     );
+    if cancel.load(Ordering::Relaxed) {
+        return PlayResult::Done;
+    }
     set_step(progress, None);
     match played {
         Ok(0) => PlayResult::Done,
@@ -742,6 +805,35 @@ impl Launcher {
         }
     }
 
+    pub(super) fn prompt_java(&mut self, window: gpui::AnyWindowHandle, cx: &mut Context<Self>) {
+        let Some((detail, reply)) = self
+            .ely_ui
+            .java_question
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        else {
+            return;
+        };
+        match cx.update_window(window, |_, window, cx| {
+            window.prompt(
+                gpui::PromptLevel::Info,
+                tr("Java 25 is required"),
+                Some(&detail),
+                &[tr("Cancel"), tr("Download and install")],
+                cx,
+            )
+        }) {
+            Ok(answer) => cx
+                .spawn(async move |_, _| {
+                    let _ = reply.send(matches!(answer.await, Ok(1)));
+                })
+                .detach(),
+            Err(_) => {
+                let _ = reply.send(false);
+            }
+        }
+    }
+
     pub(super) fn play_ely(&mut self) {
         // The identity is fixed here, once: what the window shows is what plays, even if the
         // keychain or the settings file stops answering while the game prepares.
@@ -756,8 +848,13 @@ impl Launcher {
             }
             let progress = self.ely_ui.progress.clone();
             let learned = self.ely_ui.learned.clone();
-            self.ely_ui
-                .start(move || Answer::Play(play_bundle(&progress, &learned, who)));
+            let (questions, receiver) = mpsc::channel();
+            self.ely_ui.java_question = Some(receiver);
+            self.ely_ui.cancel_java = Arc::default();
+            let cancel = self.ely_ui.cancel_java.clone();
+            self.ely_ui.start(move || {
+                Answer::Play(play_bundle(&progress, &learned, who, questions, &cancel))
+            });
         }
     }
 
@@ -772,10 +869,12 @@ impl Launcher {
             false => div().whitespace_normal(),
         };
         let play = if self.ely_ui.playing {
-            let status = match self.ely_ui.shown.step {
-                Some((step, percent)) => format!("{step} {percent} %"),
-                None => tr("Noelcraft en cours de lancement ou ouvert…").into(),
-            };
+            let status = self.ely_ui.shown.java_status.clone().unwrap_or_else(|| {
+                match self.ely_ui.shown.step {
+                    Some((step, percent)) => format!("{step} {percent} %"),
+                    None => tr("Noelcraft en cours de lancement ou ouvert…").into(),
+                }
+            });
             line(ink::BODY).child(status).into_any_element()
         } else if self.ely_can_start() {
             button("ely-play", tr("Jouer"), Kind::Primary, &t)
@@ -816,6 +915,15 @@ impl Launcher {
             .child(title.child(tr("Noelcraft · Minecraft 26.3")))
             .child(line(0.65).child(self.ely_ui.profile.clone().unwrap_or_default()))
             .child(div().flex().child(play))
+            .children(
+                (self.ely_ui.playing && self.ely_ui.shown.downloading_java).then(|| {
+                    button("ely-cancel-java", tr("Cancel"), Kind::Secondary, &t).on_click(
+                        cx.listener(|this, _, _, _| {
+                            this.ely_ui.cancel_java.store(true, Ordering::Relaxed);
+                        }),
+                    )
+                }),
+            )
             .children(
                 self.ely_ui
                     .shown
