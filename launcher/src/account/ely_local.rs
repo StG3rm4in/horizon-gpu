@@ -497,7 +497,8 @@ fn run_prepare(mut command: Command, progress: Option<&dyn Fn(f32)>) -> Result<(
 }
 
 /// Reuses ready resources or prepares them from the first working local source. With no
-/// detected source, the selected Microsoft account must own the game to download it.
+/// detected source, `authorize_download` decides: a Microsoft account must own the game, an
+/// Ely.by one always may.
 fn ensure_prepared(
     prepare: &Path,
     bundle: &Path,
@@ -705,8 +706,12 @@ fn play_with_session(
             Ok(Some(home))
         },
         || match who {
+            // The owner gate still refuses a Microsoft account that does not own the game, in
+            // its own words; it is the only identity that can prove ownership.
             Who::Microsoft => session_for(who).map(drop),
-            Who::Ely | Who::Nobody => Err(PlayError::MissingGame),
+            // An Ely.by account proves no ownership of its own: the game is downloaded for it
+            // all the same, and a dead session is reported by the handoff that follows.
+            Who::Ely | Who::Nobody => Ok(()),
         },
         progress,
     )?;
@@ -1216,7 +1221,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_fresh_install_downloads_only_after_ownership_is_confirmed() {
+    fn a_fresh_install_downloads_once_its_identity_may() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle = tmp.path().canonicalize().unwrap();
         let prepare = fake_preparer(&bundle);
