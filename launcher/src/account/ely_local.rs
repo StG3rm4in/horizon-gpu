@@ -266,7 +266,7 @@ fn game_sources(
                 .map(Source::Official),
         );
     }
-    if sources.is_empty() {
+    if sources.is_empty() && (prism.is_some() || official.is_some()) {
         return Err(PlayError::MissingGame);
     }
     Ok(sources)
@@ -326,13 +326,13 @@ fn checked_java_home(home: &Path) -> Result<PathBuf, String> {
 }
 
 fn discover_java(
-    source: &Source,
+    source: Option<&Source>,
     appdata: Option<&Path>,
     localappdata: Option<&Path>,
 ) -> Option<PathBuf> {
     let instance_java = match source {
-        Source::Prism(instance) => prism_root(instance).map(|root| root.join("java")),
-        Source::Official(_) => None,
+        Some(Source::Prism(instance)) => prism_root(instance).map(|root| root.join("java")),
+        Some(Source::Official(_)) | None => None,
     };
     instance_java
         .into_iter()
@@ -354,8 +354,6 @@ fn local_command(program: &Path, bundle: &Path, java: Option<&Path>) -> Command 
     }
     if let Some(java) = java {
         command.env("JAVA_HOME", java);
-    } else {
-        command.env_remove("JAVA_HOME");
     }
     command
 }
@@ -364,19 +362,18 @@ fn prepare_command(
     program: &Path,
     bundle: &Path,
     resources: &Path,
-    source: &Source,
+    source: Option<&Source>,
     java: Option<&Path>,
 ) -> Command {
     let mut command = local_command(program, bundle, java);
-    let (source_flag, source_path) = source.prepare_arg();
     command
         .args(["--prepare", "--complete", "--root"])
-        .arg(bundle)
-        .arg(source_flag)
-        .arg(source_path)
-        .arg("--output")
-        .arg(resources)
-        .stdin(Stdio::null());
+        .arg(bundle);
+    if let Some(source) = source {
+        let (source_flag, source_path) = source.prepare_arg();
+        command.arg(source_flag).arg(source_path);
+    }
+    command.arg("--output").arg(resources).stdin(Stdio::null());
     if let Some(java) = java {
         command.arg("--java-home").arg(java);
     }
@@ -391,15 +388,14 @@ fn client_command(
     who: Who,
 ) -> Command {
     let mut command = local_command(program, bundle, java);
+    if java.is_none() {
+        command.env_remove("JAVA_HOME");
+    }
     crate::backend::apply_noelcraft_client_env(&mut command, bundle, Some(server));
     command
         .env("HORIZON_COSMETICS", "0")
         .env_remove("HORIZON_COSMETICS_API")
         .env_remove("HORIZON_COSMETICS_LOCAL")
-        // Mixed Microsoft and Ely.by mode: the client checks the profile provider and the skins
-        // for the Noelcraft server only (crates/horizon-protocol/src/mixed.rs).
-        .env("HORIZON_MIXED_CLIENT", server)
-        .env("HORIZON_API_DISCOVERY", "ely.by")
         .env_remove("HORIZON_MIXED_PROVIDERS");
     match who {
         // The mixed proxy only answers for Ely.by: a Microsoft session keeps the ordinary
@@ -497,26 +493,32 @@ fn run_prepare(mut command: Command, progress: Option<&dyn Fn(f32)>) -> Result<(
     }
 }
 
-/// Makes `bundle`'s resources ready: nothing when [`prepared`] says they are, else a preparation
-/// from the first of `sources` that works. Returns the Java the client is given (`java_for`, for
-/// the source it prepared from, or the first one when nothing had to be prepared).
+/// Reuses ready resources or prepares them from the first working local source. With no
+/// detected source, the selected Microsoft account must own the game to download it.
 fn ensure_prepared(
     prepare: &Path,
     bundle: &Path,
     resources: &Path,
     sources: Result<Vec<Source>, PlayError>,
     java_for: impl Fn(Option<&Source>) -> Option<PathBuf>,
+    authorize_download: impl FnOnce() -> Result<(), PlayError>,
     progress: Option<&dyn Fn(f32)>,
 ) -> Result<Option<PathBuf>, PlayError> {
     if prepared(prepare, bundle, resources) {
-        return Ok(java_for(sources.ok().as_ref().and_then(|s| s.first())));
+        return Ok(java_for(sources.as_deref().ok().and_then(|s| s.first())));
     }
-    prepare_first(&sources?, |source| {
-        let java = java_for(Some(source));
+    let sources = sources?;
+    let prepare_from = |source: Option<&Source>| {
+        let java = java_for(source);
         let command = prepare_command(prepare, bundle, resources, source, java.as_deref());
         run_prepare(command, progress)?;
         Ok(java)
-    })
+    };
+    if sources.is_empty() {
+        authorize_download()?;
+        return prepare_from(None).map_err(PlayError::Prepare);
+    }
+    prepare_first(&sources, |source| prepare_from(Some(source)))
 }
 
 pub fn server_address(text: &str) -> Result<String, String> {
@@ -618,13 +620,17 @@ pub fn play_in(
         |source| {
             java_override
                 .clone()
-                .or_else(|| discover_java(source?, appdata.as_deref(), localappdata.as_deref()))
+                .or_else(|| discover_java(source, appdata.as_deref(), localappdata.as_deref()))
+        },
+        || match who {
+            Who::Microsoft => crate::account::session_for_game_as_microsoft().map(drop),
+            Who::Ely | Who::Nobody => Err(PlayError::MissingGame),
         },
         progress,
     )?;
     fs::create_dir_all(game_dir).map_err(|e| e.to_string())?;
 
-    // The session comes once the game is ready: a long preparation does not leave it to age.
+    // Renew the session for handoff after a potentially long preparation.
     let session = handoff(who)?;
     let mut command = client_command(&client, bundle, java.as_deref(), server, who);
     command
@@ -918,26 +924,30 @@ mod tests {
         let appdata = root.join("Roaming");
         let localappdata = root.join("Local");
         let source = Source::Official(appdata.join(".minecraft"));
-        let discover = || discover_java(&source, Some(&appdata), Some(&localappdata));
+        let discover = || discover_java(Some(&source), Some(&appdata), Some(&localappdata));
         assert_eq!(discover(), None);
         let program = Path::new("horizon-prepare");
         let resources = root.join("resources");
-        let command = prepare_command(program, &root, &resources, &source, None);
+        let command = prepare_command(program, &root, &resources, Some(&source), None);
         assert!(!command.get_args().any(|arg| arg == "--java-home"));
         assert_eq!(
             command.get_envs().find(|(name, _)| *name == "JAVA_HOME"),
-            Some((OsStr::new("JAVA_HOME"), None))
+            None
         );
 
         let store = localappdata
             .join(STORE_RUNTIME)
             .join("component/windows-x64/component");
         java_fixture(&store, "25.0.1");
+        assert_eq!(
+            discover_java(None, Some(&appdata), Some(&localappdata)),
+            Some(store.clone())
+        );
         assert_eq!(discover(), Some(store));
         let official = appdata.join(".minecraft/runtime/component/windows-x64/component");
         java_fixture(&official, "25.0.2");
         assert_eq!(discover(), Some(official.clone()));
-        let command = prepare_command(program, &root, &resources, &source, Some(&official));
+        let command = prepare_command(program, &root, &resources, Some(&source), Some(&official));
         assert!(command
             .get_args()
             .collect::<Vec<_>>()
@@ -1026,6 +1036,7 @@ mod tests {
              dir=\"{bundle}\"\n\
              if [ \"$1\" = --check ]; then [ -f \"$dir/ready\" ]; exit $?; fi\n\
              echo prepared >> \"$dir/runs\"\n\
+             printf '%s\\n' \"$@\" > \"$dir/args\"\n\
              if [ -f \"$dir/failure\" ]; then printf '{{\"error\": \"%s\"}}\\n' \"$(cat \"$dir/failure\")\"; exit 1; fi\n\
              echo '{{\"message\": \"Exporting\"}}'\n\
              echo '{{\"fraction\": 0.500}}'\n\
@@ -1039,8 +1050,7 @@ mod tests {
     }
 
     /// Play prepares only when `--check` says the resources are not ready, shows how far the
-    /// preparation is, and says why it failed in the preparer's words. With nothing prepared and
-    /// no Minecraft here, the game is what is missing.
+    /// preparation is, and says why it failed in the preparer's words. An explicitly requested local source must be usable.
     #[cfg(unix)]
     #[test]
     fn play_prepares_only_when_the_check_fails() {
@@ -1063,8 +1073,9 @@ mod tests {
                 &prepare,
                 &bundle,
                 &resources,
-                Err(PlayError::MissingGame),
+                game_sources(Some(&bundle.join("missing")), None, None),
                 |_| None,
+                || panic!("local or already prepared"),
                 Some(&progress)
             ),
             Err(PlayError::MissingGame)
@@ -1077,6 +1088,7 @@ mod tests {
                 &resources,
                 source(),
                 |_| None,
+                || panic!("local or already prepared"),
                 Some(&progress)
             ),
             Err(PlayError::Prepare("no Java 25".into()))
@@ -1089,6 +1101,7 @@ mod tests {
                 &resources,
                 source(),
                 |_| None,
+                || panic!("local or already prepared"),
                 Some(&progress)
             ),
             Ok(None)
@@ -1105,11 +1118,46 @@ mod tests {
                 &resources,
                 Err(PlayError::MissingGame),
                 |_| Some(java.clone()),
+                || panic!("local or already prepared"),
                 Some(&progress)
             ),
             Ok(Some(java))
         );
         assert_eq!(runs(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fresh_install_downloads_only_after_ownership_is_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path().canonicalize().unwrap();
+        let prepare = fake_preparer(&bundle);
+        let run = |permission: Result<(), PlayError>| {
+            ensure_prepared(
+                &prepare,
+                &bundle,
+                &bundle.join(".local/ely-resources"),
+                game_sources(None, None, Some(&bundle)),
+                |_| None,
+                || permission,
+                Some(&|_| {}),
+            )
+        };
+
+        assert_eq!(run(Err(PlayError::NotOwner)), Err(PlayError::NotOwner));
+        assert!(!bundle.join("runs").exists());
+
+        fs::write(bundle.join("failure"), "no Java 25").unwrap();
+        assert_eq!(run(Ok(())), Err(PlayError::Prepare("no Java 25".into())));
+        fs::remove_file(bundle.join("failure")).unwrap();
+        assert_eq!(run(Ok(())), Ok(None));
+        let args = fs::read_to_string(bundle.join("args")).unwrap();
+        assert!(args.lines().any(|arg| arg == "--prepare"));
+        assert!(args.lines().any(|arg| arg == "--complete"));
+        assert!(!args
+            .lines()
+            .any(|arg| matches!(arg, "--prism-dir" | "--official-local" | "--no-download")));
+        assert!(bundle.join("ready").is_file());
     }
 
     /// The Ely.by Play starts the client as the ordinary Play does: marked as Horizon's own game
@@ -1119,22 +1167,24 @@ mod tests {
     #[test]
     fn the_client_starts_as_horizon_and_a_refusal_reads_as_printed() {
         let tmp = tempfile::tempdir().unwrap();
-        let bundle = tmp.path().canonicalize().unwrap();
+        let bundle = tmp.path().canonicalize().unwrap().join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        let command = |client: &Path| {
+            let mut command = local_command(client, &bundle, None);
+            command.arg("--home").arg(&bundle);
+            command
+        };
         let session = serde_json::json!({"accessToken": "fixture-session"});
 
         let client = fake_client(&bundle, 0, "started");
-        let (prepared, _leases) =
-            launchable(local_command(&client, &bundle, None), &bundle).unwrap();
+        let (prepared, _leases) = launchable(command(&client), &bundle).unwrap();
         assert!(crate::refusals::runs_horizon_directly(&prepared));
-        assert_eq!(
-            run_client(local_command(&client, &bundle, None), &bundle, &session),
-            Ok(0)
-        );
+        assert_eq!(run_client(command(&client), &bundle, &session), Ok(0));
 
         let refusal = "/data/noelcraft-player is being cleaned up by the launcher. Wait for it to finish, then start Horizon again.";
         let client = fake_client(&bundle, 78, &format!("Horizon: {refusal}"));
         assert_eq!(
-            run_client(local_command(&client, &bundle, None), &bundle, &session),
+            run_client(command(&client), &bundle, &session),
             Err(refusal.to_owned())
         );
     }
