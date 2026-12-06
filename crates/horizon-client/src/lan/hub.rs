@@ -2607,6 +2607,7 @@ impl Hub {
         crate::spans::time("lan_block_changes", || {
             self.broadcast_light_changes(ctx.world);
             self.broadcast_block_changes(ctx.world);
+            self.flush_menu_slot_layouts(ctx.world);
         });
         // ServerGamePacketListenerImpl.tick: the actions handled since the last tick are
         // acknowledged after the block changes they made were sent, so a client's predicted

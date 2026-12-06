@@ -380,6 +380,31 @@ impl Hub {
         items: Vec<Option<ItemStack>>,
         extra: Option<Vec<u8>>,
     ) -> Option<i32> {
+        self.open_menu_window_with_equipment(
+            conn,
+            menu_kind,
+            title,
+            pos,
+            slots,
+            items,
+            extra,
+            Default::default(),
+        )
+    }
+
+    /// Open a block-entity mod menu with its optional player equipment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_menu_window_with_equipment(
+        &mut self,
+        conn: u32,
+        menu_kind: &str,
+        title: Tag,
+        pos: Option<(i32, i32, i32)>,
+        slots: Slots,
+        items: Vec<Option<ItemStack>>,
+        extra: Option<Vec<u8>>,
+        equipment: crate::menu::EquipmentSlots,
+    ) -> Option<i32> {
         let kind = self
             .sync
             .builtin
@@ -434,12 +459,40 @@ impl Hub {
                 mod_type,
                 craft: None,
                 links: Vec::new(),
+                equipment,
+                pending_slot_layout: None,
                 asks_still_valid: super::menu::asks_still_valid(mod_type, menu_kind),
             });
             window
         });
         self.send_menu_content(i, items);
         Some(window)
+    }
+
+    /// Send queued layouts after the level has broadcast block entity updates.
+    pub(super) fn flush_menu_slot_layouts(&mut self, world: &World) {
+        for i in 0..self.guests.len() {
+            let g = &self.guests[i];
+            let Some(menu) = &g.menu else {
+                continue;
+            };
+            if menu.pending_slot_layout.is_none()
+                || !self.here(g)
+                || menu
+                    .pos
+                    .is_some_and(|pos| world.block_log_held.contains(&pos))
+            {
+                continue;
+            }
+            self.guests.update(i, |g| {
+                if let Some(data) = g.menu.as_mut().and_then(|m| m.pending_slot_layout.take()) {
+                    g.send(&C::CustomPayload(CustomPayload {
+                        channel: horizon_protocol::menu_slots::CHANNEL.into(),
+                        data,
+                    }));
+                }
+            });
+        }
     }
 
     /// The open menu of `conn` has no `hidden` container slots: a mod's screen
@@ -496,6 +549,8 @@ impl Hub {
                 mod_type: None,
                 craft: None,
                 links: Vec::new(),
+                equipment: Default::default(),
+                pending_slot_layout: None,
                 asks_still_valid: false,
             });
             window
@@ -579,9 +634,15 @@ impl Hub {
     }
 
     fn send_menu_content(&mut self, i: usize, mut items: Vec<Option<ItemStack>>) {
-        for j in 0..36 {
-            items.push(self.guests[i].inventory[player_slot(j)].clone());
-        }
+        let g = &self.guests[i];
+        let Some(menu) = &g.menu else {
+            return;
+        };
+        items.extend((menu.size..menu.slot_count()).map(|slot| {
+            menu.player_index(slot)
+                .and_then(|index| player_item(g, index))
+                .cloned()
+        }));
         let net: Vec<_> = items.iter().map(|s| self.stack(s)).collect();
         let carried = self.guests[i].carried.clone();
         let carried = self.stack(&carried);
@@ -710,11 +771,9 @@ impl Hub {
         let g = &self.guests[i];
         match &g.menu {
             Some(m) if slot < m.size => m.slots.get_ref(world, g, slot),
-            Some(m) => SlotRef::Borrowed(
-                g.inventory
-                    .get(player_slot(slot - m.size))
-                    .and_then(|s| s.as_ref()),
-            ),
+            Some(m) => {
+                SlotRef::Borrowed(m.player_index(slot).and_then(|index| player_item(g, index)))
+            }
             None => SlotRef::Borrowed(g.menu_slot_ref(slot)),
         }
     }
@@ -787,7 +846,7 @@ impl Hub {
         // AbstractContainerMenu.isValidSlotIndex: -999 or below the menu's slot
         // count. A slot past the menu would reach the inventory beyond its 36 slots.
         let slots = match self.guests[i].menu.as_ref().filter(|_| in_menu) {
-            Some(m) => m.size + 36,
+            Some(m) => m.slot_count(),
             None => 46,
         };
         if i32::from(p.slot) >= slots as i32 && p.slot != -999 {
@@ -922,6 +981,10 @@ impl Hub {
     pub fn select_bundle_item(&mut self, conn: u32, slot: usize, index: i32, world: &mut World) {
         let _ = self.update_guest(conn, |g| {
             let open = g.menu.as_ref().map(|m| (m.size, m.slots));
+            if g.menu.as_ref().is_some_and(|m| m.hidden.contains(&slot)) {
+                return;
+            }
+            let player_slot = g.menu.as_ref().and_then(|m| m.player_index(slot));
             let mut items = match open {
                 Some((size, source)) if slot < size => source.read(world, g),
                 _ => None,
@@ -932,11 +995,12 @@ impl Hub {
                     .and_then(|items| items.get_mut(slot))
                     .and_then(Option::as_mut),
                 // setSelectedBundleItemIndex: a slot of the menu only.
-                Some((size, _)) if slot - size < 36 => g
-                    .inventory
-                    .get_mut(player_slot(slot - size))
-                    .and_then(Option::as_mut),
-                Some(_) => None,
+                Some(_) => match player_slot {
+                    Some(i @ 36..=39) => g.armor[39 - i].as_mut(),
+                    Some(40) => g.offhand.as_mut(),
+                    Some(i) => g.inventory.get_mut(i).and_then(Option::as_mut),
+                    None => None,
+                },
                 None => match slot {
                     9..=35 => g.inventory.get_mut(slot).and_then(Option::as_mut),
                     36..=44 => g.inventory.get_mut(slot - 36).and_then(Option::as_mut),
@@ -1028,7 +1092,7 @@ impl Hub {
             .map(|(s, h)| (*s as usize, h.clone()))
             .collect();
         let total = if in_menu {
-            self.guests[i].menu.as_ref().map_or(0, |m| m.size) + 36
+            self.guests[i].menu.as_ref().map_or(36, Menu::slot_count)
         } else {
             46
         };
@@ -1165,7 +1229,7 @@ impl Hub {
             else {
                 continue;
             };
-            let (size, window, slots) = (menu.size, menu.window, menu.slots);
+            let (total, window, slots) = (menu.slot_count(), menu.window, menu.slots);
             if !slots.valid(world) {
                 self.close_container_at(i);
                 continue;
@@ -1173,7 +1237,7 @@ impl Hub {
             if self.native_menu_resend_pending(self.guests[i].conn, window) {
                 continue;
             }
-            for slot in 0..size + 36 {
+            for slot in 0..total {
                 let now = self.view_slot_ref(i, world, slot);
                 let sent = self.guests[i].menu.as_ref().and_then(|m| m.sent.get(slot));
                 if now.matches_sent(sent) {
@@ -1204,9 +1268,12 @@ impl Hub {
     }
 }
 
-/// Inventory index of the n-th player slot of a container menu (27 main, then the hotbar).
-fn player_slot(n: usize) -> usize {
-    if n < 27 { 9 + n } else { n - 27 }
+fn player_item(guest: &super::guest::Guest, index: usize) -> Option<&ItemStack> {
+    match index {
+        36..=39 => guest.armor[39 - index].as_ref(),
+        40 => guest.offhand.as_ref(),
+        _ => guest.inventory.get(index).and_then(Option::as_ref),
+    }
 }
 
 /// `Level.soundSeedGenerator.nextLong` for `ClientboundSoundPacket.seed`.

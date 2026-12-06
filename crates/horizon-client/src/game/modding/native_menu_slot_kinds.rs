@@ -15,9 +15,18 @@ impl Game<'_> {
             Some(content) => content.slots + 36,
             None => self.menu_slot_count(menu)?,
         };
-        Some(layout_kinds(name, count, content, |slot| {
+        let mut kinds = layout_kinds(name, count, content, |slot| {
             Self::inventory_screen_slot(name, slot as i32)
-        }))
+        });
+        if content.is_some() {
+            let equipment = self.native_menu_equipment();
+            kinds.extend((0..equipment.count()).filter_map(|offset| {
+                equipment
+                    .player_index(offset)
+                    .map(|index| MenuSlotKind::Player(index as u32))
+            }));
+        }
+        Some(kinds)
     }
 }
 

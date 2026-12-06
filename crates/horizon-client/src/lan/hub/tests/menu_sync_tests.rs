@@ -34,6 +34,8 @@ fn ender_menu(window: i32) -> Menu {
         registry_id: "minecraft:generic_9x3".into(),
         craft: None,
         links: Vec::new(),
+        equipment: Default::default(),
+        pending_slot_layout: None,
         asks_still_valid: false,
     }
 }

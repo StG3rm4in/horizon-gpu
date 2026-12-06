@@ -150,6 +150,8 @@ fn setup(game: &mut Game<'_>) -> &'static ModMenuType {
         mod_type: Some(t),
         craft: None,
         links: vec![],
+        equipment: Default::default(),
+        pending_slot_layout: None,
         asks_still_valid: false,
     });
     game.lan.as_mut().unwrap().hub.guests.push(guest);

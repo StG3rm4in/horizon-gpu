@@ -1,0 +1,3 @@
+ids = ["type:Screen.armor_slots", "type:Screen.offhand_slot"]
+why = "A block-entity mod screen can display the player's equipment alongside its container and inventory."
+migrate = "Add None for both fields in exhaustive Screen literals or use the default. Set armor_slots in head, chest, legs, feet order and offhand_slot independently to show them."

@@ -1,0 +1,3 @@
+ids = ["handle:PlayerRef::set_menu_slots", "type:MenuSlotsRefusal"]
+why = "A mod can reposition or hide the container slots of an open block-entity menu without reopening it."
+migrate = "Call PlayerRef::set_menu_slots from server code with positions in container order. None and omitted trailing entries hide their slots."

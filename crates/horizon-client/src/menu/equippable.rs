@@ -46,7 +46,7 @@ impl Menu {
         let source = observed
             .then(|| crate::mobs::equip::source_stamp(stack))
             .flatten();
-        let (allowed, max) = if self.state.slots[slot].role == super::Role::Hidden {
+        let (allowed, max) = if self.slot_hidden(slot) {
             (false, 0)
         } else {
             self.slot_rules(

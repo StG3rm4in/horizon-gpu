@@ -158,13 +158,17 @@ impl Game<'_> {
         let stocks = graph.add_sources(self, &sources)?;
         let host = self.lan.as_ref().ok_or(R::Changed)?;
         let guest = host.hub.guest(before.conn).ok_or(R::Changed)?;
+        let equipment = guest.menu.as_ref().ok_or(R::Changed)?.equipment;
         let kind = Kind::Mod(before.kind);
         let mut menu = host
             .menus
             .get(&before.conn)
             .and_then(|play| play.crafting.machine.as_ref())
             .filter(|(window, menu)| *window == before.window && menu.kind() == kind)
-            .map_or_else(|| Box::new(Menu::new(kind)), |(_, menu)| menu.clone());
+            .map_or_else(
+                || Box::new(Menu::with_equipment(kind, equipment)),
+                |(_, menu)| menu.clone(),
+            );
         menu.reset_mod_visibility(&before.hidden);
         menu.set_registry_id(Some(before.kind.id));
         super::lan_crafting::load_player(&mut menu, guest);

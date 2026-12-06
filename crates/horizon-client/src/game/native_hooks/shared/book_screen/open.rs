@@ -1,12 +1,14 @@
 use super::*;
 
 impl Game<'_> {
-    /// The container slots (of `size`) that the mod's screen for the block at
-    /// `pos` does not show: the server's menu does not have them either, so a
-    /// shift-click never moves an item where the player cannot see it.
-    pub(in crate::game) fn native_hidden_slots(&self, pos: Pos, size: usize) -> Vec<usize> {
+    /// Read the block's screen once for server-side slot visibility and equipment.
+    pub(in crate::game) fn native_menu_layout(
+        &self,
+        pos: Pos,
+        size: usize,
+    ) -> (Vec<usize>, horizon_client::menu::EquipmentSlots) {
         let Some(menu) = self.mod_menu_at(pos) else {
-            return Vec::new();
+            return Default::default();
         };
         let block = self
             .res
@@ -19,11 +21,18 @@ impl Game<'_> {
             self.native_screen(&block, &mut screen);
         }
         let Some(screen) = screen else {
-            return Vec::new();
+            return Default::default();
         };
-        (0..size)
+        let hidden = (0..size)
             .filter(|&i| screen.slots.get(i).is_none_or(Option::is_none))
-            .collect()
+            .collect();
+        (
+            hidden,
+            horizon_client::menu::EquipmentSlots {
+                armor: screen.armor_slots.is_some(),
+                offhand: screen.offhand_slot.is_some(),
+            },
+        )
     }
     /// Resolve a mod block only if its container opens this exact menu type.
     /// A clicked target may be left over from a previous interaction.
@@ -98,12 +107,10 @@ impl Game<'_> {
             None => self.blockless_menu_screen(menu),
         };
         if let Some(screen) = screen {
+            let revision = next_native_layout_revision();
             self.mod_screen = Some(OpenNativeScreen {
-                layout_revision: {
-                    static NEXT: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(1);
-                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                },
+                layout_revision: revision,
+                placement_nonce: revision,
                 key,
                 window,
                 block,

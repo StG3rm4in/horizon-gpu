@@ -77,6 +77,72 @@ impl Game<'_> {
             .find(|g| g.placed && g.participates_online() && g.uuid == uuid)?;
         Some(g.conn)
     }
+    /// Replace the open block menu's visibility and queue its geometry for the next broadcast.
+    pub(super) fn player_set_menu_slots(
+        &mut self,
+        player: mod_api::PlayerRef,
+        slots: Vec<Option<[f32; 2]>>,
+    ) -> Result<(), mod_api::MenuSlotsRefusal> {
+        use mod_api::MenuSlotsRefusal::*;
+        if !self.is_logical_server() {
+            return Err(Client);
+        }
+        let conn = self
+            .online_player_record(player)
+            .map(|guest| guest.conn)
+            .filter(|conn| self.lan_acting == Some(*conn) || !self.lan_guest_swaps.contains(conn))
+            .ok_or(PlayerUnavailable)?;
+        let host = self.lan.as_mut().ok_or(PlayerUnavailable)?;
+        let menu = host
+            .hub
+            .guest(conn)
+            .and_then(|g| g.menu.as_ref())
+            .filter(|m| {
+                m.mod_type.is_some()
+                    && matches!(m.slots, horizon_client::lan::menu::Slots::Block(_))
+            })
+            .ok_or(UnsupportedMenu)?;
+        let max = menu.size.min(horizon_protocol::menu_slots::MAX_SLOTS);
+        if slots.len() > max {
+            return Err(TooManySlots { max });
+        }
+        if let Some(index) = slots
+            .iter()
+            .position(|pos| pos.is_some_and(|p| p.into_iter().any(|coord| !coord.is_finite())))
+        {
+            return Err(InvalidPosition { index });
+        }
+        let window = menu.window;
+        let hidden: Vec<_> = (0..menu.size)
+            .filter(|&i| slots.get(i).is_none_or(Option::is_none))
+            .collect();
+        host.hub
+            .update_guest(conn, |g| -> Result<(), mod_api::MenuSlotsRefusal> {
+                let menu = g.menu.as_mut().ok_or(UnsupportedMenu)?;
+                if menu
+                    .drag
+                    .as_ref()
+                    .is_some_and(|(_, targets)| targets.iter().any(|slot| hidden.contains(slot)))
+                {
+                    menu.drag = None;
+                }
+                menu.pending_slot_layout =
+                    Some(horizon_protocol::menu_slots::encode(window, &slots));
+                menu.hidden.clone_from(&hidden);
+                Ok(())
+            })
+            .ok_or(PlayerUnavailable)??;
+        if let Some((_, menu)) = host
+            .menus
+            .get_mut(&conn)
+            .and_then(|play| play.crafting.machine.as_mut())
+            .filter(|(id, _)| *id == window)
+        {
+            menu.cancel_drag_on_hidden(&hidden);
+        }
+        Ok(())
+    }
+
     /// Opens a chest menu of `rows` rows (1 to 6) titled `title` for the
     /// player, showing `items` (by slot, padded with empty ones), in place of
     /// the menu they had open: its window id, a new one each time. The old

@@ -50,6 +50,11 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_protocol::menu_extra::CHANNEL => {
                 self.receive_menu_extra(&p.data);
             }
+            C::CustomPayload(p) if p.channel == horizon_protocol::menu_slots::CHANNEL => {
+                if let Ok(message) = horizon_protocol::menu_slots::decode(&p.data) {
+                    self.native_screen_set_slots(message);
+                }
+            }
             C::CustomPayload(p) if horizon_client::lan::recipes::viewer_channel(&p.channel) => {
                 self.remote_recipe_viewer(&p.channel, &p.data);
             }

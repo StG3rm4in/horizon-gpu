@@ -4,7 +4,11 @@
 use super::*;
 
 /// `ArmorSlot.mayPlace`: the stack's own `equippable` slot is the slot's.
-fn armor_slot_accepts(items: &horizon_client::items::Items, stack: &ItemStack, slot: usize) -> bool {
+fn armor_slot_accepts(
+    items: &horizon_client::items::Items,
+    stack: &ItemStack,
+    slot: usize,
+) -> bool {
     let wanted = ["head", "chest", "legs", "feet"][slot - 500];
     horizon_client::item_sync::equippable_slot(stack, items).as_deref() == Some(wanted)
 }
@@ -307,7 +311,7 @@ impl Game<'_> {
         let smithing_open = station_kind == Some(stations::Kind::Smithing);
         let enchanting_open = station_kind == Some(stations::Kind::Enchanting);
         let beacon_open = station_kind == Some(stations::Kind::Beacon);
-        let (kind, game_of): (Kind, Vec<Option<usize>>) = if self.creative_tab_open() {
+        let (kind, mut game_of): (Kind, Vec<Option<usize>>) = if self.creative_tab_open() {
             // ItemPickerMenu: the display slots (clicked by the screen), then the hotbar.
             let mut v = vec![None; 45];
             v.extend((0..9).map(Some));
@@ -457,12 +461,26 @@ impl Game<'_> {
             plain_map = Some(map);
             (kind, (0..total).map(|i| map.to_game(i)).collect())
         };
+        let equipment = if matches!(kind, Kind::Mod(_)) {
+            game_of.extend(self.native_equipment_screen_slots().map(Some));
+            self.native_menu_equipment()
+        } else {
+            Default::default()
+        };
         // The plain map also takes the crafting result slot (a shift-click on it).
         let to_menu = |g: usize| match plain_map {
-            Some(map) => map.to_menu(g),
-            None => game_of.iter().position(|x| *x == Some(g)),
+            Some(map) if equipment.count() == 0 || !matches!(g, 500..=504) => map.to_menu(g),
+            _ => game_of.iter().position(|x| *x == Some(g)),
         };
-        let mut menu = Menu::new(kind);
+        let mut menu = Menu::with_equipment(kind, equipment);
+        if let Kind::Mod(t) = kind
+            && self.native_screen_shown()
+        {
+            let hidden: Vec<_> = (0..t.slots)
+                .filter(|&slot| self.native_screen_slot(slot).is_none())
+                .collect();
+            menu.set_hidden_slots(&hidden);
+        }
         let menu_id = if matches!(kind, Kind::Mount(_)) {
             Some("horizon:mount_inventory")
         } else if matches!(kind, Kind::Inventory | Kind::ItemPicker) {
@@ -1048,9 +1066,10 @@ mod stack_component_click_tests {
             .data_mut()
             .set_other("minecraft:max_stack_size", Some(Tag::Int(16)));
         assert_eq!(merge_max(&items, &stone), 16);
-        stone
-            .data_mut()
-            .set_other("!minecraft:max_stack_size", Some(Tag::compound(Vec::<(&str, Tag)>::new())));
+        stone.data_mut().set_other(
+            "!minecraft:max_stack_size",
+            Some(Tag::compound(Vec::<(&str, Tag)>::new())),
+        );
         assert_eq!(merge_max(&items, &stone), 1);
     }
 }

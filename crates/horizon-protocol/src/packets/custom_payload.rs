@@ -78,6 +78,7 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         "horizon:lod" => play || clientbound,
         crate::attachment_sync::CHANNEL
         | crate::anvil_cost::CHANNEL
+        | crate::menu_slots::CHANNEL
         | crate::passage_sync::CHANNEL
         | crate::level_precipitation::CHANNEL
         | "horizon:recipe_content"

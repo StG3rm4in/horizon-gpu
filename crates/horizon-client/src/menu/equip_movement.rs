@@ -85,7 +85,7 @@ impl Menu {
                 // A mod menu's result (unless a mod's hook opens it) and a
                 // hidden slot get no top-up either, as a furnace's quick move
                 // never aims at its result.
-                let refuses = if self.state.slots[dest].role == Role::Hidden {
+                let refuses = if self.slot_hidden(dest) {
                     true
                 } else if let Some(id) = self.registry_id() {
                     !apply_menu_slot_rules(

@@ -103,7 +103,7 @@ impl Game<'_> {
         name: &str,
         batch: &super::HudBatch,
     ) -> Option<Vec<Option<[f32; 4]>>> {
-        Self::inventory_screen_slot(name, 0)?;
+        self.open_inventory_screen_slot(name, 0)?;
         if self.book_covers_menu(batch.width) {
             return None;
         }
@@ -111,7 +111,7 @@ impl Game<'_> {
         let (ox, oy) = self.inventory_origin(batch);
         Some(
             (0..)
-                .map_while(|slot| Self::inventory_screen_slot(name, slot))
+                .map_while(|slot| self.open_inventory_screen_slot(name, slot))
                 .map(|slot| {
                     visible.contains(&slot).then(|| {
                         let (x, y) = self.slot_position(slot);
@@ -229,15 +229,20 @@ impl Game<'_> {
     pub(super) fn menu_slot_count(&self, menu: MenuRef) -> Option<usize> {
         if self.remote.is_some() {
             let name = self.native_client_menu_name(menu)?;
-            Self::inventory_screen_slot(name, 0)?;
+            self.open_inventory_screen_slot(name, 0)?;
             return Some(
                 (0..)
-                    .map_while(|slot| Self::inventory_screen_slot(name, slot))
+                    .map_while(|slot| self.open_inventory_screen_slot(name, slot))
                     .count(),
             );
         }
         let guest = self.native_menu_guest(menu)?;
-        Some(guest.menu.as_ref().map_or(46, |m| m.size + 36))
+        Some(
+            guest
+                .menu
+                .as_ref()
+                .map_or(46, horizon_client::lan::menu::Menu::slot_count),
+        )
     }
 
     /// The storage menu slot `slot` shows (`Slot.container` and `getContainerSlot`): the
@@ -270,11 +275,7 @@ impl Game<'_> {
             return None;
         }
         if slot >= open.size {
-            return match slot - open.size {
-                n @ 0..=26 => Some(MenuSlotBacking::Player(n + 9)),
-                n @ 27..=35 => Some(MenuSlotBacking::Player(n - 27)),
-                _ => None,
-            };
+            return open.player_index(slot).map(MenuSlotBacking::Player);
         }
         Some(match open.slots.backing(world, slot)? {
             SlotBacking::Block(pos, n) if pos.1 == VEHICLE_KEY_Y => MenuSlotBacking::Entity {
@@ -300,7 +301,7 @@ impl Game<'_> {
     pub(super) fn menu_slot(&self, menu: MenuRef, slot: usize) -> Option<Option<ItemStack>> {
         if self.remote.is_some() {
             let name = self.native_client_menu_name(menu)?;
-            let index = Self::inventory_screen_slot(name, i32::try_from(slot).ok()?)?;
+            let index = self.open_inventory_screen_slot(name, i32::try_from(slot).ok()?)?;
             return Some(self.slot_view(index));
         }
         let backing = self.menu_slot_backing(menu, slot)?;
@@ -378,11 +379,16 @@ impl Game<'_> {
                 (kind, disabled, name)
             }
         };
-        let mut rules = Box::new(Menu::new(kind));
+        let equipment = guest
+            .menu
+            .as_ref()
+            .map_or_else(Default::default, |m| m.equipment);
+        let mut rules = Box::new(Menu::with_equipment(kind, equipment));
         rules.set_registry_id(menu_id);
         if let Some(open) = guest.menu.as_ref() {
             let world = self.native_level_world(self.level(&guest.dimension)?)?;
             let limits = open.slots.stack_limits(world, open.size);
+            rules.set_hidden_slots(&open.hidden);
             rules.set_container_limits(limits);
         }
         (slot < rules.slot_count()).then_some(())?;

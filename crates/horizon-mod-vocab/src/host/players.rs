@@ -860,6 +860,15 @@ pub trait PlayersBackendMut {
         data: EntityViewData,
     ) -> Result<(), EntityViewError>;
     /// Side: server.
+    /// Replace the open block-entity mod menu's container slot positions in place.
+    /// None and omitted trailing positions hide their slots. The window and cursor stack stay.
+    #[access(WorldOnly)]
+    fn player_set_menu_slots(
+        &mut self,
+        player: PlayerRef,
+        slots: Vec<Option<[f32; 2]>>,
+    ) -> Result<(), MenuSlotsRefusal>;
+    /// Side: server.
     /// Opens a block entity's menu for a connected player (`ServerPlayer.openMenu`).
     /// Returns Stale for an invalidated entity; Ok(false) for a wrong-level player,
     /// non-provider, cancelled open, or an unconnected player such as a fake player.

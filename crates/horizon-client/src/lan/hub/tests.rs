@@ -1279,6 +1279,8 @@ fn a_menu_kept_open_by_its_part_closes_on_level_change_and_respawn() {
                 registry_id: "test:kept".into(),
                 craft: None,
                 links: Vec::new(),
+                equipment: Default::default(),
+                pending_slot_layout: None,
                 asks_still_valid: true,
             });
         });

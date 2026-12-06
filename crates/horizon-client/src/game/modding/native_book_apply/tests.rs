@@ -59,6 +59,8 @@ fn actual_game_stage_refuses_nested_frame_and_mutated_actor() {
                 mod_type: Some(kind),
                 craft: None,
                 links: vec![],
+                equipment: Default::default(),
+                pending_slot_layout: None,
                 asks_still_valid: false,
             });
         });

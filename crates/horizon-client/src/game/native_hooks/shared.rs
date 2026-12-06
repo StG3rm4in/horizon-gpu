@@ -509,13 +509,26 @@ fn shake_pose(shake: Shake) -> glam::Mat4 {
 /// the server sent them, and what the server sent before the menu opened
 /// (`horizon:menu_extra`), when it did.
 pub(super) struct OpenNativeScreen {
+    /// Cache key for slot geometry. Live layout updates replace it.
     pub(super) layout_revision: u64,
+    // Recipe-book requests remain associated with this screen until it closes.
+    placement_nonce: u64,
     key: Pos,
     window: i32,
     block: Option<String>,
     screen: mod_api::Screen,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
+}
+
+/// Convert a player's equipment index to the inventory screen's slot ID.
+fn equipment_screen_slot(index: usize) -> usize {
+    if index == 40 { 504 } else { 500 + 39 - index }
+}
+
+fn next_native_layout_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl OpenNativeScreen {
@@ -530,6 +543,15 @@ impl OpenNativeScreen {
             None => None,
         }
     }
+    fn set_slots(&mut self, window: i32, slots: Vec<Option<[f32; 2]>>) -> bool {
+        if self.window != window || self.block.is_none() {
+            return false;
+        }
+        self.screen.slots = slots;
+        self.layout_revision = next_native_layout_revision();
+        true
+    }
+
     /// Data slot `id` of window `window`'s menu: false for another window's
     /// (an old or replaced one), which this screen leaves alone.
     fn set_data(&mut self, window: i32, id: i16, value: i16) -> bool {
@@ -3071,6 +3093,72 @@ impl Game<'_> {
             .as_mut()
             .is_some_and(|s| s.set_data(window, id, value))
     }
+    /// Apply a live slot layout to its open mod menu.
+    pub(super) fn native_screen_set_slots(
+        &mut self,
+        message: horizon_protocol::menu_slots::Message,
+    ) {
+        let Some(kind) = self
+            .remote_menu_type()
+            .and_then(horizon_client::containers::mod_menu_type)
+        else {
+            return;
+        };
+        if self.shown_native_screen().is_none() || message.slots.len() > kind.slots {
+            return;
+        }
+        if let Some(screen) = &mut self.mod_screen
+            && screen.set_slots(message.window, message.slots)
+            && self.inv_drag.as_ref().is_some_and(|(_, targets)| {
+                targets.iter().any(|&slot| {
+                    (300..300 + kind.slots).contains(&slot)
+                        && screen
+                            .screen
+                            .slots
+                            .get(slot - 300)
+                            .is_none_or(Option::is_none)
+                })
+            })
+        {
+            self.inv_drag = None;
+        }
+    }
+
+    fn shown_equipment_screen(&self) -> Option<&OpenNativeScreen> {
+        self.native_screen_menu()
+            .and_then(horizon_client::containers::mod_menu_type)?;
+        self.shown_native_screen().filter(|s| s.block.is_some())
+    }
+
+    /// The equipment appended to the open block-entity mod menu.
+    pub(super) fn native_menu_equipment(&self) -> horizon_client::menu::EquipmentSlots {
+        let Some(screen) = self.shown_equipment_screen() else {
+            return Default::default();
+        };
+        horizon_client::menu::EquipmentSlots {
+            armor: screen.screen.armor_slots.is_some(),
+            offhand: screen.screen.offhand_slot.is_some(),
+        }
+    }
+
+    /// Game slot IDs of the equipment shown by this mod screen.
+    pub(super) fn native_equipment_screen_slots(&self) -> impl Iterator<Item = usize> + use<> {
+        let equipment = self.native_menu_equipment();
+        (0..equipment.count())
+            .filter_map(move |offset| equipment.player_index(offset).map(equipment_screen_slot))
+    }
+
+    /// The open mod screen's equipment position in game slot IDs.
+    pub(super) fn native_equipment_position(&self, slot: usize) -> Option<(f32, f32)> {
+        let screen = self.shown_equipment_screen()?;
+        let [x, y] = match slot {
+            500..504 => screen.screen.armor_slots?[slot - 500],
+            504 => screen.screen.offhand_slot?,
+            _ => return None,
+        };
+        Some((x, y))
+    }
+
     /// Where the open mod screen puts container slot `slot`.
     pub(super) fn native_screen_slot(&self, slot: usize) -> Option<(f32, f32)> {
         let s = self.shown_native_screen()?;
@@ -3130,7 +3218,10 @@ impl Game<'_> {
                 rgba(198, 198, 198, 255),
             );
             let container = self.native_screen_slots().unwrap_or_default();
-            for i in (0..36).chain(container) {
+            for i in (0..36)
+                .chain(container)
+                .chain(self.native_equipment_screen_slots())
+            {
                 let (x, y) = self.slot_position(i);
                 let (x, y) = (ox + x - 1.0, oy + y - 1.0);
                 batch.fill(atlas, x, y, 18.0, 18.0, rgba(55, 55, 55, 255));
@@ -4609,7 +4700,14 @@ mod tests {
         assert_eq!(posed_roll(-382.5), -22.5);
         assert_eq!(posed_roll(1_000_000_000.0), 1_000_000_000.0 % 360.0);
         assert!(posed_roll(1_000_000_000.0).abs() < 360.0);
-        for roll in [720.0, -720.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for roll in [
+            720.0,
+            -720.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
             assert_eq!(posed_roll(roll).to_bits(), 0.0f32.to_bits(), "{roll}");
         }
     }
@@ -4788,6 +4886,7 @@ mod tests {
     fn mod_screen_data_is_its_windows_only() {
         let mut s = super::OpenNativeScreen {
             layout_revision: 0,
+            placement_nonce: 0,
             key: (0, 0, 0),
             window: 4,
             block: Some("gtmod:machine".into()),
@@ -4798,6 +4897,29 @@ mod tests {
         assert!(s.set_data(4, 1, 7));
         assert!(!s.set_data(3, 1, 99));
         assert_eq!(s.data, [0, 7]);
+    }
+
+    #[test]
+    fn live_slot_geometry_preserves_the_screen_identity() {
+        let mut screen = super::OpenNativeScreen {
+            layout_revision: 0,
+            placement_nonce: 23,
+            key: (0, 0, 0),
+            window: 4,
+            block: Some("test:station".into()),
+            screen: mod_api::Screen::default(),
+            data: vec![7],
+            extra: None,
+        };
+        let slots = vec![None, Some([17.0, 42.0])];
+        assert!(!screen.set_slots(3, slots.clone()));
+        assert!(screen.screen.slots.is_empty());
+        assert_eq!(screen.layout_revision, 0);
+        assert!(screen.set_slots(4, slots.clone()));
+        assert_eq!(screen.screen.slots, slots);
+        assert_ne!(screen.layout_revision, 0);
+        assert_eq!(screen.placement_nonce, 23);
+        assert_eq!(screen.data, [7]);
     }
 
     #[test]

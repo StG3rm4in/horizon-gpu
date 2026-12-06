@@ -318,8 +318,6 @@ enum Role {
     Mod,
     /// A mod menu type's result (`results`): players only take from it.
     ModResult,
-    /// A slot the mod's screen leaves out: no click reaches it.
-    Hidden,
 }
 
 #[derive(Clone, Copy)]
@@ -437,6 +435,31 @@ const RESULT: usize = 3;
 const CONTAINER_MAX: u32 = 99;
 const OFFHAND: usize = 40;
 
+/// The optional equipment appended to a block-entity mod menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EquipmentSlots {
+    /// Include the four armor slots, head to feet.
+    pub armor: bool,
+    /// Include the offhand after any armor.
+    pub offhand: bool,
+}
+
+impl EquipmentSlots {
+    /// The number of appended slots.
+    pub fn count(self) -> usize {
+        usize::from(self.armor) * 4 + usize::from(self.offhand)
+    }
+
+    /// The inventory index of an appended slot, relative to the end of the hotbar.
+    pub fn player_index(self, offset: usize) -> Option<usize> {
+        match offset {
+            0..4 if self.armor => Some(39 - offset),
+            _ if self.offhand && offset == usize::from(self.armor) * 4 => Some(OFFHAND),
+            _ => None,
+        }
+    }
+}
+
 pub struct Menu {
     state: storage::State,
     stamp: storage::MutationStamp,
@@ -525,6 +548,11 @@ pub const OUT_OF_BOUNDS: &str = "IndexOutOfBoundsException";
 
 impl Menu {
     pub fn new(kind: Kind) -> Self {
+        Self::with_equipment(kind, EquipmentSlots::default())
+    }
+
+    /// Construct a menu with optional player equipment after a mod menu's hotbar.
+    pub fn with_equipment(kind: Kind, equipment: EquipmentSlots) -> Self {
         let mut containers: [Vec<Option<ItemStack>>; 4] = Default::default();
         containers[PLAYER] = vec![None; 41];
         let mut slots = Vec::new();
@@ -632,6 +660,18 @@ impl Menu {
                     },
                 }));
                 player(&mut slots);
+                slots.extend((0..equipment.count()).filter_map(|offset| {
+                    let index = equipment.player_index(offset)?;
+                    Some(Slot {
+                        container: PLAYER,
+                        index,
+                        role: if index == OFFHAND {
+                            Role::Plain
+                        } else {
+                            Role::Armor(index - 36)
+                        },
+                    })
+                }));
             }
             Kind::Crafter | Kind::CrafterBlock => {
                 containers[MAIN] = vec![None; 9];
@@ -863,6 +903,7 @@ impl Menu {
                 dropped: Vec::new(),
                 quick_status: 0,
                 quick_type: 0,
+                hidden: Vec::new(),
                 quick_slots: Vec::new(),
                 loom_patterns: Vec::new(),
                 sounds: Vec::new(),
@@ -1007,8 +1048,53 @@ impl Menu {
     /// Container slot `slot` of a mod menu type is left out by its screen.
     pub fn hide_slot(&mut self, slot: usize) {
         self.touch();
-        if matches!(self.state.kind, Kind::Mod(_)) && slot < self.state.slots.len() - 36 {
-            self.state.slots[slot].role = Role::Hidden;
+        if let Kind::Mod(t) = self.state.kind
+            && slot < t.slots
+        {
+            self.state.hidden.resize(t.slots, false);
+            self.state.hidden[slot] = true;
+            self.cancel_drag_on_hidden(&[slot]);
+        }
+    }
+
+    /// Replace the hidden container slots and cancel a drag touching one of them.
+    pub fn set_hidden_slots(&mut self, hidden: &[usize]) {
+        let Kind::Mod(t) = self.state.kind else {
+            return;
+        };
+        self.touch();
+        self.state.hidden.clear();
+        if !hidden.is_empty() {
+            self.state.hidden.resize(t.slots, false);
+            for &slot in hidden {
+                if let Some(flag) = self.state.hidden.get_mut(slot) {
+                    *flag = true;
+                }
+            }
+        }
+        self.cancel_drag_on_hidden(hidden);
+    }
+
+    /// Cancel an unfinished drag if it includes any of these container slots.
+    pub fn cancel_drag_on_hidden(&mut self, hidden: &[usize]) {
+        if self
+            .state
+            .quick_slots
+            .iter()
+            .any(|slot| hidden.contains(slot))
+        {
+            self.reset_quick_craft();
+        }
+    }
+
+    fn slot_hidden(&self, slot: usize) -> bool {
+        self.state.hidden.get(slot).copied().unwrap_or(false)
+    }
+
+    fn container_slot_count(&self) -> usize {
+        match self.state.kind {
+            Kind::Mod(t) => t.slots,
+            _ => self.state.slots.len() - 36,
         }
     }
 
@@ -1552,7 +1638,7 @@ impl Menu {
     pub fn load_container(&mut self, env: &Env, items: &[Option<ItemStack>]) {
         self.touch();
         let result = self.mod_crafting().map(|c| c.result);
-        for (k, stack) in items.iter().enumerate().take(self.state.slots.len() - 36) {
+        for (k, stack) in items.iter().enumerate().take(self.container_slot_count()) {
             if Some(k) != result {
                 self.put(env, k, stack.clone());
             }
@@ -1564,7 +1650,7 @@ impl Menu {
     /// crafting result's left empty.
     pub fn container_items(&self) -> Vec<Option<ItemStack>> {
         let result = self.mod_crafting().map(|c| c.result);
-        (0..self.state.slots.len() - 36)
+        (0..self.container_slot_count())
             .map(|k| (Some(k) != result).then(|| self.slot(k).cloned()).flatten())
             .collect()
     }
@@ -1618,7 +1704,7 @@ impl Menu {
     // ---- Slot ----
 
     fn may_place(&self, env: &Env, s: usize, stack: &ItemStack) -> bool {
-        if self.state.slots[s].role == Role::Hidden {
+        if self.slot_hidden(s) {
             return false;
         }
         let own = self.vanilla_may_place(env, s, stack);
@@ -1633,7 +1719,6 @@ impl Menu {
             Role::MountEquip(slot) => self.mount_may_place(env, slot, stack),
             Role::Shulker => fits_inside_container_items(env.loop_context, stack),
             Role::Mod | Role::ModResult => self.state.slots[s].role == Role::Mod,
-            Role::Hidden => false,
             Role::Fuel => Self::is_fuel(env, stack) || Self::is_bucket(stack),
             Role::Output | Role::CraftResult | Role::Inert => false,
             Role::CrafterIn => self.state.data.get(self.state.slots[s].index) != Some(&1),
@@ -1688,8 +1773,11 @@ impl Menu {
     }
 
     fn may_pickup(&self, env: &Env, s: usize) -> bool {
+        if self.slot_hidden(s) {
+            return false;
+        }
         match self.state.slots[s].role {
-            Role::Inert | Role::Hidden => false,
+            Role::Inert => false,
             Role::CraftResult => self.crafting_result_is_current(env, s),
             // AnvilMenu.mayPickup: the levels to pay, and a price.
             Role::CombineResult if self.state.kind == Kind::Anvil => {
@@ -1762,7 +1850,7 @@ impl Menu {
         let before: Vec<Option<ItemStack>> = (0..self.state.slots.len())
             .map(|i| self.slot(i).cloned())
             .collect();
-        self.quick_move(env, index);
+        self.quick_move(env, index, true);
         let (mut partial, mut empty) = (Vec::new(), Vec::new());
         let mut moved = 0;
         for i in (0..self.state.slots.len()).filter(|&i| i != index && !self.is_result(i)) {
@@ -1795,7 +1883,10 @@ impl Menu {
         own: bool,
         max: u32,
     ) -> (bool, u32) {
-        let Some(id) = self.registry_id() else {
+        let id = self.registry_id().filter(|_| {
+            !matches!(self.state.kind, Kind::Mod(_)) || self.equipment_slot(s).is_none()
+        });
+        let Some(id) = id else {
             return (own, max.min(Self::max_stack(env, stack)));
         };
         apply_menu_slot_rules(
@@ -2299,10 +2390,37 @@ impl Menu {
         self.move_to_equip_source(env, stack, start, end, backwards)
     }
 
+    fn move_to_mod_equipment(
+        &mut self,
+        env: &Env,
+        stack: &mut ItemStack,
+        start: usize,
+        source: usize,
+    ) -> bool {
+        let total = self.state.slots.len();
+        if start == total || stack.count == 0 {
+            return false;
+        }
+        let target = match Self::equip(env, stack) {
+            Equip::Armor(eq) => equippable::ARMOR_SLOTS[eq],
+            Equip::Offhand => "offhand",
+            _ => return false,
+        };
+        let Some(dest) = (start..total).find(|&slot| {
+            slot != source && self.equipment_slot(slot) == Some(target) && !self.has_item(slot)
+        }) else {
+            return false;
+        };
+        self.move_to(env, stack, dest, dest + 1, false)
+    }
+
     /// `quickMoveStack` of the menu's kind; the moved stack's original copy
     /// (None when nothing moved).
-    fn quick_move(&mut self, env: &Env, index: usize) -> Option<ItemStack> {
+    fn quick_move(&mut self, env: &Env, index: usize, first: bool) -> Option<ItemStack> {
         self.touch();
+        if self.slot_hidden(index) {
+            return None;
+        }
         let mut stack = self.slot(index)?.clone();
         let mut clicked = stack.clone();
         let total = self.state.slots.len();
@@ -2337,24 +2455,26 @@ impl Menu {
                     return None;
                 }
             }
-            // A crafting grid's result: CraftingMenu.quickMoveStack's.
-            Kind::Mod(t) if self.state.slots[index].role == Role::CraftResult => {
-                after_take = true;
-                Self::map_crafted(env.maps, &mut stack);
-                self.state.containers[RESULT][0] = Some(stack.clone());
-                if !self.move_to(env, &mut stack, t.slots, total, true) {
-                    return None;
-                }
-            }
-            // ChestMenu.quickMoveStack over the mod's slots.
             Kind::Mod(t) => {
-                check_count = false;
+                after_take = self.state.slots[index].role == Role::CraftResult;
+                check_count = after_take;
+                if after_take {
+                    Self::map_crafted(env.maps, &mut stack);
+                    self.state.containers[RESULT][0] = Some(stack.clone());
+                }
                 let n = t.slots;
-                if index < n {
-                    if !self.move_to(env, &mut stack, n, total, true) {
-                        return None;
-                    }
-                } else if !self.move_to(env, &mut stack, 0, n, false) {
+                let equipment = n + 36;
+                let moved = if index < n || index >= equipment {
+                    let equipped = (index < n || self.equipment_slot(index) == Some("offhand"))
+                        && self.move_to_mod_equipment(env, &mut stack, equipment, index);
+                    let stored =
+                        stack.count > 0 && self.move_to(env, &mut stack, n, equipment, index < n);
+                    equipped || stored
+                } else {
+                    self.move_to(env, &mut stack, 0, n, false)
+                        || (first && self.move_to_mod_equipment(env, &mut stack, equipment, index))
+                };
+                if !moved {
                     return None;
                 }
             }
@@ -4540,6 +4660,8 @@ pub(crate) mod tests {
                 registry_id: registry_id.into(),
                 craft: None,
                 links: Vec::new(),
+                equipment: Default::default(),
+                pending_slot_layout: None,
                 asks_still_valid: crate::lan::menu::asks_still_valid(mod_type, registry_id),
             };
             menu.still_valid(context, &world, &guest)
@@ -4772,6 +4894,102 @@ pub(crate) mod tests {
             menu.click(env, 31, 0, Input::QuickMove).unwrap();
             assert_eq!((n(menu.slot(0)), n(menu.player_item(0))), (None, Some(3)));
         }
+    }
+
+    #[test]
+    fn mod_menu_visibility_preserves_the_result_role_and_cancels_drag() {
+        bare_env(|env| {
+            let mut menu = Menu::new(mod_menu());
+            menu.load_slot(3, stack("iron_ingot", 1));
+            menu.carried = stack("stone", 4);
+            menu.click(env, -999, 0, Input::QuickCraft).unwrap();
+            menu.click(env, 0, 1, Input::QuickCraft).unwrap();
+            menu.set_hidden_slots(&[0, 3]);
+            assert!(!menu.quick_crafting());
+            let carried = menu.carried.clone();
+            for input in [
+                Input::Pickup,
+                Input::QuickMove,
+                Input::Swap,
+                Input::Throw,
+                Input::Clone,
+            ] {
+                menu.click(env, 3, 0, input).unwrap();
+                assert_eq!(menu.slot(3), stack("iron_ingot", 1).as_ref());
+                assert_eq!(menu.carried, carried);
+            }
+            assert!(!menu.slot_gives(env, 3));
+            menu.set_hidden_slots(&[]);
+            assert!(menu.slot_gives(env, 3));
+            assert_eq!(
+                menu.slot_holds(env, 3, &ItemStack::new("minecraft:iron_ingot", 1)),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn mod_menu_equipment_keeps_indices_and_uses_inventory_rules() {
+        bare_env(|env| {
+            let enchantments = crate::enchant::tests::sample();
+            let env = &Env {
+                enchantments: &enchantments,
+                ..*env
+            };
+            let kind = mod_menu();
+            let plain = Menu::new(kind);
+            assert_eq!(plain.slot_count(), 40);
+            let mut menu = Menu::with_equipment(
+                kind,
+                EquipmentSlots {
+                    armor: true,
+                    offhand: true,
+                },
+            );
+            assert_eq!(menu.slot_count(), 45);
+            for (plain, equipped) in plain.state.slots.iter().zip(&menu.state.slots) {
+                assert_eq!(
+                    (plain.container, plain.index),
+                    (equipped.container, equipped.index)
+                );
+            }
+            assert_eq!(menu.container_items().len(), 4);
+            let wearable = |name| {
+                let mut item = ItemStack::new("minecraft:stick", 2);
+                item.data_mut().set_other(
+                    "minecraft:equippable",
+                    Some(horizon_core::nbt::Tag::compound([(
+                        "slot",
+                        horizon_core::nbt::Tag::String(name),
+                    )])),
+                );
+                item
+            };
+            let helmet = wearable("head".into());
+            assert_eq!(menu.slot_holds(env, 40, &helmet), 1);
+            assert_eq!(menu.slot_holds(env, 41, &helmet), 0);
+            menu.load_slot(0, Some(helmet.clone()));
+            menu.click(env, 0, 0, Input::QuickMove).unwrap();
+            assert_eq!(menu.player_item(39).map(|s| s.count), Some(1));
+            assert_eq!(menu.player_item(8).map(|s| s.count), Some(1));
+            let mut cursed = helmet.clone();
+            cursed.count = 1;
+            cursed.set_crafting_enchantments(vec![("minecraft:binding_curse".into(), 1)]);
+            menu.load_slot(40, Some(cursed));
+            menu.click(env, 40, 0, Input::QuickMove).unwrap();
+            assert!(menu.slot(40).is_some());
+            menu.creative = true;
+            menu.click(env, 40, 0, Input::QuickMove).unwrap();
+            assert!(menu.slot(40).is_none());
+            menu.set_player_item(9, Some(helmet));
+            menu.click(env, 4, 0, Input::QuickMove).unwrap();
+            assert!(menu.slot(0).is_some());
+            assert!(menu.slot(40).is_none());
+            menu.set_hidden_slots(&[0, 1, 2, 3]);
+            menu.set_player_item(9, Some(wearable("offhand".into())));
+            menu.click(env, 4, 0, Input::QuickMove).unwrap();
+            assert_eq!(menu.player_item(40).map(|s| s.count), Some(2));
+        });
     }
 
     /// A mod menu type laid out as `CraftingMenu`: the result in slot 0, the

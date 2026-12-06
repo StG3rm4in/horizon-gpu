@@ -117,6 +117,8 @@ pub struct State {
     pub dropped: Vec<ItemStack>,
     pub(super) quick_status: i32,
     pub(super) quick_type: i32,
+    /// Visibility flags for the container slots of a mod menu.
+    pub(super) hidden: Vec<bool>,
     pub(super) quick_slots: Vec<usize>,
     /// `LoomMenu.selectablePatterns`.
     pub loom_patterns: Vec<Arc<str>>,

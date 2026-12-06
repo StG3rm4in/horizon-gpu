@@ -228,7 +228,15 @@ impl Game<'_> {
         // handle open has no earlier `startOpen`; only it starts the block's lid.
         let counts_openers =
             !opener_started && matches!(slots, Slots::Block(_) | Slots::Double(_, _));
-        let hidden = self.native_hidden_slots(pos, items.len());
+        let (hidden, mut equipment) = self.native_menu_layout(pos, items.len());
+        if horizon_client::containers::mod_menu_type(menu).is_none()
+            || !matches!(
+                self.world.block_entities.get(&pos),
+                Some(BlockEntity::Mod(_))
+            )
+        {
+            equipment = Default::default();
+        }
         // A mod menu type's block tells the client where it is, with what its
         // mod writes (`openMenu` with an extra-data writer); a stock menu
         // sends nothing more.
@@ -262,8 +270,16 @@ impl Game<'_> {
         let Some(host) = self.lan.as_mut() else {
             return MenuOpen::Refused;
         };
-        host.hub
-            .open_container(conn, menu, title, pos, slots, items, extra);
+        host.hub.open_menu_window_with_equipment(
+            conn,
+            menu,
+            title,
+            Some(pos),
+            slots,
+            items,
+            extra,
+            equipment,
+        );
         if !hidden.is_empty() {
             host.hub.hide_menu_slots(conn, hidden);
         }

@@ -846,6 +846,12 @@ pub struct Screen {
     pub height: f32,
     /// Each menu slot's top-left (x, y), or `None` to hide it.
     pub slots: Vec<Option<[f32; 2]>>,
+    /// Top-left positions of the player's armor slots in a block-entity mod menu,
+    /// ordered head, chest, legs, feet. None omits all four.
+    pub armor_slots: Option<[[f32; 2]; 4]>,
+    /// Top-left position of the player's offhand slot in a block-entity mod menu.
+    /// None omits it.
+    pub offhand_slot: Option<[f32; 2]>,
     /// The y of the player inventory's first row; vanilla's is 84.
     pub inventory_y: f32,
     /// The inventory's left column (vanilla's is 8).
@@ -865,6 +871,34 @@ pub struct Screen {
     /// Without an anchor the engine uses an external gutter; if none fits,
     /// the book is refused with a diagnostic while the menu remains usable.
     pub recipe_book_toggle: Option<[f32; 2]>,
+}
+
+/// Why an open block-entity menu's slot layout could not be replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum MenuSlotsRefusal {
+    /// This operation is server-side.
+    Client,
+    /// The handle does not name an available connected player.
+    PlayerUnavailable,
+    /// The player has no block-entity mod menu open.
+    UnsupportedMenu,
+    /// The layout would describe more slots than the menu has.
+    TooManySlots {
+        /// Maximum number of container slots in the replacement.
+        max: usize,
+    },
+    /// A position contains a non-finite coordinate.
+    InvalidPosition {
+        /// Index of the first invalid position.
+        index: usize,
+    },
+}
+
+impl crate::NoBackend for MenuSlotsRefusal {
+    fn no_backend() -> Self {
+        Self::PlayerUnavailable
+    }
 }
 
 /// An item the panel shows (`panel_items`): its id

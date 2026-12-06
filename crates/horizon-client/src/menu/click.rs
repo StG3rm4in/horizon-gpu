@@ -149,7 +149,7 @@ impl Menu {
             return Ok(());
         }
         // A slot the mod's screen leaves out takes no click.
-        if in_range(slot_index) && self.state.slots[slot_index as usize].role == Role::Hidden {
+        if in_range(slot_index) && self.slot_hidden(slot_index as usize) {
             return Ok(());
         }
         if matches!(input, Input::Pickup | Input::QuickMove) && (button == 0 || button == 1) {
@@ -176,12 +176,12 @@ impl Menu {
                 if !self.may_pickup(env, s) {
                     return Ok(());
                 }
-                let mut clicked = self.quick_move(env, s);
+                let mut clicked = self.quick_move(env, s, true);
                 while let Some(c) = &clicked {
                     if !self.slot(s).is_some_and(|now| same_item(now, c)) {
                         break;
                     }
-                    clicked = self.quick_move(env, s);
+                    clicked = self.quick_move(env, s, false);
                 }
             } else {
                 if slot_index < 0 {
@@ -447,6 +447,7 @@ impl Menu {
     /// click stays a PICKUP, another craft.
     pub fn can_take_for_pick_all(&self, t: usize) -> bool {
         self.state.kind != Kind::Merchant
+            && !self.slot_hidden(t)
             && self.state.slots[t].role != Role::CreativeDisplay
             && (self.state.slots[t].container != RESULT
                 || matches!(self.state.kind, Kind::Loom | Kind::Grindstone | Kind::Anvil))

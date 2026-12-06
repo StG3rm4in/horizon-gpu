@@ -268,7 +268,7 @@ fn server_menu_packets(game: &mut Game<'_>, conn: u32) -> MenuPackets {
     place_machine(game, MACHINE, 2);
     assert_eq!(game.mod_menu_at(MACHINE_POS), Some(MENU));
     assert!(game.lan_open_container(conn, MACHINE_POS));
-    assert_eq!(game.native_hidden_slots(MACHINE_POS, 2), [1]);
+    assert_eq!(game.native_menu_layout(MACHINE_POS, 2).0, [1]);
     let block = take_menu_packets(&rx);
 
     let window = open_item_menu(game, uuid);
@@ -473,5 +473,244 @@ fn item_menu_layout_keeps_held_slots_and_selects_the_matching_screen() {
         Arc::make_mut(&mut connection.registries).menu_extra_revision = 1;
         connection.level_load.finish();
         check_client_menus(game, packets.unwrap());
+    });
+}
+
+struct LiveMachine;
+#[mod_api::horizon_part]
+impl mod_api::BlockPart for LiveMachine {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for LiveMachine {
+    fn screen(&self, _: &dyn Host, _: &mut ScreenEvent<'_>) -> Option<mod_api::Screen> {
+        Some(mod_api::Screen {
+            width: 176.0,
+            height: 166.0,
+            slots: vec![Some([8.0, 18.0]), Some([26.0, 18.0])],
+            inventory_x: 8.0,
+            inventory_y: 84.0,
+            armor_slots: Some([[152.0, 20.0], [152.0, 38.0], [152.0, 56.0], [152.0, 74.0]]),
+            offhand_slot: Some([132.0, 74.0]),
+            ..Default::default()
+        })
+    }
+
+    fn menu_button(&self, host: &mut dyn ServerHost, event: &mut mod_api::MenuButtonEvent<'_>) {
+        event
+            .entity
+            .set_client_update_fields(mod_api::Compound::from([(
+                "layout".into(),
+                mod_api::Tag::Int(7),
+            )]));
+        host.block_entity_sync(event.context.pos);
+        let player = host.player(event.context.player).unwrap();
+        player
+            .set_menu_slots(host, vec![None, Some([64.0, 62.0])])
+            .unwrap();
+    }
+}
+
+struct LiveMenuMod;
+#[mod_api::__subscriptions]
+impl Hooks for LiveMenuMod {
+    fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        let kind = registrar
+            .block_entity_type("machine")
+            .blocks(&[MACHINE])
+            .build();
+        registrar.block_entity_part(&kind, LiveMachine).unwrap();
+        let block = registrar.block_key(MACHINE);
+        registrar.block_container(
+            &block,
+            mod_api::ModContainer {
+                slots: 2,
+                menu: Some(MENU.into()),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn blocks(&self, _: &RegistrationContext, event: &mut mod_api::BlocksEvent<'_>) {
+        event
+            .blocks
+            .push(mod_api::Block::new(MACHINE, "minecraft:stone"));
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn live_menu_button_sends_block_sync_before_slots_and_keeps_the_window() {
+    if run_fresh_cases(
+        "game::remote::item_menu_screen_tests::live_menu_button_sends_block_sync_before_slots_and_keeps_the_window",
+        "HORIZON_LIVE_MENU_SCREEN_CASE",
+        &["live"],
+    ) {
+        return;
+    }
+    let mods: Mods = vec![ModEntry::new("packtest", Box::new(LiveMenuMod))].into();
+    mod_platform::__private::install(mods.clone());
+    crate::game::api_values::install_parts(&mods).unwrap();
+    mod_api::__private::mark_game_thread();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = content_root(&scratch.path().join("packtest"));
+    let carried = Some(ItemStack::new("minecraft:stick", 4));
+    let mut packets = Vec::new();
+    let mut checked_player = None;
+    with_game_role(root.clone(), ExecutionRole::DedicatedServer, |game| {
+        use mod_api::MenuSlotsRefusal::*;
+        open_to_lan(game);
+        let (tx, rx) = mpsc::channel();
+        let mut g = guest(1);
+        g.sender = PlayerSender::new(tx, Arc::default());
+        g.sender.menu_extra_rev = 1;
+        g.brand = "horizon".into();
+        g.position = [1.5, 64.0, 1.5];
+        g.sent_chunks.insert((0, 0));
+        g.armor[0] = Some(ItemStack::new("minecraft:iron_helmet", 1));
+        g.offhand = Some(ItemStack::new("minecraft:shield", 1));
+        game.lan.as_mut().unwrap().hub.guests.push(g);
+        let player = game.player(123).unwrap();
+        checked_player = Some(player);
+        let stale = mod_api::__private::game::player_ref(player.entity(), 0);
+        assert_eq!(stale.set_menu_slots(game, vec![]), Err(PlayerUnavailable));
+        assert_eq!(player.set_menu_slots(game, vec![]), Err(UnsupportedMenu));
+        let host: &mut dyn ServerHost = game;
+        host.open_menu(
+            123,
+            1,
+            mod_api::Text::literal("Vanilla layout"),
+            Vec::new(),
+            MenuReplace::CloseFirst,
+        )
+        .unwrap()
+        .unwrap();
+        take_menu_packets(&rx);
+        assert_eq!(player.set_menu_slots(game, vec![]), Err(UnsupportedMenu));
+        assert!(rx.try_recv().is_err());
+
+        let containers = game.native_containers();
+        game.world.block_entities.set_mod_containers(containers);
+        place_machine(game, MACHINE, 2);
+        game.world.block_log = Some(Vec::new());
+        assert!(game.lan_open_container(1, MACHINE_POS));
+        packets = take_menu_packets(&rx);
+        let content = packets
+            .iter()
+            .rev()
+            .find_map(|packet| match packet {
+                C::ContainerSetContent(content) if content.container != 0 => Some(content),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(content.items.len(), 43);
+        let (window, state) = (content.container, content.state);
+        game.lan.as_mut().unwrap().hub.update_guest(1, |g| {
+            g.carried.clone_from(&carried);
+            g.menu.as_mut().unwrap().drag = Some((0, vec![0]));
+        });
+        assert_eq!(
+            player.set_menu_slots(game, vec![None; 3]),
+            Err(TooManySlots { max: 2 })
+        );
+        assert_eq!(
+            player.set_menu_slots(game, vec![Some([f32::NAN, 1.0])]),
+            Err(InvalidPosition { index: 0 })
+        );
+        let menu = game.lan.as_ref().unwrap().hub.guests[0]
+            .menu
+            .as_ref()
+            .unwrap();
+        assert!(menu.hidden.is_empty() && menu.pending_slot_layout.is_none());
+        assert!(rx.try_recv().is_err());
+
+        game.lan_station_button(1, window, 0);
+        let g = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert_eq!(g.carried, carried);
+        assert!(g.menu.as_ref().unwrap().drag.is_none());
+        assert_eq!(g.menu.as_ref().unwrap().hidden, [0]);
+        game.tick_lan(false);
+        let changes: Vec<_> = rx
+            .try_iter()
+            .flat_map(|out| match out {
+                Out::Packet(body) => vec![body],
+                Out::Packets(bodies) => bodies,
+                _ => Vec::new(),
+            })
+            .map(|body| {
+                let mut reader = Reader::new(&body);
+                C::decode(reader.varint().unwrap(), reader.rest()).unwrap()
+            })
+            .collect();
+        let tag = changes
+            .iter()
+            .position(|p| matches!(p, C::BlockEntityData(tag) if tag.pos == [1, 64, 1]))
+            .unwrap();
+        let layout = changes.iter().position(|p| matches!(p, C::CustomPayload(p) if p.channel == horizon_protocol::menu_slots::CHANNEL)).unwrap();
+        assert!(tag < layout);
+        assert!(
+            !changes
+                .iter()
+                .any(|p| matches!(p, C::OpenScreen(_) | C::ContainerClose(_)))
+        );
+        packets.push(changes.into_iter().nth(layout).unwrap());
+        for slot in [0, 1] {
+            game.lan_guest_packet(
+                1,
+                S::ContainerClick(play::ContainerClick {
+                    container: window,
+                    state,
+                    slot,
+                    button: 0,
+                    input: 0,
+                    changed: Vec::new(),
+                    carried: None,
+                }),
+            );
+        }
+        let Some(BlockEntity::Mod(machine)) = game.world.block_entities.get(&MACHINE_POS) else {
+            panic!("missing machine");
+        };
+        assert_eq!(machine.items, [None, carried.clone()]);
+    });
+    with_game_role(root, ExecutionRole::Client, |game| {
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "LiveMenuTest").unwrap();
+        let remote = game.remote.as_mut().unwrap();
+        Arc::make_mut(&mut remote.registries).menu_extra_revision = 1;
+        remote.level_load.finish();
+        place_machine(game, MACHINE, 2);
+        assert_eq!(
+            checked_player.unwrap().set_menu_slots(game, vec![]),
+            Err(mod_api::MenuSlotsRefusal::Client)
+        );
+        let layout = packets.pop().unwrap();
+        apply(game, packets);
+        let window = game.remote_menu().0;
+        assert_eq!(game.slot_count(), 43);
+        assert_eq!(game.slot_position(500), (152.0, 20.0));
+        assert_eq!(game.slot_position(504), (132.0, 74.0));
+        assert_eq!(game.open_inventory_slot_index(MENU, 504), Some(42));
+        assert_eq!(
+            game.offhand.as_ref().unwrap().item.as_ref(),
+            "minecraft:shield"
+        );
+
+        game.carried.clone_from(&carried);
+        game.cursor = (19.0, 22.0);
+        game.inv_drag = Some((0, vec![300]));
+        let revision = game.shown_native_screen().unwrap().layout_revision;
+        game.handle_packet(layout).unwrap();
+        assert_ne!(
+            game.shown_native_screen().unwrap().layout_revision,
+            revision
+        );
+        assert_eq!(game.native_screen_slots(), Some(vec![301]));
+        assert_eq!(game.slot_position(301), (64.0, 62.0));
+        let geometry = game.container_layout(&HudBatch::scratch([640, 480]));
+        assert!(!geometry.slots.iter().any(|(slot, _)| *slot == 300));
+        assert_eq!(game.remote_menu().0, window);
+        assert_eq!(game.carried, carried);
+        assert_eq!(game.cursor, (19.0, 22.0));
+        assert!(game.inv_drag.is_none());
     });
 }

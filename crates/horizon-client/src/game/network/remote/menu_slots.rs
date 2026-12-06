@@ -92,6 +92,33 @@ impl Game<'_> {
             }
         }
     }
+    /// Map an open menu's wire slot, including equipment declared by its screen.
+    pub(in crate::game) fn open_inventory_screen_slot(
+        &self,
+        menu: &str,
+        slot: i32,
+    ) -> Option<usize> {
+        Self::inventory_screen_slot(menu, slot).or_else(|| {
+            let start = horizon_client::containers::mod_menu_type(menu)?.slots + 36;
+            let offset = usize::try_from(slot).ok()?.checked_sub(start)?;
+            self.native_equipment_screen_slots().nth(offset)
+        })
+    }
+
+    /// Map a game slot back to the open menu's wire index.
+    pub(in crate::game) fn open_inventory_slot_index(
+        &self,
+        menu: &str,
+        slot: usize,
+    ) -> Option<usize> {
+        Self::menu_slot_index(menu, slot).or_else(|| {
+            let start = horizon_client::containers::mod_menu_type(menu)?.slots + 36;
+            self.native_equipment_screen_slots()
+                .position(|id| id == slot)
+                .map(|offset| start + offset)
+        })
+    }
+
     /// Find a game slot in the menu's complete, contiguous slot mapping.
     pub(super) fn menu_slot_index_body(menu: &str, internal: usize) -> Option<usize> {
         (0..)
@@ -135,7 +162,7 @@ impl Game<'_> {
         if container != 0 && menu == "inventory" {
             return;
         }
-        let Some(internal) = Self::inventory_screen_slot(&menu, slot) else {
+        let Some(internal) = self.open_inventory_screen_slot(&menu, slot) else {
             return;
         };
         if internal == 200 {

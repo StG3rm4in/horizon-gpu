@@ -76,6 +76,7 @@ fn entering_inventory_requests_catalogue_for_preinstalled_bound_screen() {
             game.container = Some((i32::MIN, 0, 0));
             game.mod_screen = Some(OpenNativeScreen {
                 layout_revision: 4,
+                placement_nonce: 4,
                 key: (i32::MIN, 0, 0),
                 window: 1,
                 block: Some("bound:block".into()),
@@ -141,6 +142,7 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
             game.container = Some((i32::MIN, 0, 0));
             game.mod_screen = Some(OpenNativeScreen {
                 layout_revision: 0,
+                placement_nonce: 0,
                 key: (i32::MIN, 0, 0),
                 window: 1,
                 block: Some("minecraft:stone".into()),
@@ -155,6 +157,8 @@ fn authoritative_custom_book_rebuilds_cached_geometry_without_observe_screen() {
                     own_labels: false,
                     own_background: false,
                     recipe_book: Some(key.clone()),
+                    armor_slots: None,
+                    offhand_slot: None,
                     recipe_book_toggle: None,
                 },
             });

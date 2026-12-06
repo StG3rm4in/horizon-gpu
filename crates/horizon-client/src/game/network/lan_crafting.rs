@@ -444,7 +444,7 @@ impl Game<'_> {
         let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return false;
         };
-        let Some((pos, mod_type, hidden, menu_id)) = host.hub.guests[gi]
+        let Some((pos, mod_type, hidden, menu_id, equipment)) = host.hub.guests[gi]
             .menu
             .as_ref()
             .filter(|m| p.container != 0 && m.window == p.container)
@@ -454,6 +454,7 @@ impl Game<'_> {
                     m.mod_type,
                     m.hidden.clone(),
                     host.hub.registry_name("minecraft:menu", m.kind)?.to_owned(),
+                    m.equipment,
                 )),
                 _ => None,
             })
@@ -513,11 +514,12 @@ impl Game<'_> {
             .machine
             .take()
             .filter(|(window, m)| *window == p.container && m.kind() == kind)
-            .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
+            .map_or_else(
+                || Box::new(Menu::with_equipment(kind, equipment)),
+                |(_, m)| m,
+            );
         menu.set_registry_id(Some(&menu_id));
-        for &slot in &hidden {
-            menu.hide_slot(slot);
-        }
+        menu.set_hidden_slots(&hidden);
         // A crafting grid's result is what the guest was shown, the mods' say
         // included, while the grid is as it was then.
         let shown = Self::lan_mod_craft_shown(self.lan.as_ref().unwrap(), gi, &items);
@@ -1252,6 +1254,9 @@ impl Game<'_> {
         let host = self.lan.as_mut()?;
         let conn = host.hub.guests[gi].conn;
         let kind = Kind::Mod(t);
+        let opened = host.hub.guests[gi].menu.as_ref()?;
+        let equipment = opened.equipment;
+        let hidden = opened.hidden.clone();
         let mut menu = host
             .menus
             .entry(conn)
@@ -1260,7 +1265,11 @@ impl Game<'_> {
             .machine
             .take()
             .filter(|(window, m)| *window == container && m.kind() == kind)
-            .map_or_else(|| Box::new(Menu::new(kind)), |(_, m)| m);
+            .map_or_else(
+                || Box::new(Menu::with_equipment(kind, equipment)),
+                |(_, m)| m,
+            );
+        menu.set_hidden_slots(&hidden);
         let shown = Self::lan_mod_craft_shown(self.lan.as_ref()?, gi, &items);
         let sources = self.lan_recipe_sources(gi, t, pos);
         menu.sources = sources.iter().map(|(_, items)| items.clone()).collect();
@@ -1493,12 +1502,16 @@ impl Game<'_> {
             .iter()
             .filter_map(|(c, p)| p.crafting.table.as_ref().map(|t| (*c, t.0, t.3)))
             .filter(|&(c, window, pos)| {
-                host.hub.guests.iter().find(|g| g.conn == c).is_some_and(|g| {
-                    host.hub.here(g)
-                        && !self
-                            .portable_station_valid(g, window)
-                            .unwrap_or_else(|| self.lan_table_valid(g, pos))
-                })
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.conn == c)
+                    .is_some_and(|g| {
+                        host.hub.here(g)
+                            && !self
+                                .portable_station_valid(g, window)
+                                .unwrap_or_else(|| self.lan_table_valid(g, pos))
+                    })
             })
             .map(|(c, window, _)| (c, window))
             .collect();
@@ -2151,6 +2164,8 @@ mod recipe_check_tests {
                 mod_type: Some(station),
                 craft: None,
                 links: Vec::new(),
+                equipment: Default::default(),
+                pending_slot_layout: None,
                 asks_still_valid: false,
             });
             game.lan.as_mut().unwrap().hub.guests.push(guest);

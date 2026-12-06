@@ -23,7 +23,7 @@ impl Game<'_> {
     ) -> bool {
         self.shown_native_screen().is_some_and(|screen| {
             screen.window == window
-                && screen.layout_revision == nonce
+                && screen.placement_nonce == nonce
                 && screen
                     .screen
                     .recipe_book
@@ -61,7 +61,7 @@ impl Game<'_> {
         mod_api::RecipeBookLayout::registered(menu)?;
         Some(horizon_client::recipe_book::placement_sync::Window {
             window: screen.window,
-            nonce: screen.layout_revision,
+            nonce: screen.placement_nonce,
             menu: menu.to_owned().try_into().ok()?,
             book: screen
                 .screen

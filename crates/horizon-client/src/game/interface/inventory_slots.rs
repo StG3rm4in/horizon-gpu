@@ -206,6 +206,7 @@ impl Game<'_> {
                 inventory_x + ((i - 9) % 9) as f32 * 18.0,
                 84.0 + shift + ((i - 9) / 9) as f32 * 18.0,
             ),
+            500..=504 if let Some(pos) = self.native_equipment_position(i) => pos,
             500..504 => (8.0, 8.0 + (i - 500) as f32 * 18.0),
             // InventoryMenu: the shield slot.
             504 => (77.0, 62.0),
@@ -635,7 +636,7 @@ impl Game<'_> {
         }
         let inventory = 36;
         if let Some(shown) = self.native_screen_slot_count() {
-            return inventory + shown;
+            return inventory + shown + self.native_menu_equipment().count();
         }
         let container = match self.container_kind() {
             Some(BlockEntity::Chest(_)) => self.open_container_size(),
@@ -694,6 +695,7 @@ impl Game<'_> {
         let mut v: Vec<usize> = (0..36).collect();
         if let Some(shown) = self.native_screen_slots() {
             v.extend(shown);
+            v.extend(self.native_equipment_screen_slots());
             return v;
         }
         match self.container_kind() {

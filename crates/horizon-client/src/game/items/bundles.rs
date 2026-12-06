@@ -74,7 +74,7 @@ impl Game<'_> {
         }
         if self.remote.is_some() {
             let (_, menu) = self.remote_menu();
-            if let Some(menu_slot) = Self::menu_slot_index(&menu, slot) {
+            if let Some(menu_slot) = self.open_inventory_slot_index(&menu, slot) {
                 self.send(S::SelectBundleItem(play::SelectBundleItem {
                     slot: menu_slot as i32,
                     index,

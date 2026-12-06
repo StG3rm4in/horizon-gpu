@@ -76,6 +76,10 @@ pub struct Menu {
     /// Container slots the menu does not have: a mod's screen hides them, so
     /// no click or quick move reaches them (`Slot` positions are the screen's).
     pub hidden: Vec<usize>,
+    /// Player equipment appended after this menu's hotbar.
+    pub equipment: crate::menu::EquipmentSlots,
+    /// The latest live layout, sent after the matching level's block changes.
+    pub pending_slot_layout: Option<Vec<u8>>,
     /// A content mod's menu type: its data slot count. Its clicks run on the
     /// vanilla menu engine (`menu::Kind::Mod`), not here.
     pub mod_type: Option<&'static crate::containers::ModMenuType>,
@@ -120,6 +124,21 @@ pub fn asks_still_valid(mod_type: Option<&crate::containers::ModMenuType>, menu:
 }
 
 impl Menu {
+    /// Count of container, inventory and appended equipment slots.
+    pub fn slot_count(&self) -> usize {
+        self.size + 36 + self.equipment.count()
+    }
+
+    /// The backing inventory index for a menu slot after the container.
+    pub fn player_index(&self, slot: usize) -> Option<usize> {
+        let offset = slot.checked_sub(self.size)?;
+        if offset < 36 {
+            Some(player_slot(offset))
+        } else {
+            self.equipment.player_index(offset - 36)
+        }
+    }
+
     /// `AbstractContainerMenu.stillValid` of this menu for the guest: its
     /// slots' own answer (`Slots::still_valid`), which the parts on its mod
     /// menu type may change (`menu_still_valid`). Vanilla menu types, menus
@@ -2028,6 +2047,8 @@ pub(crate) mod tests {
             registry_id: "test:station".into(),
             craft: None,
             links: Vec::new(),
+            equipment: Default::default(),
+            pending_slot_layout: None,
             asks_still_valid: false,
         });
         // Nothing made yet: nothing shown.
@@ -2152,6 +2173,8 @@ pub(crate) mod tests {
             mod_type: Some(t),
             craft: None,
             links: Vec::new(),
+            equipment: Default::default(),
+            pending_slot_layout: None,
             asks_still_valid: false,
         });
         // Nothing linked yet: the linked slots are empty and all left out.
