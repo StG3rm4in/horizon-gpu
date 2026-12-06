@@ -195,6 +195,7 @@ impl Game<'_> {
         }
         let ctx = EffectContext {
             tool: Some(&stack.item),
+            tool_stack: Some(stack),
             items: Some(world_items!(self)),
             ..Default::default()
         };
@@ -1114,7 +1115,7 @@ impl Game<'_> {
     /// Bow enchantments at release: (extra base damage, infinity keeps the arrow).
     /// `ammo` is the item being fired: `Enchantment.itemContext` hands it to the
     /// `ammo_use` conditions as the tool, so Infinity only frees plain arrows.
-    pub(super) fn bow_enchantments(&mut self, ammo: &str) -> (f64, bool) {
+    pub(super) fn bow_enchantments(&mut self, ammo: &ItemStack) -> (f64, bool) {
         let Some(bow) = self.held().cloned() else {
             return (0.0, false);
         };
@@ -1122,7 +1123,8 @@ impl Game<'_> {
         // Damage is evaluated at impact, with the real victim (AbstractArrow.onHitEntity).
         let power = 0.0;
         let ammo_ctx = EffectContext {
-            tool: Some(ammo),
+            tool: Some(&ammo.item),
+            tool_stack: Some(ammo),
             items: Some(world_items!(self)),
             ..Default::default()
         };
@@ -1663,6 +1665,7 @@ fn repair_from_xp(
 ) -> u32 {
     let ctx = EffectContext {
         tool: Some(&stack.item),
+        tool_stack: Some(stack),
         items,
         ..Default::default()
     };

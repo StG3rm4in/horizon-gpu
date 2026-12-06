@@ -4593,13 +4593,33 @@ impl LootData {
                 return false;
             }
         }
-        true
+        crate::item_sub_predicates::matches_loot(&p["predicates"], stack)
     }
 }
 
 #[cfg(test)]
 mod custom_data_predicate_tests {
     use super::*;
+
+    #[test]
+    fn loot_item_predicates_require_a_claim_for_mod_keys() {
+        let root = std::env::temp_dir().join(format!("loot-mod-item-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let data = LootData::load(
+            &root,
+            &PackOverlay::NONE,
+            &crate::item_defaults::read(&root).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let stack = LootStack::new("minecraft:stick");
+        let vanilla = serde_json::json!({"predicates": {"minecraft:unknown": {}}});
+        let unclaimed = serde_json::json!({"predicates": {"test:unclaimed": {}}});
+        assert!(data.item_matches(&vanilla, &stack));
+        assert!(!data.item_matches(&unclaimed, &stack));
+    }
 
     const PATTERNS: [(&str, &str); 10] = [
         ("white", r#""{h:1b}""#),

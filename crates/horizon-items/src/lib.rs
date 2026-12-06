@@ -20,6 +20,7 @@ pub mod flowers;
 pub mod item_abilities;
 pub mod item_data;
 pub mod item_nbt;
+pub mod item_sub_predicates;
 pub mod items;
 pub mod kinetic_weapon;
 #[cfg(test)]

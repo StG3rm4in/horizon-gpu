@@ -465,6 +465,7 @@ pub(super) fn item_view(s: &ItemStack) -> ItemView {
         potion: s.potion().map(str::to_owned),
         custom_name: s.custom_name().is_some(),
         custom_data: None,
+        stack: mod_api::__private::listened(mod_api::HookId::ItemSubPredicate).then(|| s.clone()),
     }
 }
 impl Game<'_> {
@@ -1585,7 +1586,8 @@ impl Game<'_> {
                 candidates.clear();
                 for (pos, &(ai, ci)) in list.iter().enumerate() {
                     let a = &tree.list[ai];
-                    if self.adv.progress.done(a) || self.adv.progress.has(&a.id, &a.criteria[ci].name)
+                    if self.adv.progress.done(a)
+                        || self.adv.progress.has(&a.id, &a.criteria[ci].name)
                     {
                         continue;
                     }
@@ -2415,8 +2417,7 @@ impl Game<'_> {
     /// `Entity.startRiding`'s `sendEventAndTriggers`: `START_RIDING_TRIGGER`
     /// for every `ServerPlayer` in `entityToRide.getIndirectPassengersStream()`.
     pub(super) fn trigger_started_riding(&mut self, vehicle: u32) {
-        let mounts: Vec<(u32, Option<u32>)> =
-            self.mobs.iter().map(|m| (m.id, m.mount)).collect();
+        let mounts: Vec<(u32, Option<u32>)> = self.mobs.iter().map(|m| (m.id, m.mount)).collect();
         let aboard = super::boarding::passenger_vehicles(vehicle, &mounts);
         self.for_each_player(|g| {
             if g.riding.is_some_and(|v| aboard.contains(&v)) {
@@ -2924,6 +2925,48 @@ pub(super) fn text_of(v: &Value) -> Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claimed_item_sub_predicate_reads_json_and_stack() {
+        use mod_api::{Hooks, ItemSubPredicateEvent, ModEntry};
+
+        struct Test;
+        #[mod_api::__subscriptions]
+        impl Hooks for Test {
+            fn item_sub_predicate(&self, event: &mut ItemSubPredicateEvent<'_>) -> Option<bool> {
+                if event.key != "test:tool_stack" {
+                    return None;
+                }
+                Some(
+                    mod_api::__private::item_key_id(event.stack.item()) == Some("minecraft:stick")
+                        && event.value["count"].as_u64() == Some(u64::from(event.stack.count()))
+                        && event.stack.components().is_some(),
+                )
+            }
+        }
+
+        crate::entry::install_client_hooks();
+        mod_platform::testing::with_mods(
+            vec![ModEntry::new("test", Box::new(Test))].into(),
+            || {
+                crate::game::api_values::prepare_stack_boundary_tests();
+                let mut stack = ItemStack::new("minecraft:stick", 2);
+                let predicates = serde_json::json!({"test:tool_stack": {"count": 2}});
+                let matches = |stack: &ItemStack| {
+                    let view = item_view(stack);
+                    horizon_items::item_sub_predicates::matches(&predicates, view.stack.as_ref())
+                };
+                assert!(!matches(&stack));
+                stack.data_mut().set_loot_component(
+                    "minecraft:repair_cost",
+                    &Some(horizon_core::nbt::Tag::Int(5)),
+                );
+                assert!(matches(&stack));
+                stack.count = 1;
+                assert!(!matches(&stack));
+            },
+        );
+    }
 
     #[test]
     #[ignore = "daily"]

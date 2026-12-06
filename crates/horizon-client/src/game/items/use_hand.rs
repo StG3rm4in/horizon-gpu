@@ -834,7 +834,7 @@ impl Game<'_> {
         // BowItem.shootProjectile: shootFromRotation(power * 3, inaccuracy 1).
         let p = Vec3::new(eye[0], eye[1] - 0.1, eye[2]);
         let ammo = ammo.stack;
-        let (power_bonus, infinity) = self.bow_enchantments(&ammo.item);
+        let (power_bonus, infinity) = self.bow_enchantments(&ammo);
         let effect = dispenser::tipped_effect(&ammo).or_else(|| {
             (&*ammo.item == "minecraft:spectral_arrow").then_some(("minecraft:glowing", 200))
         });
@@ -968,6 +968,7 @@ impl Game<'_> {
     fn bow_pierce(&mut self, weapon: &ItemStack, ammo: &ItemStack) -> u8 {
         let ctx = horizon_client::enchant::EffectContext {
             tool: Some(&ammo.item),
+            tool_stack: Some(ammo),
             items: Some(world_items!(self)),
             ..Default::default()
         };

@@ -830,7 +830,11 @@ impl Trades {
                         "minecraft:dyed_color",
                         data.is_some_and(|d| d.dyed_color.is_some()),
                     )
-                    && needs("minecraft:map_id", data.is_some_and(|d| d.map_id.is_some()));
+                    && needs("minecraft:map_id", data.is_some_and(|d| d.map_id.is_some()))
+                    && horizon_items::item_sub_predicates::matches(
+                        &filter["predicates"],
+                        Some(&stack),
+                    );
                 if ok {
                     Some((stack, 0))
                 } else if m["on_fail"]["type"] == "minecraft:discard" {

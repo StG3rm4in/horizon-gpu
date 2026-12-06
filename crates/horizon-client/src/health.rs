@@ -1551,6 +1551,7 @@ impl<'a> ArmorWorld for Environment<'a> {
             // matches nothing and never reads the item tables.
             items: None,
             tool: None,
+            tool_stack: None,
             damage_type: Some(&self.source.definition().name),
             is_direct: weapon.is_direct,
             this: Some("minecraft:player"),

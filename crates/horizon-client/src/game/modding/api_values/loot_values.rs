@@ -7,6 +7,34 @@ use horizon_world::loot as engine;
 #[cfg(test)]
 use mod_api::world::snapshots as api;
 
+pub(crate) fn test_item_sub_predicate(
+    key: &str,
+    value: &serde_json::Value,
+    stack: &horizon_items::items::ItemStack,
+) -> Option<bool> {
+    if !mod_api::__private::listened(mod_api::HookId::ItemSubPredicate) {
+        return None;
+    }
+    let stack = stack.try_into_api().ok()?;
+    let mut answer = None;
+    mod_api::loot_callbacks::native_item_sub_predicate(key, value, &stack, &mut answer);
+    answer
+}
+
+pub(crate) fn test_loot_sub_predicate(
+    key: &str,
+    value: &serde_json::Value,
+    stack: &engine::LootStack,
+) -> Option<bool> {
+    if !mod_api::__private::listened(mod_api::HookId::ItemSubPredicate) {
+        return None;
+    }
+    let stack = queried_stack(stack).ok()?;
+    let mut answer = None;
+    mod_api::loot_callbacks::native_item_sub_predicate(key, value, &stack, &mut answer);
+    answer
+}
+
 pub(crate) fn dispatch_loot_function(
     kind: &str,
     data: &serde_json::Value,

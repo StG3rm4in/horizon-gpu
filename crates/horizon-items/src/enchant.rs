@@ -1097,18 +1097,19 @@ impl Enchantments {
                 .any(|t| self.condition(t, level, ctx, random)),
             "minecraft:match_tool" => {
                 let Some(tool) = ctx.tool else { return false };
-                let items = &c["predicate"]["items"];
-                if items.is_null() {
-                    return true;
-                }
-                string_list(items)
-                    .iter()
-                    .any(|s| match s.strip_prefix('#') {
-                        Some(tag) => ctx.items.is_some_and(|i| {
-                            i.item_tags.get(tag).is_some_and(|t| t.contains(tool))
-                        }),
-                        None => s == tool,
-                    })
+                let predicate = &c["predicate"];
+                let items = &predicate["items"];
+                let items_ok = items.is_null()
+                    || string_list(items)
+                        .iter()
+                        .any(|s| match s.strip_prefix('#') {
+                            Some(tag) => ctx.items.is_some_and(|i| {
+                                i.item_tags.get(tag).is_some_and(|t| t.contains(tool))
+                            }),
+                            None => s == tool,
+                        });
+                items_ok
+                    && crate::item_sub_predicates::matches(&predicate["predicates"], ctx.tool_stack)
             }
             "minecraft:damage_source_properties" => {
                 let p = &c["predicate"];
@@ -1165,6 +1166,8 @@ pub struct EffectContext<'a> {
     pub items: Option<&'a Items>,
     /// The tool for `match_tool` (the enchanted item, or the ammo for ammo_use).
     pub tool: Option<&'a str>,
+    /// The same tool's full stack, for native sub-predicates.
+    pub tool_stack: Option<&'a ItemStack>,
     /// Damage type id (e.g. `minecraft:fall`).
     pub damage_type: Option<&'a str>,
     pub is_direct: bool,

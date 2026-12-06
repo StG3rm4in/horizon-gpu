@@ -2329,7 +2329,10 @@ impl<R: RandomSource> LootContext<'_, R> {
                             self.held.and_then(ItemStack::custom_data),
                         )
                     });
-                items_ok && enchants_ok && custom_ok
+                items_ok
+                    && enchants_ok
+                    && custom_ok
+                    && crate::item_sub_predicates::matches(&c["predicate"]["predicates"], self.held)
             }
             "minecraft:killed_by_player" => self.killed_by_player,
             "minecraft:random_chance_with_enchanted_bonus" => {

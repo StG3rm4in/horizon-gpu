@@ -721,6 +721,8 @@ pub struct ItemView {
     /// Typed snapshot for supported mob equipment views. `None` leaves this
     /// family unprojected and unsupported; an empty compound is actual absence.
     pub custom_data: Option<horizon_core::nbt::Tag>,
+    /// Full stack snapshot when a native item sub-predicate listener is present.
+    pub stack: Option<crate::items::ItemStack>,
 }
 /// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
 #[derive(Clone, Copy, Debug)]
@@ -958,7 +960,7 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
             return false;
         }
     }
-    true
+    horizon_items::item_sub_predicates::matches(preds, it.stack.as_ref())
 }
 /// `LockCode.canUnlock`: a spectator opens any container; otherwise the
 /// player's main hand must match the lock's `ItemPredicate`. An empty hand

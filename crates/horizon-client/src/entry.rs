@@ -267,6 +267,12 @@ pub fn start<G>(
 }
 
 pub(crate) fn install_client_hooks() {
+    horizon_items::item_sub_predicates::install(
+        game::api_values::loot_values::test_item_sub_predicate,
+    );
+    horizon_world::item_sub_predicates::install_loot_test(
+        game::api_values::loot_values::test_loot_sub_predicate,
+    );
     game::api_values::install_stack_hooks();
     if !crate::native_client_hooks::install(crate::native_client_hooks::NativeClientHooks {
         menu_still_valid: game::api_values::menu_still_valid,

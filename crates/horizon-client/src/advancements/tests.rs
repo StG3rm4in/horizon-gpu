@@ -325,6 +325,25 @@ fn a_lock_takes_its_item_and_any_spectator() {
     let none = serde_json::json!({});
     assert!(can_unlock(&none, false, None, &Flat));
 }
+
+#[test]
+fn unclaimed_item_sub_predicate_fails_closed() {
+    let predicate = json!({"predicates": {"test:unclaimed": {"required": true}}});
+    for id in ["minecraft:stick", "minecraft:iron_sword"] {
+        let stack = ItemView {
+            id: id.into(),
+            count: 1,
+            ..Default::default()
+        };
+        assert!(!item(&predicate, &stack, &Flat));
+        assert!(item(
+            &json!({"predicates": {"minecraft:unknown": {}}}),
+            &stack,
+            &Flat,
+        ));
+    }
+}
+
 /// `ItemPredicate`'s `components` and `predicates` are keyed by registry
 /// ids, so a key without a namespace is a `minecraft:` one. An unread key
 /// used to be skipped, which let every stack pass.
