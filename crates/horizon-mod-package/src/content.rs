@@ -15,6 +15,7 @@ pub use horizon_core::arm_pose::ArmPose;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Metadata,
     io::Read,
     path::{Path, PathBuf},
 };
@@ -1032,7 +1033,11 @@ impl Content {
         declared: &[String],
     ) -> Result<Content, String> {
         let (source, sized) = if path.is_dir() {
-            (Source::Dir(path.to_owned()), folder_files(path)?)
+            let files = folder_files(path)?
+                .into_iter()
+                .map(|file| (file.name, file.metadata.len()))
+                .collect::<Vec<_>>();
+            (Source::Dir(path.to_owned()), files)
         } else {
             #[cfg(target_arch = "wasm32")]
             return Err("archive I/O is unavailable on wasm32".into());
@@ -1953,9 +1958,14 @@ fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
     zip::ZipArchive::new(file).map_err(|e| e.to_string())
 }
 
-/// Files under `dir`, relative to `root` with `/` separators. Symbolic links
-/// are not followed: a mod folder holds its own files.
-pub(crate) fn folder_files(root: &Path) -> Result<Vec<(String, u64)>, String> {
+pub(crate) struct LooseFile {
+    pub name: String,
+    pub metadata: Metadata,
+}
+
+/// Files under `assets/` and `data/`, relative to `root` with `/` separators.
+/// Symbolic links are refused.
+pub(crate) fn folder_files(root: &Path) -> Result<Vec<LooseFile>, String> {
     let mut out = Vec::new();
     for top in ["assets", "data"] {
         walk(root, &root.join(top), &mut out)?;
@@ -1963,7 +1973,7 @@ pub(crate) fn folder_files(root: &Path) -> Result<Vec<(String, u64)>, String> {
     Ok(out)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<(), String> {
+fn walk(root: &Path, dir: &Path, out: &mut Vec<LooseFile>) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if !m.is_dir() => {
             return Err(format!(
@@ -1977,15 +1987,20 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> Result<(), Str
     }
     let read = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for entry in read {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        // Windows provides no-follow metadata as part of the directory listing.
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
         if meta.is_dir() {
             walk(root, &path, out)?;
         } else if meta.is_file() {
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
             let parts: Option<Vec<&str>> = rel.iter().map(|p| p.to_str()).collect();
             let name = parts.ok_or_else(|| format!("{} is not UTF-8", rel.display()))?;
-            out.push((name.join("/"), meta.len()));
+            out.push(LooseFile {
+                name: name.join("/"),
+                metadata: meta,
+            });
         } else {
             return Err(format!(
                 "{}: unsupported file type in a content mod",

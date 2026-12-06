@@ -19,8 +19,9 @@ toml = "1.1.6"
 log = "0.4"
 png = "0.18"
 wasmparser = "0.261"
-# `[wasm]` and `[[jar]]` hashes (SHA-512), and the registry index's SHA-256.
+# `[wasm]` and `[[jar]]` hashes (SHA-512), registry indexes and payload receipts (SHA-256).
 sha2 = "0.10"
+tempfile = "3.27.0"
 # The registry index's minisign signatures (feature `index`; no dependencies of its own).
 minisign-verify = { version = "0.3", optional = true }
 # A shader pack's check (kind `shader`): the one the game runs before it loads a pack.
@@ -65,7 +66,6 @@ index = ["dep:minisign-verify", "dep:horizon-shader-api"]
 [dev-dependencies]
 horizon-mod-api = { path = "../horizon-mod-api" }
 wat = "1"
-tempfile = "3.27.0"
 
 [lints]
 workspace = true

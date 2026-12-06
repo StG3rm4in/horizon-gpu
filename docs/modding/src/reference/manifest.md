@@ -33,6 +33,13 @@ my_mod.hmod
 - Inconsistent code declarations and files refuse the package. `mod.wasm` anywhere else, undeclared, or
   declared but missing, refuses it; so does any other executable file.
 
+For loose packages, the launcher and game share executable-header receipts in the game home's
+`.horizon-cache/package-headers/`. Each mod ID keeps one receipt for the sorted relative paths,
+sizes and last-write times of its `assets/` and `data/` files under the current header rules.
+A matching receipt lets the reader skip opening those files for the header check. A missing,
+unreadable or invalid receipt triggers the full scan. File type, extension and Unix execute
+bits are checked on every read, along with all other package validation.
+
 There is no mod-id directory level inside the archive. `horizon-mod.toml` is the only manifest and the only
 source of the mod's id and version; Cargo's package name and version are not mod identity. IDs are plain
 `[a-z0-9_]{1,64}` names, also used as resource namespaces. The launcher writes `horizon-mixin.toml` in its

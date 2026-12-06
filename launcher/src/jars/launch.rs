@@ -9,6 +9,7 @@ use horizon_platform::mod_package::{
     mod_list::ModList,
     packages,
     selection::{self, LaunchArguments},
+    Package, PayloadReceipts,
 };
 use std::{fmt, io, path::PathBuf, process::Command};
 
@@ -71,12 +72,15 @@ pub fn prepare_launch(
     .map_err(command_error)?;
     let executable =
         std::fs::canonicalize(cwd.join(command.get_program())).map_err(command_error)?;
-    let native = packages::adjacent_manifests(&executable).map_err(LaunchError::Packages)?;
+    let receipts = PayloadReceipts::in_home(&args.context.home);
+    let native = packages::adjacent_manifests_with_receipts(&executable, Some(&receipts))
+        .map_err(LaunchError::Packages)?;
     let state = ModList::load(&args.context.game_dir);
-    let content: Vec<_> = selection::content_packages(
+    let content: Vec<_> = selection::content_packages_read(
         &args.context.game_dir,
         &state.enabled,
         &args.context.dev_mods,
+        |path| Package::read_with_receipts(path, Some(&receipts)).ok(),
     )
     .collect();
     let jars = collect_jar_requirements(

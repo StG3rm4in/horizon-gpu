@@ -12,6 +12,7 @@ pub use jar::{
 };
 pub use wasm::{MAX_WASM, Wasm, WasmError, sha512_of};
 
+use crate::{PayloadReceipts, content::LooseFile};
 use mod_surface::uses::USES_FILE;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -857,12 +858,21 @@ impl Package {
 
     /// Read a flat `.hmod` or project folder, without executing native code.
     pub fn read(path: &Path) -> Result<Self, String> {
+        Self::read_with_receipts(path, PayloadReceipts::process())
+    }
+
+    /// Read a package with an explicit loose-payload receipt store, or scan every header with `None`.
+    pub fn read_with_receipts(
+        path: &Path,
+        receipts: Option<&PayloadReceipts>,
+    ) -> Result<Self, String> {
         let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let mut icon = None;
         let mut has_cargo = false;
         let mut has_source = false;
         let has_wasm;
-        let toml = if metadata.is_dir() {
+        let mut pending_receipt = None;
+        let mut package = if metadata.is_dir() {
             for old in LEGACY_PATHS {
                 if std::fs::symlink_metadata(path.join(old)).is_ok() {
                     return Err(format!("{old}: unsupported package path"));
@@ -898,19 +908,37 @@ impl Package {
             }
             check_folder_file(path, MANIFEST)?;
             has_wasm = std::fs::symlink_metadata(path.join(WASM)).is_ok();
-            for (name, _) in crate::content::folder_files(path)? {
-                check_folder_file(path, &name)?;
+            let files = crate::content::folder_files(path)?;
+            let read_manifest = || {
+                let mut text = String::new();
+                std::fs::File::open(path.join(MANIFEST))
+                    .map_err(|e| format!("{MANIFEST}: {e}"))?
+                    .take(MAX_MANIFEST + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|e| format!("{MANIFEST}: {e}"))?;
+                if text.len() as u64 > MAX_MANIFEST {
+                    return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+                }
+                Self::from_parts(&text, icon, has_cargo, has_source, has_wasm)
+            };
+            if let Some(store) = receipts {
+                // Use the validated ID to locate the receipt. Report payload errors first,
+                // as on an uncached read.
+                let package = read_manifest();
+                let receipt = package
+                    .as_ref()
+                    .ok()
+                    .and_then(|package| store.for_inventory(&package.manifest.id, &files));
+                let cached = receipt.as_ref().is_some_and(|receipt| receipt.matches());
+                check_folder_payload(path, &files, cached)?;
+                if !cached {
+                    pending_receipt = receipt;
+                }
+                package?
+            } else {
+                check_folder_payload(path, &files, false)?;
+                read_manifest()?
             }
-            let mut text = String::new();
-            std::fs::File::open(path.join(MANIFEST))
-                .map_err(|e| format!("{MANIFEST}: {e}"))?
-                .take(MAX_MANIFEST + 1)
-                .read_to_string(&mut text)
-                .map_err(|e| format!("{MANIFEST}: {e}"))?;
-            if text.len() as u64 > MAX_MANIFEST {
-                return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
-            }
-            text
         } else {
             if !metadata.is_file() {
                 return Err(format!(
@@ -925,7 +953,6 @@ impl Package {
                 return Self::read_stream(std::fs::File::open(path).map_err(|e| e.to_string())?);
             }
         };
-        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
         match std::fs::File::open(path.join(crate::layouts::FILE)) {
             Ok(file) => {
                 check_folder_file(path, crate::layouts::FILE)?;
@@ -937,6 +964,9 @@ impl Package {
         if let Some(wasm) = &package.manifest.wasm {
             let bytes = std::fs::read(path.join(WASM)).map_err(|e| format!("{WASM}: {e}"))?;
             wasm.check(&bytes).map_err(|e| e.to_string())?;
+        }
+        if let Some(receipt) = pending_receipt {
+            receipt.record();
         }
         Ok(package)
     }
@@ -1365,6 +1395,11 @@ pub(crate) fn check_file<R: Read>(
     mode: u32,
     open: impl FnOnce() -> std::io::Result<R>,
 ) -> Result<(), ContentFileError> {
+    check_file_metadata(name, mode)?;
+    check_file_header(name, open)
+}
+
+fn check_file_metadata(name: &str, mode: u32) -> Result<(), ContentFileError> {
     if !matches!(mode & 0o170000, 0 | 0o100000) {
         return Err(ContentFileError::UnsupportedType(name.into()));
     }
@@ -1382,6 +1417,13 @@ pub(crate) fn check_file<R: Read>(
     if executable || mode & 0o111 != 0 {
         return Err(ContentFileError::Executable(name.into()));
     }
+    Ok(())
+}
+
+fn check_file_header<R: Read>(
+    name: &str,
+    open: impl FnOnce() -> std::io::Result<R>,
+) -> Result<(), ContentFileError> {
     let error = |source| ContentFileError::Read {
         name: name.into(),
         source,
@@ -1417,7 +1459,26 @@ pub(crate) fn check_file<R: Read>(
 fn check_folder_file(root: &Path, name: &str) -> Result<(), String> {
     let path = root.join(name);
     let metadata = std::fs::symlink_metadata(&path).map_err(|e| format!("{name}: {e}"))?;
-    let mode = if metadata.is_file() {
+    check_file(name, folder_mode(&metadata), || std::fs::File::open(&path))
+        .map_err(|e| e.to_string())
+}
+
+fn check_folder_payload(root: &Path, files: &[LooseFile], cached: bool) -> Result<(), String> {
+    for file in files {
+        let name = &file.name;
+        let mode = folder_mode(&file.metadata);
+        let checked = if cached {
+            check_file_metadata(name, mode)
+        } else {
+            check_file(name, mode, || std::fs::File::open(root.join(name)))
+        };
+        checked.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn folder_mode(metadata: &std::fs::Metadata) -> u32 {
+    if metadata.is_file() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -1429,8 +1490,7 @@ fn check_folder_file(root: &Path, name: &str) -> Result<(), String> {
         }
     } else {
         0o120000
-    };
-    check_file(name, mode, || std::fs::File::open(&path)).map_err(|e| e.to_string())
+    }
 }
 
 /// The `.hmod` files and mod folders in `dir`, by name.

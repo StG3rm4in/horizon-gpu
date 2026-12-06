@@ -1,5 +1,5 @@
 //! Canonical native package files shared by data preparation and engine validation.
-use crate::{Manifest, Package, mod_list::NATIVE_DIR};
+use crate::{Manifest, Package, PayloadReceipts, mod_list::NATIVE_DIR};
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -35,19 +35,35 @@ impl std::error::Error for ReadError {}
 /// This does not read the build record or establish compiled membership or identity. An empty
 /// result is not proof of a vanilla program: the engine must validate its own embedded inventory.
 pub fn adjacent_manifests(executable: &Path) -> Result<Vec<AdjacentManifest>, ReadError> {
+    adjacent_manifests_with_receipts(executable, PayloadReceipts::process())
+}
+
+/// Read adjacent manifests using the caller's receipt store.
+pub fn adjacent_manifests_with_receipts(
+    executable: &Path,
+    receipts: Option<&PayloadReceipts>,
+) -> Result<Vec<AdjacentManifest>, ReadError> {
     crate::find(&executable.with_file_name(NATIVE_DIR))
         .into_iter()
         .filter(|path| path.is_dir())
-        .map(|path| read_native(&path))
+        .map(|path| read_native_with_receipts(&path, receipts))
         .collect()
 }
 
 /// The same package boundary for a known canonical path. The caller owns compiled-identity checks.
 pub fn read_native(path: &Path) -> Result<AdjacentManifest, ReadError> {
-    let package = Package::read(path).map_err(|reason| ReadError::Package {
-        path: path.to_owned(),
-        reason,
-    })?;
+    read_native_with_receipts(path, PayloadReceipts::process())
+}
+
+fn read_native_with_receipts(
+    path: &Path,
+    receipts: Option<&PayloadReceipts>,
+) -> Result<AdjacentManifest, ReadError> {
+    let package =
+        Package::read_with_receipts(path, receipts).map_err(|reason| ReadError::Package {
+            path: path.to_owned(),
+            reason,
+        })?;
     if !package.is_native() {
         return Err(ReadError::NotNative {
             path: path.to_owned(),

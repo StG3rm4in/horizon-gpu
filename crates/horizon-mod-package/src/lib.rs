@@ -33,6 +33,7 @@ pub mod modpack;
 #[cfg(feature = "runtime-process")]
 pub mod output;
 pub mod packages;
+mod payload_receipts;
 pub mod runtime;
 #[cfg(feature = "runtime-process")]
 pub mod runtime_leases;
@@ -47,3 +48,4 @@ pub use manifest::{Capability, Manifest, Package, find};
 pub use mod_surface;
 /// The SDK's build-pinned data files and their common header.
 pub use mod_surface::build_data;
+pub use payload_receipts::PayloadReceipts;

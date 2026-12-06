@@ -44,6 +44,7 @@ pub fn prepare() -> Startup {
     let capture = horizon_mod_package::holder::acquire(&launch);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let capture = None;
+    horizon_mod_package::PayloadReceipts::configure_process(&launch.context.home);
     Startup {
         launch,
         options,

@@ -137,10 +137,20 @@ pub(crate) fn shared(command: &Command) -> Result<Vec<Claim>, Error> {
         for relative in [".horizon-cache", "wasm-cache", "cache"] {
             stamp(&home.join(relative))?;
         }
-        use horizon_platform::mod_package::{mod_list, Package};
+        use horizon_platform::mod_package::{
+            mod_list, selection::LaunchArguments, Package, PayloadReceipts,
+        };
+        let receipts = if is_horizon(command) {
+            let game = game_snapshot(command)?;
+            LaunchArguments::for_command(game.as_ref().unwrap_or(command))
+                .ok()
+                .map(|args| PayloadReceipts::in_home(&args.context.home))
+        } else {
+            None
+        };
         for folder in [mod_list::DIR, mod_list::NATIVE_DIR] {
             for path in horizon_platform::mod_package::find(&home.join(folder)) {
-                if let Ok(package) = Package::read(&path) {
+                if let Ok(package) = Package::read_with_receipts(&path, receipts.as_ref()) {
                     if crate::browser::java::is_enabled(&home, &package.manifest.id) {
                         for jar in package.manifest.jar {
                             stamp(&jar.cache_path(&home.join("jars")))?;
