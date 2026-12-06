@@ -3390,13 +3390,16 @@ impl Game<'_> {
     /// `Some(true)` to let a full player eat; `can_eat` left `None` keeps
     /// `vanilla_can_eat`. Both sides (the client starts eating as the
     /// server does), so answer from the stack and the player alone.
+    /// `player` is the eater's UUID: on a server the player whose action this
+    /// is, on a client the local player (None when no player is known).
     pub(in crate::game) fn native_can_eat(
         &self,
         stack: Option<&ItemStack>,
+        player: Option<u128>,
         vanilla_can_eat: bool,
         can_eat: &mut Option<bool>,
     ) {
-        self.fire_can_eat(stack, vanilla_can_eat, can_eat);
+        self.fire_can_eat(stack, player, vanilla_can_eat, can_eat);
     }
     /// NeoForge's `LivingEntityUseItemEvent.Start`: `entity` starts using
     /// `stack` in `hand` (`LivingEntity.startUsingItem`), for `duration`

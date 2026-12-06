@@ -10,6 +10,8 @@ pub trait Hooks {
     /// `Some(true)` to let a full player eat; `can_eat` left `None` keeps
     /// `vanilla_can_eat`. Both sides (the client starts eating as the
     /// server does), so answer from the stack and the player alone.
+    /// `player` is the eater's UUID: on a server the player whose action this
+    /// is, on a client the local player (None when no player is known).
     #[hook(
         side = "both",
         contract = "replace",

@@ -493,8 +493,25 @@ impl Game<'_> {
                 .as_ref()
                 .is_some_and(|p| p.health.food.food < 20);
         let mut answer = None;
-        self.native_can_eat(stack, vanilla, &mut answer);
+        self.native_can_eat(stack, self.eater_uuid(), vanilla, &mut answer);
         answer.unwrap_or(vanilla)
+    }
+    /// Who eats, for the `can_eat` hook: the guest whose action this is on a
+    /// server, else the local player (the server's profile of them on a
+    /// remote client, the level's player in single player).
+    fn eater_uuid(&self) -> Option<u128> {
+        if self.lan_acting_uuid.is_some() {
+            return self.lan_acting_uuid;
+        }
+        if let Some(remote) = &self.remote {
+            return Some(remote.profile());
+        }
+        self.level.player_uuid.map(|[a, b, c, d]| {
+            (u128::from(a as u32) << 96)
+                | (u128::from(b as u32) << 64)
+                | (u128::from(c as u32) << 32)
+                | u128::from(d as u32)
+        })
     }
 }
 
