@@ -66,6 +66,8 @@ impl PlayerMotion {
             shift_key_down: false,
             local_crouching: false,
             pose: crate::pose::Pose::Standing,
+            pose_player: None,
+            pose_override: None,
             dimensions: crate::pose::Pose::Standing.dimensions(1.0),
             size_answer: None,
             scale: 1.0,

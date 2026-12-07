@@ -1682,6 +1682,142 @@ fn a_players_body_and_saddle_reach_the_players_who_see_them() {
     assert_eq!(slots, Some(vec![1, 6, 7]));
 }
 
+#[test]
+fn a_forced_guest_pose_sizes_its_body_and_reaches_tracking_clients() {
+    use crate::{
+        motion::{MotionWorld, PlayerMotion},
+        pose::Pose,
+    };
+    use horizon_core::geometry::Vec3;
+    use mod_api::{Hooks, LoopContext, PlayerPoseEvent};
+
+    struct Crawl;
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Crawl {
+        fn player_pose(&self, _: &dyn LoopContext, event: &mut PlayerPoseEvent<'_>) {
+            assert_eq!(event.player, 2);
+            assert!(!event.is_local_player);
+            assert_eq!(event.pose, mod_api::Pose::Standing);
+            *event.forced = Some(mod_api::Pose::Swimming);
+        }
+    }
+
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (mut hub, viewer_rx) = hub_with_a_guest();
+    let (mut other, _guest_rx) = hub_with_a_guest();
+    let mut guest = other.guests.remove(0);
+    (guest.conn, guest.entity_id, guest.uuid) = (2, 2, 2);
+    let at = Vec3::new(20.5, 10.0, 20.5);
+    guest.position = [at.x, at.y, at.z];
+    let mut player = PlayerMotion::new(&v.motion, at).unwrap();
+    player.pose_player = Some(guest.uuid);
+    let mut world = World::test_scene(&v.assets, &v.render, 2).unwrap();
+    let mods = vec![mod_api::ModEntry::new("crawl", Box::new(Crawl))].into();
+    mod_platform::testing::with_mods(mods, || {
+        MotionWorld {
+            player: &mut player,
+            entities: &[],
+            scene: &mut world,
+            assets: &v.assets,
+            collision_binding: &v.collision,
+            resources: &v.motion,
+            health: &v.motion.health,
+            tag_items: None,
+            loop_context: &hub.loop_context,
+            damage_hooks: &crate::health::DamageHooks::NONE,
+            block_registries: None,
+        }
+        .server_player_pose_tick()
+        .unwrap();
+    });
+    guest.motion = Some(Box::new(player));
+    assert_eq!(guest.pose(), Pose::Swimming);
+    assert_eq!(guest.bounds(), Pose::Swimming.dimensions(1.0).bounds(at));
+    assert_eq!(guest.dimensions().to_array(), [0.6, 0.6, 0.4]);
+    assert_eq!(guest.eye_height(), f64::from(0.4_f32));
+
+    hub.guests.push(guest);
+    hub.guests.update(0, |g| {
+        g.position = [19.5, 10.0, 20.5];
+        g.sent_chunks.insert((1, 1));
+    });
+    hub.entity_types.insert("minecraft:player".into(), 1);
+    let mut next_entity = 100;
+    let border = crate::worldborder::WorldBorder::default();
+    hub.track_entities(&mut TickCtx {
+        sea_level: 63,
+        world: &mut world,
+        entities: &[],
+        next_entity: &mut next_entity,
+        spawn: [0.5, 64.0, 0.5],
+        spawn_angle: [0.0; 2],
+        spawn_dimension: "minecraft:overworld",
+        difficulty: 2,
+        difficulty_locked: false,
+        clock_rate: 1.0,
+        tick_rate: 20.0,
+        tick_frozen: false,
+        tick_steps: Default::default(),
+        collision: None,
+        border: &border,
+        streaming: None,
+    });
+    assert!(hub.guests[0].tracker.is_tracking(2));
+    let mut bodies = viewer_rx.try_iter().flat_map(|out| match out {
+        crate::lan::Out::Packet(body) => vec![body],
+        crate::lan::Out::Packets(bodies) => bodies,
+        crate::lan::Out::Disconnect(_) => panic!("viewer disconnected"),
+    });
+    assert!(bodies.any(|body| {
+        let mut reader = horizon_protocol::buf::Reader::new(&body);
+        let Ok(id) = reader.varint() else {
+            return false;
+        };
+        matches!(C::decode(id, reader.rest()), Ok(C::SetEntityData(p))
+            if p.id == 2 && p.values.contains(&(6, serializer::POSE, Value::Id(Pose::Swimming.id()))))
+    }));
+}
+
+#[test]
+fn a_dying_guest_stops_sending_its_forced_pose_and_respawns_without_it() {
+    use crate::{motion::PlayerMotion, pose::Pose};
+    use horizon_core::geometry::Vec3;
+
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let (mut hub, _rx) = hub_with_a_guest();
+    hub.guests.update(0, |g| {
+        let at = Vec3::new(g.position[0], g.position[1], g.position[2]);
+        for pose in [Pose::Swimming, Pose::Crouching] {
+            let mut body = PlayerMotion::new(&v.motion, at).unwrap();
+            body.pose_override = Some(pose);
+            body.set_pose(pose).unwrap();
+            g.motion = Some(Box::new(body));
+            assert_eq!(g.own_pose(), Some(pose));
+            assert_eq!(guest_body(g).forced_pose, Some(pose));
+
+            // Health reaches zero before the guest's death flag and the next body tick.
+            g.motion.as_mut().unwrap().set_health(0.0, false).unwrap();
+            assert!(!g.dead);
+            let flags = guest_body(g);
+            assert_eq!(flags.forced_pose, None);
+            assert!(!flags.crawling && !flags.crouching);
+            assert_eq!(g.own_pose(), Some(Pose::Standing));
+        }
+
+        assert!(g.new_body(false).is_some());
+        assert!(g.motion.is_none());
+        let body = PlayerMotion::new(&v.motion, at).unwrap();
+        assert_eq!(body.pose_override, None);
+        g.motion = Some(Box::new(body));
+        assert_eq!(guest_body(g).forced_pose, None);
+    });
+}
+
 /// A mod's named effect particle goes out as id -1, which vanilla's
 /// `ParticleTypes.STREAM_CODEC` cannot read: the entity data sent to a
 /// Horizon client has it, a vanilla client's has the rest of the list. As

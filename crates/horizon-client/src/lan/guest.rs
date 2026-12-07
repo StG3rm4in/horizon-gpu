@@ -1181,17 +1181,43 @@ impl Guest {
         self.fall_flying = false;
         self.glide_end_unsent = true;
     }
-    /// The pose this player's own data tells its client, where this sender owns it (standing,
-    /// crouching, gliding): a glide's pose goes too (vanilla's updatePlayerPose), and one ended this
-    /// tick still shows until the next tick's data, which this takes (`glide_end_unsent`).
+    /// The pose this player's own data tells its client (standing, crouching,
+    /// gliding, or a fitted mod override). A glide that ended this tick still
+    /// shows until the next tick's data, which this takes (`glide_end_unsent`).
     pub fn own_pose(&mut self) -> Option<Pose> {
         let pose = if std::mem::take(&mut self.glide_end_unsent) {
             Pose::FallFlying
+        } else if let Some(pose) = self.forced_pose() {
+            return Some(pose);
         } else {
             self.pose()
         };
         matches!(pose, Pose::Standing | Pose::Crouching | Pose::FallFlying).then_some(pose)
     }
+
+    /// The fitted override for the tracker, while the body can use it.
+    pub(super) fn forced_pose(&self) -> Option<Pose> {
+        let body = self.motion.as_ref()?;
+        body.pose_override?;
+        body.can_force_pose_in(
+            self.sleeping,
+            self.vehicle.is_some(),
+            self.spectator(),
+            self.fall_flying,
+        )
+        .then_some(body.pose)
+    }
+
+    /// The body's pose while it is valid for this guest's current state.
+    pub(super) fn body_pose(&self) -> Option<Pose> {
+        let body = self.motion.as_ref()?;
+        if body.pose_override.is_some() {
+            self.forced_pose()
+        } else {
+            Some(body.pose)
+        }
+    }
+
     /// `Player.getDesiredPose`: sleeping, gliding, then the body's own pose
     /// (swimming, crawling, crouching) once its server tick has run.
     pub fn pose(&self) -> Pose {
@@ -1199,8 +1225,8 @@ impl Guest {
             Pose::Sleeping
         } else if self.fall_flying {
             Pose::FallFlying
-        } else if let Some(m) = &self.motion {
-            m.pose
+        } else if let Some(pose) = self.body_pose() {
+            pose
         } else if self.sneaking && !self.abilities.flying {
             Pose::Crouching
         } else {

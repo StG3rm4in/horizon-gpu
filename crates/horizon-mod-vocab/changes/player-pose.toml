@@ -1,0 +1,3 @@
+ids = ["hook:player_pose", "type:PlayerPoseEvent"]
+why = "Mods can request a standing, crouching or crawling pose during the server's player tick and the local client's prediction."
+migrate = "Additive. Set event.forced to request a free pose. Synchronize the mod state used to answer between server and client."

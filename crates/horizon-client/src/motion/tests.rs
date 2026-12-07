@@ -1774,6 +1774,115 @@ fn slow_falling_clears_the_fall_distance_so_landing_does_not_hurt() {
         }
     }
 }
+
+#[test]
+fn player_pose_hook_resolves_local_free_poses() {
+    use crate::pose::Pose;
+    use mod_api::{Hooks, LoopContext, PlayerPoseEvent};
+
+    struct Force {
+        answer: Option<mod_api::Pose>,
+        vanilla: Option<Pose>,
+    }
+
+    #[mod_api::__subscriptions]
+    impl Hooks for Force {
+        fn player_pose(&self, _: &dyn LoopContext, event: &mut PlayerPoseEvent<'_>) {
+            assert_eq!(event.player, 42);
+            assert!(event.is_local_player);
+            assert_eq!(self.vanilla.map(mod_api::Pose::from), Some(event.pose));
+            assert_eq!(*event.forced, None);
+            *event.forced = self.answer;
+        }
+    }
+
+    let Some(v) = crate::test_fixtures::vanilla() else {
+        return;
+    };
+    let context =
+        crate::test_resources::loop_context(horizon_world::native_load_context::LoopSide::Client);
+    let mut scene = World::test_scene(&v.assets, &v.render, 2).unwrap();
+    let stone = v.assets.registry.default_state("minecraft:stone").unwrap();
+    scene.set(22, 9, 20, stone).unwrap();
+    scene.set(22, 11, 20, stone).unwrap();
+    let cases = [
+        (false, None, false, false, Pose::Standing),
+        (true, None, false, false, Pose::Standing),
+        (
+            true,
+            Some(mod_api::Pose::Swimming),
+            false,
+            false,
+            Pose::Swimming,
+        ),
+        (
+            true,
+            Some(mod_api::Pose::Crouching),
+            true,
+            false,
+            Pose::Swimming,
+        ),
+        (
+            true,
+            Some(mod_api::Pose::Standing),
+            false,
+            true,
+            Pose::FallFlying,
+        ),
+        (
+            true,
+            Some(mod_api::Pose::Sleeping),
+            false,
+            false,
+            Pose::Standing,
+        ),
+    ];
+    for (listens, answer, gap, gliding, expected) in cases {
+        let at = Vec3::new(if gap { 22.5 } else { 20.5 }, 10.0, 20.5);
+        let mut player = PlayerMotion::new(&v.motion, at).unwrap();
+        player.pose_player = Some(42);
+        player.client_side = true;
+        player.fall_flying = gliding;
+        let vanilla = if gap { Pose::Swimming } else { Pose::Standing };
+        let mods = if listens {
+            vec![mod_api::ModEntry::new(
+                "force",
+                Box::new(Force {
+                    answer,
+                    vanilla: (!gliding).then_some(vanilla),
+                }),
+            )]
+        } else {
+            Vec::new()
+        };
+        mod_platform::testing::with_mods(mods.into(), || {
+            let mut w = MotionWorld {
+                player: &mut player,
+                entities: &[],
+                scene: &mut scene,
+                assets: &v.assets,
+                collision_binding: &v.collision,
+                resources: &v.motion,
+                health: &v.motion.health,
+                tag_items: None,
+                loop_context: &context,
+                damage_hooks: &crate::health::DamageHooks::NONE,
+                block_registries: None,
+            };
+            w.update_player_pose().unwrap();
+        });
+        assert_eq!(
+            player.pose, expected,
+            "{answer:?}, gap={gap}, gliding={gliding}"
+        );
+        if expected == Pose::Swimming {
+            assert_eq!(player.dimensions.to_array(), [0.6, 0.6, 0.4]);
+            assert_eq!(player.bounds(), Pose::Swimming.dimensions(1.0).bounds(at));
+            assert!(player.moving_slowly());
+        }
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn a_server_copy_of_a_riptide_spin_counts_down_and_stands_again() {

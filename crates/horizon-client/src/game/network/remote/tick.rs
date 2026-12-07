@@ -307,6 +307,7 @@ impl Game<'_> {
             player.pitch = 0.0;
         } else if !dead && !riding {
             player.client_side = true;
+            player.pose_player = self.remote.as_ref().map(|remote| remote.profile);
             player.velocity = player.velocity.add_vector(pushed);
             // LivingEntity.checkAutoSpinAttack: a Riptide spin that touches a
             // mob ends and bounces back; the server deals the hit.

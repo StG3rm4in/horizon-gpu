@@ -6,6 +6,19 @@ use crate::{
     motion::{MotionWorld, PlayerMotion},
 };
 use horizon_core::geometry::{Aabb, Vec3};
+use horizon_world::native_load_context::{LoopContext, LoopSide};
+
+/// Ask the pose listeners for this player's free pose on the ticking side.
+pub fn native_player_pose(
+    context: &LoopContext,
+    player: u128,
+    is_local_player: bool,
+    pose: mod_api::Pose,
+    forced: &mut Option<mod_api::Pose>,
+) {
+    let reader = horizon_client_render::api_context::LoopReader(context);
+    mod_api::dispatch_player_pose(&reader.context(), player, is_local_player, pose, forced);
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pose {
@@ -158,6 +171,32 @@ impl Dimensions {
     }
 }
 impl PlayerMotion {
+    /// Whether this body can take a free pose from `player_pose`.
+    pub fn can_force_pose(&self) -> bool {
+        self.can_force_pose_in(
+            self.sleeping,
+            self.is_passenger,
+            self.spectator,
+            self.fall_flying,
+        )
+    }
+
+    /// The same check using the guest's current flags, which can change between body turns.
+    pub(crate) fn can_force_pose_in(
+        &self,
+        sleeping: bool,
+        passenger: bool,
+        spectator: bool,
+        gliding: bool,
+    ) -> bool {
+        !sleeping
+            && !passenger
+            && !spectator
+            && !gliding
+            && self.auto_spin_attack_ticks <= 0
+            && !self.health.dead_or_dying()
+    }
+
     /// `LivingEntity.aiStep` counting down `autoSpinAttackTicks` for a
     /// server's copy of a player, which runs no client tick: the spin ends
     /// after its ticks and its damage goes with it, so the pose (and the eye
@@ -216,7 +255,7 @@ impl PlayerMotion {
         self.local_crouching || (visually_swimming && !self.fluids.was_touching_water)
     }
 }
-impl MotionWorld<'_, '_, '_> {
+impl<'w> MotionWorld<'_, 'w, '_> {
     pub fn can_fit_pose(&mut self, pose: Pose) -> Result<bool> {
         let bounds = self
             .player
@@ -252,6 +291,13 @@ impl MotionWorld<'_, '_, '_> {
     /// Dry Player.updatePlayerPose after movement: crawl when neither standing
     /// nor crouching fits; leave the current pose if even crawling cannot fit.
     pub fn update_player_pose(&mut self) -> Result<()> {
+        self.update_player_pose_with_entities(Some(self.entities))
+    }
+
+    fn update_player_pose_with_entities(
+        &mut self,
+        forced_entities: Option<&'w [Aabb]>,
+    ) -> Result<()> {
         // Player.getDesiredPose: sleeping, swimming, gliding, Riptide's spin.
         let desired = if self.player.sleeping {
             Pose::Sleeping
@@ -266,6 +312,61 @@ impl MotionWorld<'_, '_, '_> {
         } else {
             Pose::Standing
         };
+        let vanilla = self.vanilla_player_pose(desired)?;
+        if let Some(entities) = forced_entities
+            && self.player.can_force_pose()
+            && let Some(requested) = self.requested_pose(vanilla.unwrap_or(self.player.pose))
+        {
+            // Guests use separate entity boxes for the additional fit check.
+            let previous = std::mem::replace(&mut self.entities, entities);
+            let fitted = self.fit_forced_pose(requested);
+            self.entities = previous;
+            self.player.set_pose(fitted?)?;
+            self.player.pose_override = Some(requested);
+        } else {
+            self.player.pose_override = None;
+            if let Some(pose) = vanilla {
+                self.player.set_pose(pose)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn requested_pose(&self, vanilla: Pose) -> Option<Pose> {
+        if self.player.replaying {
+            return self.player.pose_override;
+        }
+        let player = self.player.pose_player?;
+        if !mod_api::__private::enabled_listened(mod_api::HookId::PlayerPose) {
+            return None;
+        }
+        let mut forced = None;
+        native_player_pose(
+            self.loop_context,
+            player,
+            self.loop_context.side() == LoopSide::Client,
+            vanilla.into(),
+            &mut forced,
+        );
+        match forced? {
+            mod_api::Pose::Standing => Some(Pose::Standing),
+            mod_api::Pose::Crouching => Some(Pose::Crouching),
+            mod_api::Pose::Swimming => Some(Pose::Swimming),
+            _ => None,
+        }
+    }
+
+    fn fit_forced_pose(&mut self, requested: Pose) -> Result<Pose> {
+        if requested == Pose::Swimming || self.can_fit_pose(requested)? {
+            Ok(requested)
+        } else if requested != Pose::Crouching && self.can_fit_pose(Pose::Crouching)? {
+            Ok(Pose::Crouching)
+        } else {
+            Ok(Pose::Swimming)
+        }
+    }
+
+    fn vanilla_player_pose(&mut self, desired: Pose) -> Result<Option<Pose>> {
         if !self.player.spectator {
             let d_dim = self.player.dimensions_for_pose(desired)?;
             let swim_dim = self.player.dimensions_for_pose(Pose::Swimming)?;
@@ -273,11 +374,11 @@ impl MotionWorld<'_, '_, '_> {
                 && d_dim.height >= swim_dim.height
                 && self.can_fit_pose(desired)?
             {
-                return self.player.set_pose(desired);
+                return Ok(Some(desired));
             }
         }
         if !self.can_fit_pose(Pose::Swimming)? {
-            return Ok(());
+            return Ok(None);
         }
         let pose = if self.player.spectator || self.can_fit_pose(desired)? {
             desired
@@ -286,7 +387,7 @@ impl MotionWorld<'_, '_, '_> {
         } else {
             Pose::Swimming
         };
-        self.player.set_pose(pose)
+        Ok(Some(pose))
     }
     /// The end of a server's copy of a player's tick (`ServerPlayer.doTick`
     /// runs `Player.tick`): `LivingEntity.aiStep` counts a Riptide spin down,
@@ -295,9 +396,19 @@ impl MotionWorld<'_, '_, '_> {
     /// `Player.tick` ends with `updatePlayerPose`. The server checks the
     /// player's moves with that box (#3684).
     pub fn server_player_pose_tick(&mut self) -> Result<()> {
+        self.server_player_pose_tick_with_entities(self.entities)
+    }
+
+    /// Tick a server body, with entity boxes for fitting a mod's pose override.
+    pub fn server_player_pose_tick_with_entities(&mut self, entities: &'w [Aabb]) -> Result<()> {
         self.player.count_down_server_spin();
+        self.update_server_player_pose(entities)
+    }
+
+    /// Refresh the server body's pose after its spin countdown, with entity boxes for the override.
+    pub fn update_server_player_pose(&mut self, entities: &'w [Aabb]) -> Result<()> {
         self.player.refresh_attributes()?;
-        self.update_player_pose()
+        self.update_player_pose_with_entities(Some(entities))
     }
     /// The pose part of `Player.tick` for a passenger (`Entity.rideTick` runs
     /// `tick`, not the travel): `Entity.updateSwimming` stops a swim, since it
@@ -321,7 +432,7 @@ impl MotionWorld<'_, '_, '_> {
         self.player.swimming = false;
         self.player.fall_flying = false;
         self.player.fall_fly_ticks = 0;
-        self.update_player_pose()?;
+        self.update_player_pose_with_entities(None)?;
         // A cushion's seat puts the feet in the support block, so neither
         // standing nor crawling fits and `updatePlayerPose` keeps the old
         // pose. A prior swim would stick (#4509); sit up like a boat rider.

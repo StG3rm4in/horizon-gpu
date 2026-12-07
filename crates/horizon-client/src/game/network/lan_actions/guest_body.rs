@@ -69,6 +69,37 @@ thread_local! {
 }
 
 impl Game<'_> {
+    fn update_guest_pose(&mut self) -> horizon_client::Result<()> {
+        // Check after hazards and the spin countdown, just before deciding the pose.
+        let entities = if self
+            .player
+            .as_ref()
+            .is_some_and(PlayerMotion::can_force_pose)
+            && mod_api::__private::enabled_listened(mod_api::HookId::PlayerPose)
+        {
+            self.player_entity_collisions()
+        } else {
+            Vec::new()
+        };
+        let Some(player) = self.player.as_mut() else {
+            return Ok(());
+        };
+        MotionWorld {
+            entities: &[],
+            player,
+            scene: &mut self.world,
+            assets: &self.pack.assets,
+            collision_binding: self.collision,
+            resources: self.motion,
+            health: &self.health_resources,
+            tag_items: Some(world_items!(self)),
+            loop_context: &self.loop_context,
+            damage_hooks: &self.damage_hooks,
+            block_registries: Some(&self.pack.block_registries),
+        }
+        .update_server_player_pose(&entities)
+    }
+
     /// The guest's body on the server each tick: ServerPlayer.tick's damage
     /// clock and Entity.baseTick's fluid phase (burning), then for each move
     /// ServerPlayer.doCheckFallDamage (the fall distance grows while they go
@@ -151,6 +182,7 @@ impl Game<'_> {
         }
         let at = g.position;
         let dimensions = g.dimensions();
+        let uuid = g.uuid;
         let (sneaking, sleeping) = (g.sneaking, g.sleeping);
         let riding = g.vehicle.is_some();
         if g.motion
@@ -292,9 +324,14 @@ impl Game<'_> {
             let _ = if riding {
                 w.passenger_pose_tick()
             } else {
-                w.server_player_pose_tick()
+                w.player.pose_player = Some(uuid);
+                w.player.count_down_server_spin();
+                game.update_guest_pose()
             };
-            let mut events = std::mem::take(&mut w.player.events);
+            let mut events = game
+                .player
+                .as_mut()
+                .map_or_else(Vec::new, |p| std::mem::take(&mut p.events));
             if let Some((at, alive)) = rose {
                 game.end_tracked_fall(at, alive);
             }

@@ -464,6 +464,10 @@ pub struct PlayerMotion {
     pub shift_key_down: bool,
     pub local_crouching: bool,
     pub pose: crate::pose::Pose,
+    /// The UUID to report when this live body chooses a free pose.
+    pub pose_player: Option<u128>,
+    /// The last valid request from `player_pose`, before collision fallback.
+    pub(crate) pose_override: Option<crate::pose::Pose>,
     pub dimensions: crate::pose::Dimensions,
     /// What `entity_size` answered for this body's pose and vanilla size (see
     /// `game/modding/entity_sizes.rs`); `refresh_dimensions` keeps it while it holds.
@@ -1416,6 +1420,7 @@ impl MotionWorld<'_, '_, '_> {
             || p.shift_key_down
             || p.local_crouching
             || p.pose != crate::pose::Pose::Standing
+            || p.pose_override.is_some()
             || p.health.dead_or_dying()
             || p.nudge != [None; 2]
             || p.glide_ending

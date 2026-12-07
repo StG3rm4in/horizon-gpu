@@ -128,6 +128,8 @@ pub struct BodyFlags {
     pub crawling: bool,
     /// The crouching pose, held without sneaking under a low ceiling.
     pub crouching: bool,
+    /// The fitted pose from `player_pose`, when a mod answered.
+    pub forced_pose: Option<crate::pose::Pose>,
     /// `LivingEntity.isAutoSpinAttack`: Riptide's spin.
     pub spin_attack: bool,
     /// `Entity.isOnFire`.
@@ -3523,6 +3525,8 @@ impl Hub {
         // swimming, gliding, Riptide's spin, crouching.
         let pose = if sleeping {
             2
+        } else if let Some(pose) = body.forced_pose {
+            pose.id()
         } else if body.swimming || body.crawling {
             3
         } else if body.gliding {
@@ -5670,11 +5674,14 @@ fn ticking_state(rate: f32, frozen: bool) -> C {
 /// What the others see of a guest's body, from its server-side state.
 pub fn guest_body(g: &Guest) -> BodyFlags {
     let m = g.motion.as_deref();
+    let pose = g.body_pose();
+    let swimming = m.is_some_and(|m| m.swimming);
     BodyFlags {
         gliding: g.fall_flying || g.glide_end_unsent,
-        swimming: m.is_some_and(|m| m.swimming),
-        crawling: m.is_some_and(|m| m.pose == crate::pose::Pose::Swimming && !m.swimming),
-        crouching: m.is_some_and(|m| m.pose == crate::pose::Pose::Crouching),
+        swimming,
+        crawling: pose == Some(crate::pose::Pose::Swimming) && !swimming,
+        crouching: pose == Some(crate::pose::Pose::Crouching),
+        forced_pose: g.forced_pose(),
         spin_attack: m.is_some_and(|m| m.auto_spin_attack_ticks > 0),
         on_fire: m.is_some_and(|m| m.fire_ticks > 0),
         // ServerPlayer.updateInvisibilityStatus: a spectator is always invisible.

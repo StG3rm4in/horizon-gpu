@@ -9,7 +9,8 @@
 //! through. What the server can't know is tried, every combination of it, the tick as heard first,
 //! keeping the closest outcome: whether the client stood on something on the first tick after a
 //! start (a teleport), and on the tick where the server's item use changed, the use as it was before
-//! (the server ends a use on its own tick, the client on its own).
+//! (the server ends a use on its own tick, the client on its own). After a mod's pose request
+//! changes, the client can also still have the previous pose until its synced state arrives.
 //!
 //! The replay then goes on from where the client said it is, so a small error never builds up, and a
 //! client that lies a little each tick is measured against its own last position.
@@ -28,6 +29,7 @@ use record::{Change, ClientTick, KEPT, Record, Restart};
 
 use super::guest::Guest;
 use crate::motion::PlayerMotion;
+use crate::pose::Pose;
 use crate::sprint::Keys;
 
 /// A move shorter than this isn't sent (LocalPlayer.sendPosition: 2.0E-4).
@@ -49,6 +51,9 @@ const MOST_WEIGHT: f64 = 5.0;
 /// advantage; the other way round (a use the server has and the client may not) would let a no-slow
 /// walk, so a start counts at once, as the client's use packet comes before its tick's move.
 const USE_WINDOW: u8 = 10;
+
+/// Client ticks for a mod's synced state to reach the player after its server-side request changes.
+const POSE_WINDOW: u8 = 20;
 
 /// The ticks of a catch-up that landed farther than the tolerance, none of them excused.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -155,7 +160,8 @@ pub struct Played {
     pub offset: f64,
     /// Which of the unknowns it took: 1, the ground the other way (the first tick after a start); 2,
     /// the item use before the server's change; 4, the jump delay the other way (a jump held soon
-    /// after an excuse). 0 is the tick as the server heard it.
+    /// after an excuse); 8, the velocity from the last move; 16, the new pose request during a
+    /// transition. 0 keeps the previous pose during a transition and uses the heard inputs.
     pub candidate: u8,
     /// The replay and the client agree about the ground (the move's flag 1).
     pub ground: bool,
@@ -255,6 +261,9 @@ pub struct Replay {
     /// slowed by it after it ended ([`USE_WINDOW`]).
     used: Option<f32>,
     use_window: u8,
+    /// The last request seen on the server and how long the client can still have its old one.
+    server_pose_override: Option<Pose>,
+    pose_window: u8,
     /// Ticks the client's jump delay is unknown: under an excuse the replay may have jumped where the
     /// client couldn't (on a block it hadn't received), or the other way round.
     jump_unsure: u8,
@@ -295,6 +304,8 @@ impl Replay {
             using: server.item_use_speed,
             used: server.item_use_speed,
             use_window: 0,
+            server_pose_override: server.pose_override,
+            pose_window: 0,
             jump_unsure: 0,
             claimed: false,
             forward: false,
@@ -536,6 +547,26 @@ impl Replay {
     ) -> Option<Played> {
         self.played += 1;
         sync(&mut self.body, server);
+        let previous = std::mem::replace(&mut self.server_pose_override, server.pose_override);
+        if previous != server.pose_override {
+            self.pose_window = if self.body.pose_override == previous {
+                POSE_WINDOW
+            } else {
+                0
+            };
+        }
+        let pose_unsure = self.pose_window > 0 && self.body.pose_override != server.pose_override;
+        self.pose_window = self.pose_window.saturating_sub(1);
+        let take_server_pose = |body: &mut PlayerMotion| -> crate::Result<()> {
+            if body.pose_override != server.pose_override {
+                body.pose_override = server.pose_override;
+                body.set_pose(server.pose)?;
+            }
+            Ok(())
+        };
+        if !pose_unsure {
+            take_server_pose(&mut self.body).ok()?;
+        }
         self.body.yaw = tick.yaw;
         self.body.head_yaw = tick.yaw;
         self.body.pitch = tick.pitch;
@@ -571,20 +602,28 @@ impl Replay {
                 || candidate & 2 != 0 && use_unsure
                 || candidate & 4 != 0 && jump_unsure
                 || candidate & 8 != 0 && meeting.is_some()
+                || candidate & 16 != 0 && pose_unsure
         };
-        let (offset, candidate) = if ![1, 2, 4, 8].into_iter().any(unknown) {
+        let bits = [1, 2, 4, 8, 16];
+        let (offset, candidate) = if !bits.into_iter().any(unknown) {
             // Nothing to try (most ticks): the body itself plays the tick.
             run(&mut self.body, keys, sprinting).ok()?;
             (offset(&self.body), 0)
         } else {
             let mut best: Option<(f64, u8, Box<PlayerMotion>)> = None;
             let mut last_won: Option<(f64, u8)> = None;
-            let mut candidates = (0..16u8)
-                .filter(|&c| c == 0 || [1, 2, 4, 8].into_iter().all(|b| c & b == 0 || unknown(b)))
+            // While the request may be in flight, try the body's pose first. On a tie it keeps
+            // that pose, so a still player can take the new one on the first move it affects.
+            let end = if pose_unsure { 32 } else { 16 };
+            let mut candidates = (0..end)
+                .filter(|&c| bits.into_iter().all(|b| c & b == 0 || unknown(b)))
                 .peekable();
             while let Some(candidate) = candidates.next() {
                 let last_candidate = candidates.peek().is_none();
-                let apply_candidate = |body: &mut PlayerMotion| {
+                let apply_candidate = |body: &mut PlayerMotion| -> crate::Result<()> {
+                    if candidate & 16 != 0 {
+                        take_server_pose(body)?;
+                    }
                     if candidate & 1 != 0 {
                         body.ground.on_ground = !body.ground.on_ground;
                     }
@@ -597,10 +636,13 @@ impl Replay {
                     if let Some(met) = meeting.filter(|_| candidate & 8 != 0) {
                         body.velocity = body.velocity.add_vector(met);
                     }
+                    Ok(())
                 };
                 if last_candidate {
-                    apply_candidate(&mut self.body);
-                    if run(&mut self.body, keys, sprinting).is_ok() {
+                    if apply_candidate(&mut self.body)
+                        .and_then(|()| run(&mut self.body, keys, sprinting))
+                        .is_ok()
+                    {
                         let off = offset(&self.body);
                         if best.as_ref().is_none_or(|b| off < b.0) {
                             last_won = Some((off, candidate));
@@ -608,8 +650,10 @@ impl Replay {
                     }
                 } else {
                     let mut body = self.body.clone();
-                    apply_candidate(&mut body);
-                    if run(&mut body, keys, sprinting).is_err() {
+                    if apply_candidate(&mut body)
+                        .and_then(|()| run(&mut body, keys, sprinting))
+                        .is_err()
+                    {
                         continue;
                     }
                     let off = offset(&body);
@@ -1040,6 +1084,90 @@ mod tests {
             });
         }
         Some(played)
+    }
+
+    #[test]
+    fn a_pose_request_in_flight_is_played_but_the_old_pose_expires() {
+        let Some(v) = crate::test_fixtures::vanilla() else {
+            return;
+        };
+        let mut scene = World::test_scene(&v.assets, &v.render, 2).unwrap();
+        let stone = v.assets.registry.default_state("minecraft:stone").unwrap();
+        let air = v.assets.registry.default_state("minecraft:air").unwrap();
+        for x in 19..=21 {
+            for z in 19..=30 {
+                scene.set(x, 4, z, stone).unwrap();
+                for y in 5..=7 {
+                    scene.set(x, y, z, air).unwrap();
+                }
+            }
+        }
+        let mut run = |player: &mut PlayerMotion, keys, sprinting| {
+            MotionWorld {
+                entities: &[],
+                player,
+                scene: &mut scene,
+                assets: &v.assets,
+                collision_binding: &v.collision,
+                resources: &v.motion,
+                health: &v.motion.health,
+                tag_items: None,
+                loop_context: crate::test_resources::server_loop_context(),
+                damage_hooks: &crate::health::DamageHooks::NONE,
+                block_registries: None,
+            }
+            .replayed_tick(keys, sprinting)
+        };
+        let at = Vec3::new(20.5, 5.0, 20.5);
+        let set_request = |body: &mut PlayerMotion, request: Option<Pose>| {
+            body.pose_override = request;
+            body.set_pose(request.unwrap_or(Pose::Standing)).unwrap();
+        };
+        let crawl = Some(Pose::Swimming);
+        let down = 8;
+        let up = down + u64::from(POSE_WINDOW) + 2;
+        let delay = 4;
+        for takes_request in [true, false] {
+            let mut client = PlayerMotion::new(&v.motion, at).unwrap();
+            client.client_side = true;
+            for _ in 0..10 {
+                run(&mut client, Keys::default(), false).unwrap();
+            }
+            client.velocity = Vec3::ZERO;
+            let mut server = PlayerMotion::new(&v.motion, at).unwrap();
+            let at = client.position;
+            let mut record = Record::default();
+            record.teleported([at.x, at.y, at.z], false);
+            let mut replay = Replay::new(&server, &record.take_restart().unwrap());
+            for tick in 0..up + delay + 8 {
+                if tick == down {
+                    set_request(&mut server, crawl);
+                } else if takes_request && tick == up {
+                    set_request(&mut server, None);
+                }
+                if takes_request {
+                    if tick == down + delay {
+                        set_request(&mut client, crawl);
+                    } else if tick == up + delay {
+                        set_request(&mut client, None);
+                    }
+                }
+                run(&mut client, keys(1), false).unwrap();
+                let p = client.position;
+                record.moved(
+                    Some([p.x, p.y, p.z]),
+                    None,
+                    u8::from(client.ground.on_ground),
+                );
+                record.tick_end(1, false);
+                let over = replay.catch_up(&record, &server, 0.03, &mut run).unwrap();
+                if takes_request || tick < down + u64::from(POSE_WINDOW) {
+                    assert_eq!(over, Over::default(), "tick {tick}");
+                } else {
+                    assert_eq!(over.ticks, 1, "tick {tick}");
+                }
+            }
+        }
     }
 
     /// A client still loading the level (#5849) neither moves nor sends a move, while the replay
