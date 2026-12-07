@@ -1,0 +1,2 @@
+ids = ["handle:PlayerRef::close_container"]
+why = "A server mod can close a player's open container through the normal menu lifecycle, including menus that have no MenuRef."

@@ -626,29 +626,33 @@ impl Game<'_> {
         self.guest_close_menus_and_tell(conn);
     }
 
+    /// Window ids for the guest's open container menus.
+    pub(in crate::game) fn guest_menu_windows(&self, conn: u32) -> [Option<i32>; 6] {
+        let Some(host) = self.lan.as_ref() else {
+            return [None; 6];
+        };
+        let play = host.play.get(&conn);
+        let menus = host.menus.get(&conn);
+        [
+            host.hub
+                .guest(conn)
+                .and_then(|g| g.menu.as_ref())
+                .map(|m| m.window),
+            menus.and_then(|m| m.crafting.table.as_ref()).map(|t| t.0),
+            menus.and_then(|m| m.station.as_ref()).map(|s| s.window),
+            play.and_then(|p| p.lectern.as_ref()).map(|l| l.window),
+            play.and_then(|p| p.merchant.as_ref()).map(|m| m.window),
+            play.and_then(|p| p.mount_window.as_ref()).map(|m| m.window),
+        ]
+    }
+
     /// `ServerPlayer.closeContainer`: the client is told to close each window first, and
     /// then every menu the guest has open closes through `guest_close_all` (the lid,
     /// stand-ins, the cursor stack back to the inventory, `PlayerContainerEvent.Close`), once.
     pub(in crate::game) fn guest_close_menus_and_tell(&mut self, conn: u32) {
-        let Some(host) = self.lan.as_ref() else {
-            return;
-        };
-        let mut windows: Vec<i32> = host
-            .hub
-            .guest(conn)
-            .and_then(|g| g.menu.as_ref().map(|m| m.window))
-            .into_iter()
-            .collect();
-        if let Some(p) = host.play.get(&conn) {
-            let menus = host.menus.get(&conn);
-            windows.extend(menus.and_then(|m| m.crafting.table.as_ref()).map(|t| t.0));
-            windows.extend(menus.and_then(|m| m.station.as_ref()).map(|s| s.window));
-            windows.extend(p.lectern.as_ref().map(|l| l.window));
-            windows.extend(p.merchant.as_ref().map(|m| m.window));
-            windows.extend(p.mount_window.as_ref().map(|m| m.window));
-        }
+        let windows = self.guest_menu_windows(conn);
         if let Some(host) = self.lan.as_mut() {
-            for container in windows {
+            for container in windows.into_iter().flatten() {
                 host.hub
                     .send_to(conn, &C::ContainerClose(play::ContainerClose { container }));
             }

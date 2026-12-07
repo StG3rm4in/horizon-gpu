@@ -146,14 +146,18 @@ impl Game<'_> {
         self.player(remote.profile)
     }
 
-    fn native_menu_guest(&self, menu: MenuRef) -> Option<&Guest> {
-        let super::native_server::PlayerRead::Guest(guest) =
-            self.player_handle_read(menu.fields().player)?
+    fn native_menu_player(&self, player: PlayerRef) -> Option<&Guest> {
+        let super::native_server::PlayerRead::Guest(guest) = self.player_handle_read(player)?
         else {
             return None;
         };
         let host = self.lan.as_ref()?;
-        (host.hub.holder_guest(guest.uuid, self.dim.id())?.conn == guest.conn).then_some(())?;
+        (host.hub.holder_guest(guest.uuid, self.dim.id())?.conn == guest.conn).then_some(guest)
+    }
+
+    fn native_menu_guest(&self, menu: MenuRef) -> Option<&Guest> {
+        let guest = self.native_menu_player(menu.fields().player)?;
+        let host = self.lan.as_ref()?;
         (guest.menu_generation == menu.fields().generation).then_some(())?;
         if let Some(open) = &guest.menu {
             (open.window == menu.fields().window && open.hidden.is_empty()).then_some(guest)
@@ -201,6 +205,26 @@ impl Game<'_> {
         );
         self.native_menu_guest(menu)?;
         Some(menu)
+    }
+
+    /// `ServerPlayer.closeContainer` for any open menu other than the player's inventory.
+    pub(super) fn player_close_container(&mut self, player: PlayerRef) -> bool {
+        if !self.is_logical_server() {
+            return false;
+        }
+        let Some(conn) = self.native_menu_player(player).map(|guest| guest.conn) else {
+            return false;
+        };
+        if !self
+            .guest_menu_windows(conn)
+            .into_iter()
+            .flatten()
+            .any(|window| window != 0)
+        {
+            return false;
+        }
+        self.guest_close_menus_and_tell(conn);
+        true
     }
 
     /// Container id (0 for the player's inventory menu).
@@ -741,6 +765,208 @@ mod tests {
             let inventory = game.player_container_menu(player).unwrap();
             assert_eq!(inventory.container_id(game), Some(0));
             assert!(!inventory.close_container(game));
+        });
+    }
+
+    fn with_close_menu_guest(test: impl FnOnce(&mut Game<'_>, PlayerRef)) {
+        use super::super::native_item_places::tests::open_to_lan;
+
+        with_game(|game| {
+            open_to_lan(game);
+            game.lan.as_mut().unwrap().hub.guests.push(guest());
+            let player = game.player(123).unwrap();
+            test(game, player);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_close_container_returns_crafting_grid_and_carried_stack() {
+        with_close_menu_guest(|game, player| {
+            let grid_stack = ItemStack::new("minecraft:oak_planks", 3);
+            let carried = ItemStack::new("minecraft:stone", 4);
+            game.lan_open_crafting_with(1, [0; 3], vec![Some(grid_stack.clone())])
+                .unwrap();
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.carried = Some(carried.clone());
+            });
+            assert!(game.player_container_menu(player).is_none());
+            assert!(player.close_container(game));
+
+            let host = game.lan.as_ref().unwrap();
+            assert!(host.menus[&1].crafting.table.is_none());
+            let guest = &host.hub.guests[0];
+            assert!(guest.carried.is_none());
+            assert_eq!(
+                guest.inventory.iter().flatten().collect::<Vec<_>>(),
+                [&grid_stack, &carried]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_close_container_returns_merchant_payments() {
+        use horizon_client::merchant::{ItemCost, MerchantOffer, Session};
+
+        with_close_menu_guest(|game, player| {
+            let emeralds = ItemStack::new("minecraft:emerald", 4);
+            let paper = ItemStack::new("minecraft:paper", 3);
+            let offer = MerchantOffer {
+                base_cost_a: ItemCost {
+                    stack: emeralds.clone(),
+                },
+                cost_b: Some(ItemCost {
+                    stack: paper.clone(),
+                }),
+                result: ItemStack::new("minecraft:glass", 1),
+                uses: 0,
+                max_uses: 12,
+                reward_exp: false,
+                special_price_diff: 0,
+                demand: 0,
+                price_multiplier: 0.0,
+                xp: 1,
+            };
+            game.lan_open_merchant(
+                1,
+                super::super::trading::MerchantState {
+                    session: Box::new(Session::new(vec![offer], false)),
+                    scroll: 0,
+                    dragging: false,
+                    focused: None,
+                    mob: None,
+                    name: None,
+                },
+            );
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.inventory[0] = Some(emeralds.clone());
+                g.inventory[1] = Some(paper.clone());
+            });
+            game.lan_select_trade(1, 0);
+            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+            assert!(guest.inventory.iter().all(Option::is_none));
+            assert!(player.close_container(game));
+
+            let host = game.lan.as_ref().unwrap();
+            assert!(host.play[&1].merchant.is_none());
+            assert_eq!(
+                host.hub.guests[0]
+                    .inventory
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                [&emeralds, &paper]
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_close_container_closes_mount_inventory() {
+        with_close_menu_guest(|game, player| {
+            let horse = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+            game.mobs.push(horizon_client::mobs::Mob::new(
+                31,
+                horse,
+                horizon_core::geometry::Vec3::new(0.0, 0.0, 0.0),
+                0.0,
+            ));
+            game.lan_open_mount(1, 31);
+            assert!(game.lan.as_ref().unwrap().play[&1].mount_window.is_some());
+            assert!(player.close_container(game));
+            assert!(game.lan.as_ref().unwrap().play[&1].mount_window.is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_close_container_leaves_inventory_menu_untouched() {
+        with_close_menu_guest(|game, player| {
+            let stone = ItemStack::new("minecraft:stone", 2);
+            let planks = ItemStack::new("minecraft:oak_planks", 3);
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.carried = Some(stone.clone());
+                g.craft_grid[0] = Some(planks.clone());
+            });
+            let inventory = game.player_container_menu(player).unwrap();
+            assert!(!player.close_container(game));
+
+            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+            assert_eq!(guest.carried.as_ref(), Some(&stone));
+            assert_eq!(guest.craft_grid[0].as_ref(), Some(&planks));
+            assert!(guest.inventory.iter().all(Option::is_none));
+            assert_eq!(game.player_container_menu(player), Some(inventory));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_close_container_refuses_offline_and_stale_players() {
+        with_close_menu_guest(|game, player| {
+            let mut replacement = game.lan.as_mut().unwrap().hub.guests.remove(0);
+            assert!(!player.close_container(game));
+
+            replacement.entity_id += 1;
+            let host = game.lan.as_mut().unwrap();
+            host.hub.guests.push(replacement);
+            let window = host
+                .hub
+                .open_native_menu(1, 1, horizon_core::nbt::Tag::String("test".into()), vec![])
+                .unwrap();
+            assert!(!player.close_container(game));
+            let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+            assert_eq!(guest.menu.as_ref().map(|m| m.window), Some(window));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_close_container_closes_hidden_mod_menu_once() {
+        use horizon_client::lan::menu::NativeMenuEvent;
+        use horizon_protocol::packets::play::{self, Serverbound as S};
+
+        with_close_menu_guest(|game, player| {
+            let window = game
+                .open_menu(
+                    123,
+                    1,
+                    horizon_client::text::Text::literal("test"),
+                    vec![],
+                    mod_api::MenuReplace::CloseFirst,
+                )
+                .unwrap();
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.menu.as_mut().unwrap().hidden.push(0);
+            });
+            assert!(game.player_container_menu(player).is_none());
+            assert_eq!(
+                game.as_guest(1, |game| player.close_container(game)),
+                Some(false)
+            );
+            assert!(player.close_container(game));
+            assert!(!player.close_container(game));
+
+            let host = game.lan.as_mut().unwrap();
+            assert!(host.hub.guests[0].menu.is_none());
+            assert!(host.menus[&1].menu_heard.is_none());
+            let carried = ItemStack::new("minecraft:stone", 1);
+            host.hub
+                .guests
+                .update(0, |g| g.carried = Some(carried.clone()));
+            game.lan_guest_packet(
+                1,
+                S::ContainerClose(play::ContainerClose { container: window }),
+            );
+
+            let host = game.lan.as_ref().unwrap();
+            // The late close runs no menu lifecycle again; as vanilla's doCloseContainer on the
+            // inventory menu, it only brings the carried stack back.
+            assert!(host.hub.guests[0].carried.is_none());
+            assert_eq!(
+                host.hub.native_menu_events,
+                [NativeMenuEvent::Closed { uuid: 123, window }]
+            );
         });
     }
 

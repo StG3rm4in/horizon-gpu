@@ -306,6 +306,7 @@ pub trait PlayersBackend {
     /// A player's current supported menu. Refuses crafting tables, merchants,
     /// workstations, lecterns, mounts and menus with hidden slots; also refuses
     /// clients, stale players and players whose state is swapped out.
+    /// Use `PlayerRef::close_container` to close any open container menu on the server.
     #[access(WorldOnly)]
     fn player_container_menu(&self, player: PlayerRef) -> Option<MenuRef>;
     /// Side: server.
@@ -859,6 +860,17 @@ pub trait PlayersBackendMut {
         entity: EntityRef,
         data: EntityViewData,
     ) -> Result<(), EntityViewError>;
+    /// Side: server.
+    /// Close whatever container menu the player has open as `ServerPlayer.closeContainer` does,
+    /// using the same lifecycle as `MenuRef::close_container`. The client gets `ContainerClose`,
+    /// lids close, vehicle items go back, and the trade is released. As in vanilla's `removed`, the
+    /// crafting grid, anvil, enchanting table, loom, stonecutter, grindstone, smithing table and
+    /// merchant return their inputs, and the carried stack goes back to the inventory or is
+    /// dropped as needed. `player_container_close` fires once. Returns false on a client, for
+    /// a stale or offline player, while the player's state is swapped in for a turn, or when
+    /// only the player's own inventory menu is open.
+    #[access(WorldOnly)]
+    fn player_close_container(&mut self, player: PlayerRef) -> bool;
     /// Side: server.
     /// Replace the open block-entity mod menu's container slot positions in place.
     /// None and omitted trailing positions hide their slots. The window and cursor stack stay.
