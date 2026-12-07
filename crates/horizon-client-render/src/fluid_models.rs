@@ -7,6 +7,10 @@
 //! gives a fluid's still sprite and item tint, and [`held_fluid`] the fluid a vanilla bucket holds.
 //! Items are drawn every frame, so their answers are resolved once per load, by the same two
 //! calls that store the looks and models ([`FluidData`]).
+//!
+//! A block entity's fluid box (`BlockEntityDrawContext::fluid_box`) reads them too, a tank-only
+//! fluid's included: [`box_appearance`] gives its sprites, stack tint and light, and
+//! [`tank_sprites`] the sprites no world model names, for the block sprite arrays.
 use horizon_assets::item_model::FluidAppearance;
 use horizon_mod_package::content::{FluidLook, FluidModel, namespaced_id};
 use std::collections::HashMap;
@@ -27,6 +31,8 @@ struct FluidData {
     registered: Vec<FluidModel>,
     /// [`item_appearance`]'s answers by fluid id, vanilla's included.
     items: HashMap<String, FluidAppearance>,
+    /// [`box_appearance`]'s answers by fluid id, the mods' looks only.
+    boxes: HashMap<String, BoxAppearance>,
 }
 
 impl FluidData {
@@ -36,6 +42,7 @@ impl FluidData {
             tank_looks: Vec::new(),
             registered: Vec::new(),
             items: HashMap::new(),
+            boxes: HashMap::new(),
         };
         data.reindex();
         data
@@ -111,6 +118,49 @@ impl FluidData {
             }
         }
         self.items = items;
+        self.boxes = self.box_appearances();
+    }
+    /// Resolves every look's [`BoxAppearance`]: a world fluid's sprites are its world model's,
+    /// a tank-only fluid's flowing sprite is its still one. The tint keeps its alpha, as a
+    /// stack's does; a look with neither sprite nor tint draws water's textures in water's
+    /// stack colour, a tank having no biome.
+    fn box_appearances(&self) -> HashMap<String, BoxAppearance> {
+        let appearance = |look: &FluidLook, model: ResolvedFluidModel, tank_only: bool| {
+            let argb = match (look.tint, model.tint) {
+                (Some(argb), _) => argb,
+                (None, FluidTint::Biome) => WATER_ITEM_TINT as u32,
+                (None, FluidTint::Fixed(_)) => 0xFFFF_FFFF,
+            };
+            BoxAppearance {
+                flowing: if tank_only {
+                    model.still.clone()
+                } else {
+                    model.flowing
+                },
+                still: model.still,
+                argb,
+                light: look.light.unwrap_or(0),
+            }
+        };
+        let mut boxes = HashMap::new();
+        for look in &self.looks {
+            let model = resolve_look(look, &self.registered, false);
+            boxes.insert(look.id.clone(), appearance(look, model, false));
+        }
+        for look in &self.tank_looks {
+            let model = resolve_look(look, &[], false);
+            boxes
+                .entry(look.id.clone())
+                .or_insert_with(|| appearance(look, model, true));
+        }
+        boxes
+    }
+    /// The still sprites of the tank-only fluids, in their looks' order.
+    fn tank_sprites(&self) -> Vec<String> {
+        self.tank_looks
+            .iter()
+            .map(|look| resolve_look(look, &[], false).still)
+            .collect()
     }
 }
 
@@ -233,6 +283,36 @@ pub fn item_appearance(fluid: &str) -> Option<FluidAppearance> {
     data().items.get(fluid).cloned()
 }
 
+/// What a block entity's fluid box draws a mod's fluid with, as Mantle's `FluidRenderer` reads a
+/// fluid: its still and flowing sprites (`getStillTexture`, `getFlowingTexture`), its tint and
+/// its light (`FluidType.getLightLevel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoxAppearance {
+    /// The world model's still sprite, else the look's, else water's.
+    pub still: String,
+    /// The world model's flowing sprite; a tank-only fluid's is its still one.
+    pub flowing: String,
+    /// `0xAARRGGBB`, alpha included: the look's tint. With none, plain water's `0xFF3F76E4` for a
+    /// fluid drawn as water (no still sprite named), else white.
+    pub argb: u32,
+    /// The block light it is drawn with at least, 0 to 15: the look's `light`, 0 with none.
+    pub light: u8,
+}
+
+/// What a block entity's fluid box draws `fluid` with: every mod look's, a tank-only fluid's
+/// included. `None` for vanilla's fluids, which the box draws from its own table, and for a
+/// fluid no look declares. One read lock and one hash lookup, resolved when the looks or models
+/// load, so a reload follows the new pack's sprites as [`item_appearance`] does.
+pub fn box_appearance(fluid: &str) -> Option<BoxAppearance> {
+    data().boxes.get(fluid).cloned()
+}
+
+/// The sprites only a tank-only fluid draws, in its looks' order: no world model names them, so
+/// the resource load adds them to the block sprite arrays beside the world fluids'.
+pub fn tank_sprites() -> Vec<String> {
+    data().tank_sprites()
+}
+
 /// The fluid a vanilla bucket holds: NeoForge registers `BucketResourceHandler` for every item
 /// whose class is exactly `BucketItem` (`CapabilityHooks.registerFallbackVanillaProviders`), and
 /// its `getResourceFrom` answers `BucketItem.content`. The empty bucket's content is
@@ -258,6 +338,7 @@ mod tests {
             sprite: sprite.map(Into::into),
             tint,
             world: Some(WorldFluid::default()),
+            light: None,
         }
     }
     fn model(fluid: &str) -> FluidModel {
@@ -495,5 +576,84 @@ mod tests {
         );
         assert_eq!(drawn.len(), 1);
         assert_eq!(drawn[0].still, "a:block/oil");
+    }
+
+    /// A block entity's fluid box draws every look: a world fluid with its model's flowing
+    /// sprite, a tank-only one with its still sprite on flowing faces too, each in its tint with
+    /// the alpha kept and at its light; a look with neither sprite nor tint as water, in water's
+    /// stack colour. Vanilla's fluids and flowing forms are not in the index.
+    #[test]
+    fn every_look_has_a_box_appearance_with_its_alpha_and_light() {
+        let mut data = FluidData::new();
+        let oil = FluidLook {
+            light: Some(3),
+            ..look("a:oil", Some("a:block/oil"), Some(0x8011_2233))
+        };
+        let molten = FluidLook {
+            world: None,
+            light: Some(12),
+            ..look(
+                "test:molten",
+                Some("test:fluid/molten/still"),
+                Some(0x80AA_5500),
+            )
+        };
+        data.set_looks(&[oil, look("a:plain", None, None), molten]);
+        data.set_registered(vec![FluidModel {
+            flowing: Some("a:block/oil_flow".into()),
+            ..model("a:oil")
+        }]);
+        let appearance = |fluid: &str| data.boxes.get(fluid).cloned();
+        assert_eq!(
+            appearance("a:oil"),
+            Some(BoxAppearance {
+                still: "a:block/oil".into(),
+                flowing: "a:block/oil_flow".into(),
+                argb: 0x8011_2233,
+                light: 3,
+            })
+        );
+        assert_eq!(
+            appearance("a:plain"),
+            Some(BoxAppearance {
+                still: "minecraft:block/water_still".into(),
+                flowing: "minecraft:block/water_flow".into(),
+                argb: 0xFF3F_76E4,
+                light: 0,
+            })
+        );
+        assert_eq!(
+            appearance("test:molten"),
+            Some(BoxAppearance {
+                still: "test:fluid/molten/still".into(),
+                flowing: "test:fluid/molten/still".into(),
+                argb: 0x80AA_5500,
+                light: 12,
+            })
+        );
+        assert_eq!(appearance("a:flowing_oil"), None);
+        assert_eq!(appearance("minecraft:water"), None);
+    }
+
+    /// A tank-only fluid's sprite takes a layer of the block sprite arrays, as the world fluids'
+    /// do, so a box finds it (`RenderAssets::load` inserts [`tank_sprites`]).
+    #[test]
+    fn a_tank_only_fluids_sprite_takes_a_block_sprite_layer() {
+        let mut data = FluidData::new();
+        let goo = FluidLook {
+            world: None,
+            ..look("a:goo", Some("a:block/goo"), None)
+        };
+        data.set_looks(&[look("a:oil", Some("a:block/oil"), None), goo]);
+        assert_eq!(data.tank_sprites(), ["a:block/goo"]);
+        let mut sprites = crate::sprites::Sprites::default();
+        for name in data.tank_sprites() {
+            sprites.insert(&name).unwrap();
+        }
+        assert!(sprites.layers.contains_key("a:block/goo"));
+        assert!(
+            !sprites.layers.contains_key("a:block/oil"),
+            "a world fluid's come from its model"
+        );
     }
 }

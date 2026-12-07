@@ -480,15 +480,19 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_model_part")
     }
     /// Draws `stack` as a still fluid filling `bounds` (`[x0, y0, z0, x1, y1, z1]` in blocks
-    /// under `draw`'s pose), as a tank's contents: `minecraft:water` or `minecraft:lava` with no
-    /// components. Each face tiles the fluid's animated still sprite (`block/water_still`), one
-    /// tile per block, cut at whole-block lines and keeping each part's place in its tile, with
-    /// no inset of the box. The tint is the stack's, not the biome's water colour, unless
-    /// `options.argb` replaces it. Sky light stays as `draw.light`; block light rises to the
-    /// fluid's own (15 for lava). No face is shaded by direction. Faces are sorted far to
-    /// near, alpha blended, culled from behind and write depth, drawn with the block entities
-    /// before the level's translucent terrain. A stack of 0 draws nothing and is `Ok` without
-    /// checking `bounds`; a refusal draws nothing.
+    /// under `draw`'s pose), as a tank's contents: `minecraft:water`, `minecraft:lava`, or a
+    /// fluid a mod gives a look (`data/<id>/horizon/fluid/`), a tank-only one included. Each
+    /// face tiles the fluid's animated still sprite (`block/water_still`, a look's `sprite` or
+    /// its world model's still sprite), one tile per block, cut at whole-block lines and
+    /// keeping each part's place in its tile, with no inset of the box. The tint is the
+    /// stack's, not the biome's water colour (a look's `tint`, alpha included; with none,
+    /// water's for a look that names no sprite, else white), unless `options.argb` replaces it. A stack with components is drawn only in an
+    /// `options.argb`, the colour the mod gives its contents (a potion's). Sky light stays as
+    /// `draw.light`; block light rises to the fluid's own (15 for lava, a look's `light`). No
+    /// face is shaded by direction. Faces are sorted far to near, alpha blended, culled from
+    /// behind and write depth, drawn with the block entities before the level's translucent
+    /// terrain. A stack of 0 draws nothing and is `Ok` without checking `bounds`; a refusal
+    /// draws nothing.
     fn fluid_box(
         &mut self,
         stack: &FluidStack,
@@ -496,6 +500,26 @@ pub trait BlockEntityDrawContext {
         options: FluidBoxOptions,
     ) -> Result<(), FluidBoxError> {
         unimplemented!("BlockEntityDrawContext::draw_fluid_box")
+    }
+    /// Draws `stack` filling `bounds` as [`fluid_box`](Self::fluid_box) does, with only the
+    /// faces `faces` names, each as Mantle draws a `FluidCuboid`'s (`FluidRenderer.renderCuboid`
+    /// and `putTexturedQuad`): a flowing face tiles the fluid's flowing sprite (`block/water_flow`,
+    /// a world model's flowing sprite, a tank-only fluid's still one) at half scale, 8 texels to
+    /// a block; a face's `rotation` turns its texture as Mantle's does, a quarter turn swapping
+    /// its U and V; `double_sided` draws each face facing in too, in the same material. Faces
+    /// are still cut at whole-block lines, so a cuboid within one block gets Mantle's one quad
+    /// a face. `options.render_bottom` is not read; `options.uv_shrink_ratio` applies as for
+    /// `fluid_box`, and Mantle shrinks nothing, so a port passes `0.0`. A rotation
+    /// other than 0, 90, 180 or 270 is [`FluidBoxError::InvalidBox`], and a flowing face
+    /// whose sprite has no layer [`FluidBoxError::MissingSprite`].
+    fn fluid_cuboid(
+        &mut self,
+        stack: &FluidStack,
+        bounds: [f32; 6],
+        faces: FluidFaces,
+        options: FluidBoxOptions,
+    ) -> Result<(), FluidBoxError> {
+        unimplemented!("BlockEntityDrawContext::draw_fluid_cuboid")
     }
 }
 /// What `block_screen_effect_draw` draws with, one per hook call: quads in camera space, in

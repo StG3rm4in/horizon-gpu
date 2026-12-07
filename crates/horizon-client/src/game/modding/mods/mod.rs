@@ -2830,6 +2830,7 @@ mod tests {
                             sprite: None,
                             tint: None,
                             world: Some(Default::default()),
+                            light: None,
                         },
                     ]);
                     register_fluid_models(ExecutionRole::Client);

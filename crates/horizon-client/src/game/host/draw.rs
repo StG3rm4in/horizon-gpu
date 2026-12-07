@@ -346,6 +346,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         self.game
             .native_draw_fluid_box(&mut *self.surface, stack, bounds, options)
     }
+    fn fluid_cuboid(
+        &mut self,
+        stack: &FluidStack,
+        bounds: [f32; 6],
+        faces: FluidFaces,
+        options: FluidBoxOptions,
+    ) -> Result<(), FluidBoxError> {
+        self.game
+            .native_draw_fluid_cuboid(&mut *self.surface, stack, bounds, faces, options)
+    }
 }
 /// [`CameraDrawContext`] on the game's `crate::screen_effects::CameraQuads`.
 pub(crate) struct GameCameraDrawContext<'a, 'g> {

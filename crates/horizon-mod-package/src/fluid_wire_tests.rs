@@ -31,11 +31,13 @@ fn fluid_wire_round_trips_and_truncation() {
             source_conversion: false,
             bucket: true,
         }),
+        light: Some(12),
     });
     round(FluidFile {
         sprite: Some("a:block/brine".into()),
         tint: Some(0x123456),
         world: None,
+        light: None,
     });
 }
 

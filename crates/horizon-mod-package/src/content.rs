@@ -602,6 +602,7 @@ struct FluidFile {
     sprite: Option<String>,
     tint: Option<u32>,
     world: Option<WorldFluid>,
+    light: Option<u8>,
 }
 
 /// What makes a fluid exist in the world: a block holding it, as `minecraft:water`'s does, and
@@ -664,6 +665,10 @@ pub struct FluidLook {
     pub tint: Option<u32>,
     /// How it exists in the world; none for a fluid only a tank holds.
     pub world: Option<WorldFluid>,
+    /// The block light, 0 to 15, a block entity draws it with at least (`FluidType.lightLevel`,
+    /// as Mantle's `FluidRenderer.withBlockLight` reads it); none is 0. Its world block gives
+    /// off no light.
+    pub light: Option<u8>,
 }
 impl FluidLook {
     /// The registry name of its flowing form: `<namespace>:flowing_<path>`.
@@ -1458,11 +1463,15 @@ impl Content {
             if let Some(world) = &file.world {
                 world.check().map_err(|e| format!("{name}: world: {e}"))?;
             }
+            if file.light.is_some_and(|light| light > 15) {
+                return Err(format!("{name}: light is 0 to 15"));
+            }
             let look = FluidLook {
                 id: fluid,
                 sprite: file.sprite,
                 tint: file.tint,
                 world: file.world,
+                light: file.light,
             };
             // Every registry name a fluid takes: its id, and its flowing form if it flows.
             if fluid_names.contains(&look.id)
@@ -3578,12 +3587,14 @@ capabilities = ["registries"]
                     sprite: None,
                     tint: None,
                     world: None,
+                    light: None,
                 },
                 FluidLook {
                     id: "ruby:steam".into(),
                     sprite: Some("ruby:gui/fluids/steam".into()),
                     tint: Some(4291343520),
                     world: None,
+                    light: None,
                 },
             ]
         );
@@ -3597,6 +3608,27 @@ capabilities = ["registries"]
             let e = hmod("fluid", MANIFEST_TEXT, bad).unwrap_err();
             assert!(e.contains("sprite"), "{e}");
         }
+    }
+
+    /// A look's `light` is optional, so files written before it still load, and 0 to 15.
+    #[test]
+    fn a_fluid_declares_a_light_of_0_to_15() {
+        let files: &[(&str, &[u8])] = &[
+            ("data/ruby/horizon/fluid/bare.json", b"{}"),
+            ("data/ruby/horizon/fluid/molten.json", br#"{"light":12}"#),
+        ];
+        let content = hmod("fluid-light", MANIFEST_TEXT, files).unwrap();
+        let lights: Vec<_> = content
+            .fluids
+            .iter()
+            .map(|fluid| (fluid.id.as_str(), fluid.light))
+            .collect();
+        assert_eq!(lights, [("ruby:bare", None), ("ruby:molten", Some(12))]);
+        let bad: &[(&str, &[u8])] = &[("data/ruby/horizon/fluid/x.json", br#"{"light":16}"#)];
+        let e = hmod("fluid-light-16", MANIFEST_TEXT, bad).unwrap_err();
+        assert!(e.contains("light is 0 to 15"), "{e}");
+        let bad: &[(&str, &[u8])] = &[("data/ruby/horizon/fluid/x.json", br#"{"light":-1}"#)];
+        assert!(hmod("fluid-light-negative", MANIFEST_TEXT, bad).is_err());
     }
 
     #[test]

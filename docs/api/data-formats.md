@@ -39,3 +39,5 @@ Worlds are vanilla's format, so any tool that reads a 26.3 world reads a Horizon
 - Benchmark report version 1. The telemetry batch and consent formats are gone: nothing is sent.
 - Content mods can declare mob effects in `data/<id>/horizon/mob_effect/<name>.json` (`category`, `color`).
 - Content mods can declare how a fluid looks on the client in `data/<id>/horizon/fluid/<name>.json` (`sprite`, an atlas sprite id, and `tint`, `0xAARRGGBB`, both optional), as NeoForge's `IClientFluidTypeExtensions`; the fluid needs no block.
+- A fluid look takes an optional `light`, 0 to 15 (`FluidType.lightLevel`): the block light a block entity's fluid box
+  draws the fluid with at least. A package without it is read as before; one over 15 is refused when it loads.

@@ -130,14 +130,20 @@ let options = FluidBoxOptions::new(false, 4.0 / 1024.0);
 draw.fluid_box(&tank.stack, [0.125, 0.0625, 0.125, 0.875, level, 0.875], options)?;
 ```
 
-- The stack is `minecraft:water` or `minecraft:lava` with no components. Any other fluid,
-  an unresolved one or a component patch is `FluidBoxError::UnsupportedFluid`.
-- Each face tiles the fluid's animated still sprite once per block, cut at whole-block lines.
+- The stack is `minecraft:water`, `minecraft:lava`, or a fluid a content mod gives a look
+  (`data/<id>/horizon/fluid/`, see [content mods](../content-mods.md)), one only a tank holds
+  included. An unresolved fluid or one without a look is `FluidBoxError::UnsupportedFluid`.
+- A stack with a component patch is drawn only with `with_argb`, in the colour the mod reads
+  from its components (a potion's); without one it is `FluidBoxError::UnsupportedFluid`.
+- Each face tiles the fluid's animated still sprite once per block, cut at whole-block lines:
+  water's and lava's own, a look's `sprite` or its world model's still sprite.
   Each tile keeps its place in the sprite. The box is not inset. `uv_shrink_ratio` is the
   sprite's `TextureAtlasSprite.uvShrinkRatio` (`0.0..=1.0`), and `render_bottom` adds the bottom face.
-- The colour is the stack's tint (plain water `0xFF3F76E4`, lava white), never the biome's
-  water colour. `with_argb` replaces it, alpha included. Faces have no directional shading.
-  Sky light is the draw's own, and block light rises to the fluid's (lava 15).
+- The colour is the stack's tint (plain water `0xFF3F76E4`, lava white, a look's `tint` with its
+  alpha), never the biome's water colour. A look without a `tint` is white, or water's colour if
+  it names no sprite either. `with_argb` replaces it, alpha included. Faces have no directional
+  shading. Sky light is the draw's own, and block light rises to the fluid's (lava 15, a look's
+  `light`).
 - The faces use a material of their own: sorted far to near, alpha blended, culled from behind,
   and depth-writing. They draw with the block entities, before the level's translucent terrain,
   under shader packs too.
@@ -145,6 +151,40 @@ draw.fluid_box(&tank.stack, [0.125, 0.0625, 0.125, 0.875, level, 0.875], options
   bounds, bounds beyond 1,048,576 blocks, a box of more than 65,536 tiled quads and a ratio out of range are
   `FluidBoxError::InvalidBox`. Missing fluid sprites return
   `FluidBoxError::MissingSprite`. A refusal draws nothing.
+
+### Fluid cuboids with chosen faces
+
+`draw.fluid_cuboid(&stack, bounds, faces, options)` draws the same fluid with only the faces
+`faces` names, as Mantle's `FluidRenderer.renderCuboid` draws a `FluidCuboid`: a faucet's
+stream, a casting table's top, a smeltery seen from inside.
+
+```rust,ignore
+// A faucet's stream: the north face still, the top flowing and turned a quarter.
+let faces = FluidFaces::new([
+    None,                               // down
+    Some(FluidFace::new(true, 90)),     // up
+    Some(FluidFace::STILL),             // north
+    None,                               // south
+    None,                               // west
+    None,                               // east
+]);
+draw.fluid_cuboid(&stack, [0.375, 0.0, 0.0, 0.625, 0.625, 0.25], faces, FluidBoxOptions::new(false, 0.0))?;
+```
+
+- `faces.faces` lists down, up, north, south, west and east; `None` leaves a face out.
+  `FluidFaces::all(FluidFace::STILL)` is a cuboid that names no faces.
+- A flowing face (`FluidFace::new(true, rotation)`) tiles the fluid's flowing sprite at half
+  scale, 8 texels to a block (Mantle's `size = flowing ? 8 : 16`): `block/water_flow`,
+  `block/lava_flow`, a world model's flowing sprite, or a tank-only fluid's still one.
+- `rotation` is 0, 90, 180 or 270 and turns the face's texture as Mantle's `putTexturedQuad`
+  does; at 90 and 270 U and V swap. Any other rotation is `FluidBoxError::InvalidBox`.
+- `with_double_sided()` draws each face facing in as well, in the same material, as the
+  smeltery's `NO_CULL` fluid.
+- Faces are cut at whole-block lines as in `fluid_box`; a cuboid within one block is Mantle's
+  one quad a face. `render_bottom` is not read. `uv_shrink_ratio` applies as in `fluid_box`;
+  Mantle shrinks nothing, so a port passes `0.0`.
+- Colour, light, material and refusals are those of `fluid_box`. A flowing face whose sprite
+  has no layer is `FluidBoxError::MissingSprite`.
 
 ## Before and after a living entity draws
 

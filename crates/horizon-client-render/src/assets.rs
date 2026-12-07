@@ -422,6 +422,11 @@ impl RenderAssets {
                 sprites.insert(name)?;
             }
         }
+        // A fluid only a tank holds has no world model; a block entity's fluid box draws it
+        // from these arrays all the same.
+        for name in crate::fluid_models::tank_sprites() {
+            sprites.insert(&name)?;
+        }
         for stage in 0..10 {
             sprites.insert(&format!("minecraft:block/destroy_stage_{stage}"))?;
             sprites.insert(&format!("minecraft:block/destroy_oit_stage_{stage}"))?;
