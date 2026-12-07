@@ -2,7 +2,7 @@ use super::*;
 use mod_api::__private::game::RegistrationContextNew;
 use mod_api::{
     ClientHost, ItemStack, SpecialModelPart, SpecialModelRenderer, SpecialModelRendererRegistry,
-    SpecialModelRenderers, Tag,
+    SpecialModelRenderers, Tag, TextureOverride,
 };
 /// Draws `model` once per item of the stack, a block apart, tinted by the config's `tint`;
 /// refuses a stack of more than 8.
@@ -25,9 +25,17 @@ impl SpecialModelRenderer for Row {
                 SpecialModelPart::new(self.0)
                     .translated([i as f32, 0.0, 0.0])
                     .with_tints(vec![*tint as u32])
+                    .with_textures(textures())
             })
             .collect())
     }
+}
+/// Texture overrides of both sources, so that both cross.
+fn textures() -> Vec<TextureOverride> {
+    vec![
+        TextureOverride::block("leg", "minecraft:oak_planks"),
+        TextureOverride::sprite("#top", "wire_test:block/top"),
+    ]
 }
 pub(super) fn register(renderers: &mut dyn SpecialModelRenderers) {
     renderers.register(
@@ -100,10 +108,13 @@ fn wire_loopback_special_model_renderers_register_and_answer_alike_for_native_an
                 assert_eq!(
                     parts,
                     [
-                        SpecialModelPart::new("wire_test:item/pan").with_tints(vec![0x7F11_2233]),
+                        SpecialModelPart::new("wire_test:item/pan")
+                            .with_tints(vec![0x7F11_2233])
+                            .with_textures(textures()),
                         SpecialModelPart::new("wire_test:item/pan")
                             .translated([1.0, 0.0, 0.0])
-                            .with_tints(vec![0x7F11_2233]),
+                            .with_tints(vec![0x7F11_2233])
+                            .with_textures(textures()),
                     ],
                     "guest {guest}"
                 );

@@ -749,6 +749,10 @@ impl BlockEntities {
     pub fn mods_in(&self, chunk: (i32, i32)) -> impl Iterator<Item = &Pos> {
         self.mods.get(&chunk).into_iter().flatten()
     }
+    /// Every mod block entity, in no order; one taken out is listed too.
+    pub fn mods(&self) -> impl Iterator<Item = &Pos> {
+        self.mods.values().flatten()
+    }
     /// The positions of the block entities in `chunk` (`LevelChunk.getBlockEntities`), in no
     /// order; one taken out for its tick is not among them until `put`.
     pub fn in_chunk(&self, chunk: (i32, i32)) -> impl Iterator<Item = &Pos> {

@@ -104,8 +104,47 @@ pub struct ResolvedCuboidModel {
     geometry: Option<Arc<CuboidModel>>,
     generated: bool,
     loader: Option<ResolvedLoader>,
+    /// Each slot whose final definition is a `#reference`, with the slot it names (no `#`):
+    /// what `textures` flattened away, for [`Self::texture_names`]. Its strings are the merged
+    /// slots' own, already charged to the resolve's work.
+    references: BTreeMap<String, String>,
+}
+/// How many names [`ResolvedCuboidModel::texture_names`] yields at most: a cyclic alias has no
+/// material, and no vanilla or Mantle chain is longer than a few links.
+const MAX_TEXTURE_NAMES: u8 = 8;
+/// The slot names a face's texture passes through, nearest first: the slot the face names, then
+/// each slot its `#reference` names in turn ([`ResolvedCuboidModel::texture_names`]).
+#[derive(Clone, Debug)]
+pub struct TextureNames<'a> {
+    references: &'a BTreeMap<String, String>,
+    next: Option<&'a str>,
+    left: u8,
+}
+impl<'a> Iterator for TextureNames<'a> {
+    type Item = &'a str;
+    fn next(&mut self) -> Option<&'a str> {
+        let current = self.next.take()?;
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        self.next = self.references.get(current).map(String::as_str);
+        Some(current)
+    }
 }
 impl ResolvedCuboidModel {
+    /// The slot names `slot` (a face's `#name`, or an obj material's slot) passes through
+    /// before it reaches its material, nearest first: `slot` without its `#`, then each slot a
+    /// `#reference` names. Mantle's `RetexturedModel` retextures a face when any of them is a
+    /// retextured name. An empty `slot` yields nothing.
+    pub fn texture_names<'a>(&'a self, slot: &'a str) -> TextureNames<'a> {
+        let slot = slot.strip_prefix('#').unwrap_or(slot);
+        TextureNames {
+            references: &self.references,
+            next: (!slot.is_empty()).then_some(slot),
+            left: MAX_TEXTURE_NAMES,
+        }
+    }
     /// Geometry from a custom loader, baked after the elements.
     pub fn loader(&self) -> Option<&ResolvedLoader> {
         self.loader.as_ref()
@@ -491,6 +530,13 @@ impl ModelLibrary {
                 }
             }
         }
+        let references = slots
+            .iter()
+            .filter_map(|(name, slot)| match slot {
+                TextureSlot::Reference(target) => Some((name.clone(), target.clone())),
+                TextureSlot::Material(_) => None,
+            })
+            .collect();
         Ok(ResolvedCuboidModel {
             ambient_occlusion,
             gui_light,
@@ -501,6 +547,7 @@ impl ModelLibrary {
             geometry,
             generated,
             loader,
+            references,
         })
     }
     /// A registered loader's quads for `config`, asked once per library.

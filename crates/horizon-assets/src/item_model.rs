@@ -1307,6 +1307,9 @@ pub struct SpecialPart {
     /// ARGB per tint index, as an item model's `tints`; a quad whose index is past them draws
     /// white.
     pub tints: Vec<i32>,
+    /// Texture names of the model (without `#`) drawn with other sprites, each with its sprite
+    /// (Mantle's retextured item models), one per name; empty for the model as its packs have it.
+    pub textures: Vec<(String, String)>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {

@@ -2,6 +2,7 @@
 //! level's mesh job (`viewed_meshing`) run the same mesher with the same settings.
 use super::{MeshSettings, Streaming, WorkerContext};
 use crate::mesher::{MeshScratch, MeshTables, Mesher, Region, SectionMesh, borrow};
+use crate::retexture::SectionRetexture;
 use horizon_world::block_render::FaceVisibility;
 use std::sync::Arc;
 
@@ -10,7 +11,9 @@ use std::sync::Arc;
 /// the tables it was made from.
 pub(super) type Faces = Option<(Arc<MeshTables>, FaceVisibility)>;
 
-/// Section `sy` of `region`'s centre column, into `recycled`'s buffers.
+/// Section `sy` of `region`'s centre column, into `recycled`'s buffers, with `retexture`'s swaps
+/// (`crate::retexture`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mesh_section(
     context: &WorkerContext,
     settings: &MeshSettings,
@@ -19,6 +22,7 @@ pub(super) fn mesh_section(
     region: &Region,
     sy: i32,
     recycled: SectionMesh,
+    retexture: Option<&SectionRetexture>,
 ) -> SectionMesh {
     let visibility = match faces.take() {
         Some((tables, visibility)) if Arc::ptr_eq(&tables, &context.tables) => visibility,
@@ -45,7 +49,7 @@ pub(super) fn mesh_section(
         biomes: &context.biomes,
         visibility,
     };
-    let mut mesh = mesher.mesh_reusing(&borrow(region), sy, recycled, scratch);
+    let mut mesh = mesher.mesh_retextured(&borrow(region), sy, recycled, scratch, retexture);
     if settings.shader_pack {
         mesh.apply_block_layers(&settings.block_layers, &context.tables);
     }

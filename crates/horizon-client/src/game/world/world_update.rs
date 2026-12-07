@@ -196,6 +196,8 @@ impl Game<'_> {
         if self.streaming.share_relight {
             horizon_client::light::set_relight_runner(horizon_client::parallel::run_indexed);
         }
+        // Retextured block entities that changed mark their sections before this frame meshes.
+        self.refresh_retextures();
         let plan = horizon_client::spans::time("streaming_plan", || {
             let mut step = self.streaming.begin_plan_update(&mut self.world);
             loop {

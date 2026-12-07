@@ -247,6 +247,7 @@ impl Streaming {
         let context = self.shared.context.read().unwrap().clone();
         let settings = self.mesh_settings();
         let mut uploads = Vec::new();
+        let retextures = &world.retextures;
         mesh_within_budget(
             &player,
             &nearby,
@@ -267,6 +268,7 @@ impl Streaming {
                     &regions[&(x, z)],
                     sy,
                     recycled,
+                    retextures.section((x, sy, z)).as_deref(),
                 );
                 self.sequence += 1;
                 self.compile_started.insert((x, sy, z), self.sequence);

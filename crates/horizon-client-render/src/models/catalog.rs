@@ -3,7 +3,7 @@
 //! resource-pack reloads remain separate work.
 use crate::{Result, sprites::Sprites};
 use horizon_assets::{
-    bake::{BlockModelTransform, ModelQuad, RenderType, bake_block_model},
+    bake::{BlockModelTransform, ModelQuad, RenderType, bake_block_model_named},
     blockstate::{
         BlockStateDefinition, BlockStateFile, Variant, VariantSet,
         bind::{Properties, PropertySchema, PropertyValues, SelectedModels},
@@ -102,6 +102,10 @@ pub struct BakedFace {
     /// The quad's own UVs in `TerrainVertex` fixed point, which the mesh
     /// otherwise recomputes for every face of every block.
     pub uv_fixed: [[u16; 2]; 4],
+    /// The texture names the face's sprite was reached through, as a chain of
+    /// [`StateModels::texture_chain`]; 0 for none (a face not baked from a named slot).
+    /// A retextured block entity swaps the sprite of a face whose chain holds one of its names.
+    pub texture: u16,
 }
 impl BakedFace {
     pub fn new(
@@ -121,7 +125,51 @@ impl BakedFace {
             fusion,
             shapes,
             uv_fixed,
+            texture: 0,
         }
+    }
+}
+/// The texture names baked faces were reached through ([`BakedFace::texture`]), interned: each
+/// name once, and each chain of them (a face's slot, then the slots its `#references` pass
+/// through) once. Ids start at 1: 0 is no name and no chain, as is anything past `u16::MAX`.
+#[derive(Default)]
+pub struct TextureChains {
+    names: BTreeMap<Box<str>, u16>,
+    chains: BTreeMap<Box<[u16]>, u16>,
+    /// Each chain by its id less one.
+    by_id: Vec<Box<[u16]>>,
+    scratch: Vec<u16>,
+}
+impl TextureChains {
+    /// The id of the chain `names` make, interning it and its names; 0 for no names.
+    fn intern(&mut self, names: horizon_assets::resolve::TextureNames<'_>) -> u16 {
+        self.scratch.clear();
+        for name in names {
+            let id = match self.names.get(name) {
+                Some(&id) => id,
+                None => {
+                    let Ok(id) = u16::try_from(self.names.len() + 1) else {
+                        return 0;
+                    };
+                    self.names.insert(name.into(), id);
+                    id
+                }
+            };
+            self.scratch.push(id);
+        }
+        if self.scratch.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.chains.get(self.scratch.as_slice()) {
+            return id;
+        }
+        let Ok(id) = u16::try_from(self.by_id.len() + 1) else {
+            return 0;
+        };
+        let chain: Box<[u16]> = self.scratch.as_slice().into();
+        self.chains.insert(chain.clone(), id);
+        self.by_id.push(chain);
+        id
     }
 }
 pub struct BakedModel {
@@ -201,6 +249,8 @@ pub struct StateModels {
     baked: Vec<(Variant, BakedModel)>,
     /// Standalone models by id: their index in `baked`.
     standalone: BTreeMap<String, u32>,
+    /// The texture names of the faces of `baked` ([`BakedFace::texture`]).
+    texture_chains: TextureChains,
 }
 fn key(variant: &Variant) -> VariantKey {
     (variant.model.clone(), variant.rotations, variant.uv_lock)
@@ -208,16 +258,19 @@ fn key(variant: &Variant) -> VariantKey {
 /// Bakes model `name` of `library`, turned and UV-locked as a variant says.
 fn bake_variant(
     sprites: &mut Sprites,
+    chains: &mut TextureChains,
     library: &horizon_assets::resolve::ModelLibrary,
     name: &str,
     turns: [u8; 3],
     lock: bool,
 ) -> Result<BakedModel> {
-    bake_resolved(sprites, &library.resolve(name)?, turns, lock)
+    bake_resolved(sprites, chains, &library.resolve(name)?, turns, lock)
 }
-/// Bakes a resolved `model`, turned and UV-locked as a variant says.
+/// Bakes a resolved `model`, turned and UV-locked as a variant says; its faces' texture names
+/// go into `chains`.
 fn bake_resolved(
     sprites: &mut Sprites,
+    chains: &mut TextureChains,
     model: &horizon_assets::resolve::ResolvedCuboidModel,
     turns: [u8; 3],
     lock: bool,
@@ -226,9 +279,14 @@ fn bake_resolved(
         .material("particle")?
         .map(|material| sprites.insert(&material.sprite))
         .transpose()?;
-    let faces: Vec<BakedFace> = bake_block_model(model, BlockModelTransform::new(turns, lock))?
+    let (quads, textures) =
+        bake_block_model_named(model, BlockModelTransform::new(turns, lock), &mut |names| {
+            chains.intern(names)
+        })?;
+    let faces: Vec<BakedFace> = quads
         .into_iter()
-        .map(|quad| {
+        .zip(textures)
+        .map(|(quad, texture)| {
             let layer = sprites.insert(&quad.material.sprite)?;
             // A model's `render_type` replaces the pass its sprite would pick.
             let (translucent, opaque) = match quad.render_type {
@@ -240,7 +298,9 @@ fn bake_resolved(
                     sprites.region_opaque(layer, &quad.uv),
                 ),
             };
-            Ok(BakedFace::new(quad, layer, opaque, translucent, None))
+            let mut face = BakedFace::new(quad, layer, opaque, translucent, None);
+            face.texture = texture;
+            Ok(face)
         })
         .collect::<Result<_>>()?;
     let cube = super::cube::cube_styles(&faces);
@@ -257,6 +317,7 @@ fn bake_resolved(
 fn bake_form(
     root: &crate::resource_source::ResourceSource,
     sprites: &mut Sprites,
+    chains: &mut TextureChains,
     models: &crate::model_library::ParsedModels,
     form: &mod_api::StandaloneModelForm,
 ) -> Result<BakedModel> {
@@ -269,7 +330,7 @@ fn bake_form(
             ..
         } => {
             let library = models.block_library(root, vec![model.clone()])?;
-            bake_variant(sprites, &library, model, *turns, *uvlock)
+            bake_variant(sprites, chains, &library, model, *turns, *uvlock)
         }
         StandaloneModelForm::Combined { parts, .. } => {
             let library = models.block_library(root, parts.clone())?;
@@ -280,7 +341,7 @@ fn bake_form(
                 cube: None,
             };
             for part in parts {
-                let baked = bake_variant(sprites, &library, part, [0; 3], false)?;
+                let baked = bake_variant(sprites, chains, &library, part, [0; 3], false)?;
                 if combined.particle.is_none() {
                     combined.particle = baked.particle;
                 }
@@ -538,8 +599,9 @@ impl StateModels {
         sprites.prefetch(named);
         let mut baked = Vec::with_capacity(variants.len());
         let mut index = BTreeMap::new();
+        let mut texture_chains = TextureChains::default();
         for ((name, turns, lock), model) in variants.into_iter().zip(resolved) {
-            let model = bake_resolved(sprites, &model?, turns, lock)?;
+            let model = bake_resolved(sprites, &mut texture_chains, &model?, turns, lock)?;
             index.insert((name.clone(), turns, lock), baked.len() as u32);
             let variant = Variant {
                 model: name,
@@ -565,6 +627,7 @@ impl StateModels {
             single_models,
             baked,
             standalone: BTreeMap::new(),
+            texture_chains,
         })
     }
     /// Bakes `names`, models no blockstate needs to name (vanilla's
@@ -592,9 +655,10 @@ impl StateModels {
                 self.standalone.insert(name.clone(), i as u32);
                 continue;
             }
+            let chains = &mut self.texture_chains;
             let model = models
                 .block_library(root, vec![name.clone()])
-                .and_then(|library| bake_variant(sprites, &library, name, [0; 3], false));
+                .and_then(|library| bake_variant(sprites, chains, &library, name, [0; 3], false));
             match model {
                 Ok(model) => {
                     self.standalone
@@ -625,7 +689,7 @@ impl StateModels {
             if self.standalone.contains_key(id) {
                 continue;
             }
-            let result = bake_form(root, sprites, models, &entry.form);
+            let result = bake_form(root, sprites, &mut self.texture_chains, models, &entry.form);
             match result {
                 Ok(model) => {
                     self.standalone
@@ -690,6 +754,20 @@ impl StateModels {
     ) -> Result<Vec<(&Variant, &BakedModel)>> {
         // Blocks use their position seed; contained/displayed blocks can supply one.
         self.collect_seeded(state, position_seed(position))
+    }
+    /// The id of texture name `name` (a model's slot, `leg`, without its `#`) when a baked face's
+    /// texture passes through it ([`BakedFace::texture`]); `None` when no face's does.
+    pub fn texture_name(&self, name: &str) -> Option<u16> {
+        self.texture_chains.names.get(name).copied()
+    }
+    /// The name ids of texture chain `chain` ([`BakedFace::texture`]), nearest first: the face's
+    /// own slot, then each slot its `#references` pass through. Empty for 0 and unknown ids.
+    #[inline]
+    pub fn texture_chain(&self, chain: u16) -> &[u16] {
+        usize::from(chain)
+            .checked_sub(1)
+            .and_then(|index| self.texture_chains.by_id.get(index))
+            .map_or(&[][..], |chain| &chain[..])
     }
     /// `BlockStateModel.particleMaterial`: the particle sprite layer of the
     /// state's first variant (see `CompiledChoices::particle_variant`).
@@ -1171,6 +1249,7 @@ mod tests {
             .unwrap();
             bake_resolved(
                 &mut Sprites::default(),
+                &mut TextureChains::default(),
                 &library.resolve("horizon:test").unwrap(),
                 turns,
                 false,
@@ -1359,6 +1438,7 @@ mod tests {
             .unwrap();
             let baked = bake_resolved(
                 &mut Sprites::default(),
+                &mut TextureChains::default(),
                 &library.resolve(name).unwrap(),
                 [0; 3],
                 false,
@@ -1409,6 +1489,7 @@ mod tests {
             single_models: vec![Some(0), None, None],
             baked,
             standalone: BTreeMap::new(),
+            texture_chains: TextureChains::default(),
         };
 
         let first_flags = catalog.cull_flags();
@@ -1481,6 +1562,7 @@ mod tests {
         .unwrap();
         let baked = bake_resolved(
             &mut Sprites::default(),
+            &mut TextureChains::default(),
             &library.resolve("horizon:panel").unwrap(),
             [0; 3],
             false,
@@ -1527,6 +1609,59 @@ mod tests {
             model.faces.clear();
         }
         assert_eq!(catalog.cull_flags()[0], CullFlags::EMPTY);
+    }
+
+    /// Each face keeps the slot names its texture was reached through, nearest first, interned
+    /// once for the catalog; a face of the same chain shares its id.
+    #[test]
+    fn faces_keep_the_texture_names_they_were_reached_through() {
+        let json = serde_json::json!({
+            "textures": {"leg": "horizon:block/oak", "top": "#leg", "side": "horizon:block/stone"},
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 16, 16],
+                "faces": {
+                    "down": {"texture": "#side"},
+                    "up": {"texture": "#top"},
+                    "north": {"texture": "#top"}
+                }
+            }]
+        })
+        .to_string();
+        let model = horizon_assets::model::CuboidModel::from_json(&json).unwrap();
+        let library = horizon_assets::resolve::ModelLibrary::new(BTreeMap::from([(
+            "horizon:table".to_owned(),
+            model,
+        )]))
+        .unwrap();
+        let mut chains = TextureChains::default();
+        let baked = bake_resolved(
+            &mut Sprites::default(),
+            &mut chains,
+            &library.resolve("horizon:table").unwrap(),
+            [0; 3],
+            false,
+        )
+        .unwrap();
+        let catalog = StateModels {
+            baked: vec![(
+                Variant {
+                    model: "horizon:table".to_owned(),
+                    rotations: [0; 3],
+                    uv_lock: false,
+                },
+                baked,
+            )],
+            texture_chains: chains,
+            ..StateModels::default()
+        };
+        let [side, top, leg] = ["side", "top", "leg"].map(|n| catalog.texture_name(n).unwrap());
+        let faces = &catalog.model_by_slot(0).unwrap().faces;
+        assert_eq!(catalog.texture_chain(faces[0].texture), [side]);
+        assert_eq!(catalog.texture_chain(faces[1].texture), [top, leg]);
+        assert_eq!(faces[1].texture, faces[2].texture);
+        assert_eq!(catalog.texture_name("absent"), None);
+        assert!(catalog.texture_chain(0).is_empty());
+        assert!(catalog.texture_chain(u16::MAX).is_empty());
     }
 }
 

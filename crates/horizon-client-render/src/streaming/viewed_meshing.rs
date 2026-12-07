@@ -103,6 +103,8 @@ impl MeshSource {
                     region,
                     sy,
                     SectionMesh::default(),
+                    // A viewed level's block entities are not retextured.
+                    None,
                 )
             }
             Kind::Custom(mesh) => mesh(region, sy),

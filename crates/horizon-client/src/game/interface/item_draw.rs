@@ -187,9 +187,14 @@ impl ItemEnv for Env<'_, '_> {
         config: &std::sync::Arc<horizon_core::nbt::Tag>,
         stack: &StackView,
     ) -> Option<horizon_assets::item_model::PreparedParts> {
-        super::native_special_renderers::parts(self.game, slot, config, stack, |parts| {
-            self.game.pack.item_renderer.prepare_parts(base, parts)
-        })
+        super::native_special_renderers::parts(
+            self.game,
+            slot,
+            config,
+            stack,
+            |block| self.game.block_particle_sprite_of(block),
+            |parts| self.game.pack.item_renderer.prepare_parts(base, parts),
+        )
     }
     fn stack_fluid(&self, stack: &StackView) -> Option<&str> {
         // Vanilla's items keep vanilla's closed set; only a mod's own item asks its parts.

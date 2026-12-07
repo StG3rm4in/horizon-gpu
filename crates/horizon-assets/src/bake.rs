@@ -3,7 +3,7 @@ use crate::{
     json::*,
     model::*,
     obj::{MtlTexture, ObjFace, ObjModel},
-    resolve::{ResolvedCuboidModel, ResolvedLoader},
+    resolve::{ResolvedCuboidModel, ResolvedLoader, TextureNames},
 };
 mod transform;
 pub use transform::BlockModelTransform;
@@ -220,21 +220,52 @@ pub fn bake_block_model(
 ) -> Result<Vec<ModelQuad>> {
     bake_elements(model, transform, true)
 }
+/// [`bake_block_model`], plus for each quad what `name` answers for the slot names its texture
+/// passes through ([`ResolvedCuboidModel::texture_names`], of the composite child the quad comes
+/// from); a quad an obj material names by sprite rather than by slot gets 0 without a call.
+pub fn bake_block_model_named(
+    model: &ResolvedCuboidModel,
+    transform: BlockModelTransform,
+    name: &mut dyn FnMut(TextureNames<'_>) -> u16,
+) -> Result<(Vec<ModelQuad>, Vec<u16>)> {
+    let mut output = Vec::new();
+    let mut names = Some(Names {
+        name,
+        ids: Vec::new(),
+    });
+    bake_into(model, transform, true, &mut output, &mut names)?;
+    let ids = names.map(|names| names.ids).unwrap_or_default();
+    debug_assert_eq!(ids.len(), output.len());
+    Ok((output, ids))
+}
+/// What [`bake_block_model_named`] collects beside the quads, one id per quad.
+struct Names<'a> {
+    name: &'a mut dyn FnMut(TextureNames<'_>) -> u16,
+    ids: Vec<u16>,
+}
+/// Notes the id of the quad just pushed: `slot`'s names in `model`, or 0 for none.
+fn note(names: &mut Option<Names<'_>>, model: &ResolvedCuboidModel, slot: Option<&str>) {
+    if let Some(names) = names {
+        let id = slot.map_or(0, |slot| (names.name)(model.texture_names(slot)));
+        names.ids.push(id);
+    }
+}
 fn bake_elements(
     model: &ResolvedCuboidModel,
     transform: BlockModelTransform,
     skip_flat: bool,
 ) -> Result<Vec<ModelQuad>> {
     let mut output = Vec::new();
-    bake_into(model, transform, skip_flat, &mut output)?;
+    bake_into(model, transform, skip_flat, &mut output, &mut None)?;
     Ok(output)
 }
-/// The elements, then what the model's loader adds.
+/// The elements, then what the model's loader adds; with `names`, each quad's texture names too.
 fn bake_into(
     model: &ResolvedCuboidModel,
     transform: BlockModelTransform,
     skip_flat: bool,
     output: &mut Vec<ModelQuad>,
+    names: &mut Option<Names<'_>>,
 ) -> Result<()> {
     let render_type = model
         .render_type
@@ -269,12 +300,13 @@ fn bake_into(
                 transform,
                 render_type,
             )?);
+            note(names, model, Some(face.texture.as_str()));
         }
     }
     match model.loader() {
         Some(ResolvedLoader::Composite(children)) => {
             for child in children {
-                bake_into(child, transform, skip_flat, output)?;
+                bake_into(child, transform, skip_flat, output, names)?;
             }
         }
         Some(ResolvedLoader::Obj {
@@ -282,12 +314,15 @@ fn bake_into(
             flip_v,
             shade,
             hidden,
-        }) => bake_obj(model, obj, *flip_v, *shade, hidden, transform, output)?,
+        }) => bake_obj(
+            model, obj, *flip_v, *shade, hidden, transform, output, names,
+        )?,
         Some(ResolvedLoader::Obj { model: None, .. }) | None => {}
         Some(ResolvedLoader::Registered(quads)) => {
             for quad in quads.iter() {
-                if let Some(quad) = loader_quad(model, quad, transform, render_type)? {
-                    output.push(quad);
+                if let Some(baked) = loader_quad(model, quad, transform, render_type)? {
+                    output.push(baked);
+                    note(names, model, Some(quad.texture.as_str()));
                 }
             }
         }
@@ -327,6 +362,7 @@ fn loader_quad(
     }))
 }
 /// Obj faces are unculled quads in block units; the blockstate transform moves them whole.
+#[allow(clippy::too_many_arguments)]
 fn bake_obj(
     model: &ResolvedCuboidModel,
     obj: &ObjModel,
@@ -335,6 +371,7 @@ fn bake_obj(
     hidden: &std::collections::BTreeSet<String>,
     transform: BlockModelTransform,
     output: &mut Vec<ModelQuad>,
+    names: &mut Option<Names<'_>>,
 ) -> Result<()> {
     let render_type = model
         .render_type
@@ -354,6 +391,7 @@ fn bake_obj(
                     render_type,
                     transform,
                 ));
+                note(names, model, None);
                 continue;
             }
             Some(MtlTexture::Slot(slot)) => slot,
@@ -376,6 +414,7 @@ fn bake_obj(
             render_type,
             transform,
         ));
+        note(names, model, Some(slot.as_str()));
     }
     Ok(())
 }
@@ -627,6 +666,58 @@ mod loader_tests {
         let looping = r#"{"loader":"neoforge:composite","children":{"a":{"parent":"t:loop"}}}"#;
         let library = library(&[("t:loop", looping)], &[]);
         assert!(library.resolve("t:loop").is_err());
+    }
+    /// Each quad's texture names, joined, as [`bake_block_model_named`] hands them out.
+    fn named(library: &ModelLibrary, name: &str) -> (Vec<ModelQuad>, Vec<u16>, Vec<String>) {
+        let mut seen = Vec::new();
+        let (quads, ids) = bake_block_model_named(
+            &library.resolve(name).unwrap(),
+            BlockModelTransform::new([0; 3], false),
+            &mut |names| {
+                seen.push(names.collect::<Vec<_>>().join(">"));
+                seen.len() as u16
+            },
+        )
+        .unwrap();
+        (quads, ids, seen)
+    }
+    #[test]
+    fn texture_names_follow_references_nearest_first() {
+        let table = r##"{"textures":{"leg":"block/oak","top":"#leg","loop":"#loop"},
+            "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#top"}}}]}"##;
+        let library = library(&[("t:table", table)], &[]);
+        let model = library.resolve("t:table").unwrap();
+        assert_eq!(
+            model.texture_names("#top").collect::<Vec<_>>(),
+            ["top", "leg"]
+        );
+        assert_eq!(model.texture_names("leg").collect::<Vec<_>>(), ["leg"]);
+        assert_eq!(
+            model.texture_names("#absent").collect::<Vec<_>>(),
+            ["absent"]
+        );
+        assert_eq!(model.texture_names("").count(), 0);
+        // A cyclic alias stops after a few names instead of looping.
+        assert_eq!(model.texture_names("#loop").count(), 8);
+    }
+    #[test]
+    fn named_bake_gives_every_quad_its_names_and_the_same_quads() {
+        let table = r##"{"textures":{"leg":"block/oak","top":"#leg","side":"block/stone"},
+            "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+            "up":{"texture":"#top"},"down":{"texture":"#side"},"north":{"texture":"#leg"}}}]}"##;
+        let library = library(
+            &[("t:table", table), ("t:cube", CUBE), ("t:comp", COMPOSITE)],
+            &[],
+        );
+        let (quads, ids, seen) = named(&library, "t:table");
+        assert_eq!(quads, bake(&library, "t:table"));
+        assert_eq!(ids, [1, 2, 3]);
+        assert_eq!(seen, ["side", "top>leg", "leg"]);
+        // A composite's quads are named in their children's slots, one id per quad.
+        let (quads, ids, seen) = named(&library, "t:comp");
+        assert_eq!(quads, bake(&library, "t:comp"));
+        assert_eq!(ids.len(), quads.len());
+        assert_eq!(seen, ["all", "all"]);
     }
 
     /// Resolved composite children, all levels.

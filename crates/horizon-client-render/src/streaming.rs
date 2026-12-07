@@ -292,7 +292,16 @@ enum Job {
     Decorate(i32, i32, Box<[Proto; 9]>, Vec<(usize, Chunk)>),
     Finish(Proto),
     Light(i32, i32, Box<Region>, u64, bool),
-    Mesh(i32, i32, i32, Arc<Region>, u64, MeshSettings),
+    /// A section to mesh, with the swaps of its retextured block entities (`crate::retexture`).
+    Mesh(
+        i32,
+        i32,
+        i32,
+        Arc<Region>,
+        u64,
+        MeshSettings,
+        Option<Arc<crate::retexture::SectionRetexture>>,
+    ),
     /// Proto chunks checked out to be saved (`ChunkGenerator::save_protos`),
     /// off the main thread like vanilla's IOWorker.
     Save(Vec<ProtoSave>),
@@ -1652,7 +1661,7 @@ impl<G: ChunkGenerator> Jobs<G> {
                 };
                 Done::Lit(x, z, light_chunk(&borrow(&region), light, sky), seq)
             }
-            Job::Mesh(x, sy, z, region, seq, settings) => {
+            Job::Mesh(x, sy, z, region, seq, settings, retexture) => {
                 let context = shared.context.read().unwrap().clone();
                 let recycled = shared.meshes.lock().unwrap().take();
                 let mesh = mesh_section(
@@ -1663,6 +1672,7 @@ impl<G: ChunkGenerator> Jobs<G> {
                     &region,
                     sy,
                     recycled,
+                    retexture.as_deref(),
                 );
                 Done::Meshed(x, sy, z, mesh, seq)
             }
@@ -4358,7 +4368,15 @@ fn submit_mesh_candidates(
                 at: Some((x, z)),
                 bias,
                 order: *order,
-                job: Job::Mesh(x, sy, z, region.clone(), *sequence, settings.clone()),
+                job: Job::Mesh(
+                    x,
+                    sy,
+                    z,
+                    region.clone(),
+                    *sequence,
+                    settings.clone(),
+                    world.retextures.section((x, sy, z)),
+                ),
             });
             submitted += 1;
             remaining -= 1;
@@ -5605,7 +5623,7 @@ mod tests {
         let drain_sections = |queue: &mut BinaryHeap<Queued>| -> Vec<(i32, i32, i32)> {
             let mut out = Vec::new();
             while let Some(item) = queue.pop() {
-                if let Job::Mesh(x, sy, z, _, _, _) = item.job {
+                if let Job::Mesh(x, sy, z, ..) = item.job {
                     out.push((x, sy, z));
                 }
             }

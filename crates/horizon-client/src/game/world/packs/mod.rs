@@ -570,6 +570,12 @@ impl Game<'_> {
         // Kept mod block entities name the old atlas's sprites, and their view distances the old
         // registry's states.
         self.kept_block_entities.get_mut().clear();
+        // Retextured block entities' swaps name the old sprite layers and texture names: each
+        // level's are asked again.
+        self.world.retextures.clear();
+        for level in self.levels.parked.values_mut() {
+            level.world.retextures.clear();
+        }
         self.live_scenes.get_mut().clear();
         self.mod_view_distances.take();
         // The atlas's sprites moved: the particle engine re-reads every rect

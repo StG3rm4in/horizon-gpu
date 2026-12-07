@@ -1054,6 +1054,21 @@ impl super::Game<'_> {
             self.native_block_entity_render_bounding_box(pos, block, state, &api, bounds);
         }
     }
+    pub(in crate::game) fn api_block_entity_retexture(
+        &self,
+        pos: [i32; 3],
+        block: &str,
+        state: horizon_world::registry::BlockStateId,
+        entity: &crate::containers::ModBlockEntity,
+        textures: &mut Vec<mod_api::TextureOverride>,
+    ) {
+        if !mod_api::__private::has_part_hook(mod_api::HookId::BlockEntityRetexture) {
+            return;
+        }
+        if let Ok(api) = entity.try_into_api() {
+            self.native_block_entity_retexture(pos, block, state, &api, textures);
+        }
+    }
     /// Shared click metadata borrows the already-converted API snapshot for this call.
     pub(in crate::game) fn block_click<'a>(
         &mut self,

@@ -141,6 +141,9 @@ pub struct World {
     pub modified: ModifiedChunks,
     /// Block entities, and the order they tick in.
     pub block_entities: crate::block_entities::BlockEntities,
+    /// The sprites mods' block entities swap into their block models (`block_entity_retexture`),
+    /// as the client last resolved them, for the mesher; empty while no mod retextures any.
+    pub retextures: crate::retexture::Retextures,
     /// Carrier transfer fences: the world cells and carriers locked
     /// while a carrier operation runs between prepared and committed
     /// (the game's carrier transfers). Empty, one load, when no
@@ -391,6 +394,7 @@ impl World {
             attachment_landings: FxHashSet::default(),
             capability_generations: Default::default(),
             block_entities: Default::default(),
+            retextures: Default::default(),
             carrier_fences: Default::default(),
             carrier_data_existed_at_open: false,
             chest_openers: FxHashMap::default(),

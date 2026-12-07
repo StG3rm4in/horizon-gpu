@@ -29,6 +29,7 @@ use crate::{
     chunk::{Chunk, MIN_Y},
     graphics::LeafCullingMode,
     models::catalog::{BakedFace, CullFlags},
+    retexture::{SectionRetexture, Swap, swapped_layer},
 };
 use horizon_assets::model::Direction as ModelDirection;
 use horizon_core::{biome::BiomeZoom, geometry::Direction, position::BlockPos};
@@ -1886,6 +1887,8 @@ pub(crate) mod look_tests;
 #[cfg(test)]
 mod opaque_ice_tests;
 #[cfg(test)]
+mod retexture_tests;
+#[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]
 mod tint_tests;
@@ -2519,8 +2522,21 @@ impl Mesher<'_> {
         &mut self,
         region: &[[Option<&Chunk>; 3]; 3],
         sy: i32,
+        out: SectionMesh,
+        scratch: &mut MeshScratch,
+    ) -> SectionMesh {
+        self.mesh_retextured(region, sy, out, scratch, None)
+    }
+    /// [`Self::mesh_reusing`], with the swaps of the section's retextured block entities
+    /// (`crate::retexture`): their faces reached through a swapped texture name draw its sprite.
+    /// `None` meshes exactly as `mesh_reusing` does.
+    pub fn mesh_retextured(
+        &mut self,
+        region: &[[Option<&Chunk>; 3]; 3],
+        sy: i32,
         mut out: SectionMesh,
         scratch: &mut MeshScratch,
+        retexture: Option<&SectionRetexture>,
     ) -> SectionMesh {
         out.clear();
         let center = region[1][1].expect("centre chunk");
@@ -2783,6 +2799,11 @@ impl Mesher<'_> {
                     let interior_leaf = state.leaves
                         && self.leaf_culling.is_interior()
                         && leaf.interior(self.leaf_culling, x, y, z);
+                    // Only a block entity's block is retextured.
+                    let swaps = match retexture {
+                        Some(retexture) if state.block_entity => retexture.block(x, y, z),
+                        _ => None,
+                    };
                     let connected = &self.render.connected;
                     let start = [out.solid.len(), out.translucent.len()];
                     let mut tint0: Option<Option<u32>> = None;
@@ -2838,6 +2859,7 @@ impl Mesher<'_> {
                                 (id, state),
                                 world,
                                 interior_leaf,
+                                swaps,
                             );
                         }
                     }
@@ -2885,8 +2907,10 @@ impl Mesher<'_> {
             (id, state),
             world,
             interior_leaf,
+            None,
         );
     }
+    /// `swaps`: the block's retextured names (`crate::retexture`), `None` for most blocks.
     #[allow(clippy::too_many_arguments)]
     fn face_with_tint(
         &self,
@@ -2902,6 +2926,7 @@ impl Mesher<'_> {
         (id, state): (u32, &Info),
         world: BlockPos,
         interior_leaf: bool,
+        swaps: Option<&[Swap]>,
     ) {
         let q = &face.quad;
         // A quad's own light (a model's glowing part) may raise the tier; whether it
@@ -2991,6 +3016,12 @@ impl Mesher<'_> {
             ),
             false => QuadLook::default(),
         };
+        // A retextured block entity's face reached through a swapped texture name draws the swap's
+        // sprite (`crate::retexture`): in the face's own pass, with its own UVs, and without
+        // Fusion's or CTM's picks, which belong to the sprite it replaces.
+        let swapped = swaps.and_then(|swaps| {
+            swapped_layer(self.render.model_catalog.texture_chain(face.texture), swaps)
+        });
         // Fusion's and then OptiFine's connected textures: another sprite, or one per quarter,
         // and the overlays drawn over it (a few per face at most; more are dropped).
         let (fusion, connected) = (&self.render.fusion, &self.render.connected);
@@ -3003,7 +3034,8 @@ impl Mesher<'_> {
             }
         };
         let neighbour = |n: [i32; 3]| pad.blocks[(cell as isize + step_index(n)) as usize];
-        let fused = face.fusion.and_then(|rule| {
+        let fusion_rule = face.fusion.filter(|_| swapped.is_none());
+        let fused = fusion_rule.and_then(|rule| {
             fusion.pick(
                 rule,
                 id,
@@ -3019,7 +3051,14 @@ impl Mesher<'_> {
                 &mut push,
             )
         });
-        let pick = if let Some(pick) = fused {
+        let pick = if let Some(layer) = swapped {
+            // Its texels' opacity is unknown here: drawn with the alpha test.
+            Pick::Tile(TileLayer::Layer {
+                layer,
+                translucent: false,
+                opaque: false,
+            })
+        } else if let Some(pick) = fused {
             pick
         } else if connected.is_empty() {
             Pick::Keep
@@ -3073,7 +3112,7 @@ impl Mesher<'_> {
         // Vanilla's pane models mirror some faces' textures; OptiFine's don't, so a tile's borders
         // land where the neighbours are: on a pane, tiles take the cube's own UVs.
         let standard = || q.positions.map(|p| standard_uv(q.facing, p));
-        let tiled = !matches!(pick, Pick::Keep);
+        let tiled = !matches!(pick, Pick::Keep) && swapped.is_none();
         let corners = if state.pane && tiled {
             vertices(tint, standard())
         } else {

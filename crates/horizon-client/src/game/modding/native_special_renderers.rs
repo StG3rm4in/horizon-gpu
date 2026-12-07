@@ -15,7 +15,10 @@ use horizon_assets::{
 };
 use horizon_client::fast_hash::{FxHashMap, FxHasher};
 use horizon_core::nbt::Tag;
-use mod_api::{ClientHost, MAX_SPECIAL_MODEL_PARTS, SpecialModelPart, SpecialModelRenderer};
+use mod_api::{
+    ClientHost, MAX_SPECIAL_MODEL_PARTS, SpecialModelPart, SpecialModelRenderer, TextureOverride,
+    TextureSource,
+};
 use serde_json::Value;
 use std::{
     hash::{Hash, Hasher},
@@ -66,12 +69,14 @@ pub(in crate::game) fn begin_frame(view: usize) {
 /// What the renderer of `slot` draws for `stack` in the model node of `config`: the kept answer
 /// when this node drew an equal stack last frame or this one, else the renderer's, checked,
 /// prepared by `prepare` and kept. `None` when no mod registered it, when it failed since
-/// resources last loaded, or when it fails now.
+/// resources last loaded, or when it fails now. `block_sprite`: the particle sprite of a block a
+/// part's texture override names (`TextureSource::Block`).
 pub(in crate::game) fn parts(
     host: &dyn ClientHost,
     slot: SpecialModelSlot,
     config: &Arc<Tag>,
     stack: &StackView,
+    block_sprite: impl Fn(&str) -> Option<String>,
     prepare: impl FnOnce(&[SpecialPart]) -> PreparedParts,
 ) -> Option<PreparedParts> {
     let (kind, resolved) = REGISTERED.get()?.get(slot.0 as usize)?;
@@ -86,7 +91,17 @@ pub(in crate::game) fn parts(
             .map_err(|e| warn_unreadable_once(kind, &stack.item, || format!("{e:?}")))
             .ok()?;
         let parts = guarded(kind, resolved, || {
-            resolved.inner.extract(host, &api_stack, config)
+            let mut parts = resolved.inner.extract(host, &api_stack, config)?;
+            // A block's particle sprite, where it has one; `checked` leaves the others out.
+            for texture in parts.iter_mut().flat_map(|part| &mut part.textures) {
+                if let TextureSource::Block { block } = &texture.source
+                    && let Some(sprite) = block_sprite(block)
+                {
+                    let name = std::mem::take(&mut texture.texture);
+                    *texture = TextureOverride::sprite(name, sprite);
+                }
+            }
+            Ok(parts)
         })?;
         Some(prepare(&parts))
     })
@@ -288,9 +303,28 @@ fn checked(parts: &[SpecialModelPart]) -> Result<Vec<SpecialPart>, String> {
                 model: part.model.clone(),
                 pose,
                 tints: part.tints.iter().map(|&argb| argb as i32).collect(),
+                textures: retextured(&part.textures),
             })
         })
         .collect()
+}
+
+/// A part's texture overrides as the resolver takes them: each name once, without `#`, with its
+/// sprite. The first override of a name counts; one naming a block whose particle sprite wasn't
+/// found (still `TextureSource::Block`) leaves its name as the model has it.
+fn retextured(overrides: &[TextureOverride]) -> Vec<(String, String)> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for texture in overrides {
+        let name = texture.texture.trim_start_matches('#');
+        if name.is_empty() || !seen.insert(name) {
+            continue;
+        }
+        if let TextureSource::Sprite { sprite } = &texture.source {
+            out.push((name.to_owned(), sprite.clone()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -331,6 +365,31 @@ mod tests {
         assert_eq!(parts[0].model, "t:item/a");
         assert_eq!(parts[0].pose.0, Mat4::translation([1.0, 2.0, 3.0]).0);
         assert_eq!(parts[0].tints, [0xFF11_2233_u32 as i32]);
+        assert!(parts[0].textures.is_empty());
+    }
+
+    /// A part's texture overrides reach the resolver once per name, without `#`, the first of a
+    /// name counting: one naming a block without a particle sprite leaves its name unchanged.
+    #[test]
+    fn a_parts_texture_overrides_reach_the_resolver_once_per_name() {
+        let parts = guarded("t:pan", &renderer(), || {
+            Ok(vec![SpecialModelPart::new("t:item/a").with_textures(vec![
+                TextureOverride::sprite("#leg", "t:block/oak"),
+                TextureOverride::block("top", "t:no_particle"),
+                TextureOverride::sprite("top", "t:block/stone"),
+                TextureOverride::sprite("leg", "t:block/birch"),
+                TextureOverride::sprite("#", "t:block/birch"),
+                TextureOverride::sprite("bricks", "t:block/brick"),
+            ])])
+        })
+        .unwrap();
+        assert_eq!(
+            parts[0].textures,
+            [
+                ("leg".to_owned(), "t:block/oak".to_owned()),
+                ("bricks".to_owned(), "t:block/brick".to_owned()),
+            ]
+        );
     }
 
     #[test]

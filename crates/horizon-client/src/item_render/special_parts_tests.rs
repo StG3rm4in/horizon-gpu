@@ -26,6 +26,7 @@ impl ItemEnv for Pan<'_> {
             model: model.to_owned(),
             pose: horizon_assets::math::Mat4::translation([0.25, 0.0, 0.0]),
             tints: vec![0xFFCC_2211_u32 as i32],
+            textures: Vec::new(),
         };
         let parts = match stack.count {
             1 => vec![part("spt:item/a")],
@@ -333,5 +334,58 @@ fn a_parts_tint_reaches_the_vertices_as_a_vanilla_tint_does() {
         assert_eq!(part, colours(vanilla, 1), "{vanilla}");
         assert_eq!(part, vec![argb as u32; 6], "{vanilla}");
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A part's texture overrides (Mantle's retextured item models): the faces reached through a
+/// name draw its sprite with their own positions, UVs and tint index. A sprite no atlas has keeps
+/// the model's own bake, and a name the model lacks changes nothing.
+#[test]
+#[ignore = "daily"]
+fn a_parts_texture_override_draws_its_sprite_on_the_named_faces() {
+    let root = std::env::temp_dir().join(format!(
+        "horizon-special-parts-textures-{}",
+        std::process::id()
+    ));
+    register_special_model_types(vec!["spt:pan".into()]);
+    let renderer = renderer(&root, 2);
+    let geometry = |textures: &[(&str, &str)]| {
+        let part = SpecialPart {
+            model: "spt:item/a".to_owned(),
+            pose: horizon_assets::math::Mat4::IDENTITY,
+            tints: Vec::new(),
+            textures: textures
+                .iter()
+                .map(|&(name, sprite)| (name.to_owned(), sprite.to_owned()))
+                .collect(),
+        };
+        let prepared = renderer.prepare_parts("spt:item/base", &[part]);
+        let special = prepared.0.downcast_ref::<PreparedSpecial>().unwrap();
+        special.parts[0].geometry.clone()
+    };
+    let materials = |baked: &BakedItemModel| {
+        baked
+            .quads
+            .iter()
+            .map(|quad| quad.material.sprite.clone())
+            .collect::<Vec<_>>()
+    };
+    let plain = geometry(&[]);
+    assert_eq!(materials(&plain), vec!["spt:item/grey"; 6]);
+    let flour = geometry(&[("all", "spt:item/flour")]);
+    assert_eq!(materials(&flour), vec!["spt:item/flour"; 6]);
+    for (own, swapped) in plain.quads.iter().zip(&flour.quads) {
+        assert_eq!(own.positions, swapped.positions);
+        assert_eq!(own.uv, swapped.uv);
+        assert_eq!(own.tint_index, swapped.tint_index);
+    }
+    assert!(Arc::ptr_eq(
+        &geometry(&[("all", "spt:item/nothing")]),
+        &plain
+    ));
+    assert_eq!(
+        materials(&geometry(&[("absent", "spt:item/flour")])),
+        materials(&plain)
+    );
     fs::remove_dir_all(root).unwrap();
 }

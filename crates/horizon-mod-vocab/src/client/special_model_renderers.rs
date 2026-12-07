@@ -22,6 +22,10 @@ pub struct SpecialModelPart {
     /// ARGB per tint index, as an item model's `tints`: a quad with a tint index past them, or
     /// none, draws white.
     pub tints: Vec<u32>,
+    /// Texture names of the model drawn with other sprites (Mantle's retextured item models):
+    /// the block a Tinkers' table was made of, on its legs. Empty draws the model as its packs
+    /// have it.
+    pub textures: Vec<TextureOverride>,
 }
 
 impl SpecialModelPart {
@@ -34,6 +38,7 @@ impl SpecialModelPart {
             model: model.into(),
             transform: Self::IDENTITY,
             tints: Vec::new(),
+            textures: Vec::new(),
         }
     }
 
@@ -56,6 +61,68 @@ impl SpecialModelPart {
         self.tints = tints;
         self
     }
+
+    /// The part with some of its model's texture names drawn with other sprites.
+    pub fn with_textures(mut self, textures: Vec<TextureOverride>) -> Self {
+        self.textures = textures;
+        self
+    }
+}
+
+/// One texture name of a model drawn with another sprite, as Mantle's `RetexturedModel` draws
+/// Tinkers' Construct's tables with the planks they were made of: every face whose texture is
+/// `#texture`, directly or through other names (`"leg": "#bricks"`), draws `source`'s sprite with
+/// its own UVs, light, shade and tint; the model's other faces keep their sprites. A name the
+/// model doesn't have, or a source without a sprite, changes nothing; of two overrides of one
+/// name, the first counts.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+pub struct TextureOverride {
+    /// The model's texture name (`leg`; a leading `#` is ignored).
+    pub texture: String,
+    /// The sprite drawn instead.
+    pub source: TextureSource,
+}
+
+impl TextureOverride {
+    /// Texture name `texture` drawn with block atlas sprite `sprite`
+    /// (`minecraft:block/oak_planks`).
+    pub fn sprite(texture: impl Into<String>, sprite: impl Into<String>) -> Self {
+        Self {
+            texture: texture.into(),
+            source: TextureSource::Sprite {
+                sprite: sprite.into(),
+            },
+        }
+    }
+
+    /// Texture name `texture` drawn with block `block`'s particle sprite (`minecraft:oak_planks`).
+    pub fn block(texture: impl Into<String>, block: impl Into<String>) -> Self {
+        Self {
+            texture: texture.into(),
+            source: TextureSource::Block {
+                block: block.into(),
+            },
+        }
+    }
+}
+
+/// Where a [`TextureOverride`]'s sprite comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+// exhaustive: a closed set mods construct and the game matches without a wildcard
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum TextureSource {
+    /// A block atlas sprite.
+    Sprite {
+        /// The sprite (`minecraft:block/oak_planks`).
+        sprite: String,
+    },
+    /// The particle sprite of a block's default state: Mantle's
+    /// `ModelHelper.getParticleTexture`, what Tinkers' tables show for the block they are made of.
+    Block {
+        /// The block (`minecraft:oak_planks`).
+        block: String,
+    },
 }
 
 /// The most parts one answer of a special model renderer may have: more refuse it.
@@ -212,5 +279,29 @@ mod tests {
             [2.0, 0.0, 0.0, 1.5, 0.0, 2.0, 0.0, 0.25, 0.0, 0.0, 2.0, 0.0]
         );
         assert_eq!(part.tints, [0xFF00_FF00]);
+    }
+
+    /// A part keeps its models' sprites until it overrides some of its texture names.
+    #[test]
+    fn a_part_overrides_texture_names() {
+        let part = SpecialModelPart::new("a:item/table");
+        assert!(part.textures.is_empty());
+        let part = part.with_textures(vec![
+            TextureOverride::block("leg", "minecraft:oak_planks"),
+            TextureOverride::sprite("#top", "minecraft:block/stone"),
+        ]);
+        assert_eq!(part.textures[0].texture, "leg");
+        assert_eq!(
+            part.textures[0].source,
+            TextureSource::Block {
+                block: "minecraft:oak_planks".into()
+            }
+        );
+        assert_eq!(
+            part.textures[1].source,
+            TextureSource::Sprite {
+                sprite: "minecraft:block/stone".into()
+            }
+        );
     }
 }

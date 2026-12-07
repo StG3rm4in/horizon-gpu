@@ -31,6 +31,7 @@ fn catalog(definition: &str) -> StateModels {
                 .unwrap();
         let baked = bake_resolved(
             &mut Sprites::default(),
+            &mut TextureChains::default(),
             &library.resolve(&name).unwrap(),
             turns,
             false,

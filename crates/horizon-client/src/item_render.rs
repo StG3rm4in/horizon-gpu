@@ -926,6 +926,42 @@ impl ItemRenderer {
             bake_item_model(&self.library, &self.sprites, model)
         })
     }
+    /// [`Self::bake`] with texture names of `model` drawn with other sprites (a special model
+    /// part's `textures`, Mantle's retextured item models): a face whose texture reaches a name,
+    /// directly or through the model's references, draws the name's sprite with its own UVs.
+    /// Cached per model and sprites. A sprite neither atlas has leaves its name as the model has
+    /// it; with none left, the model's own bake is drawn.
+    fn bake_retextured(&self, model: &str, textures: &[(String, String)]) -> Arc<BakedItemModel> {
+        let known: Vec<&(String, String)> = textures
+            .iter()
+            .filter(|(_, sprite)| self.sprites.mask(sprite).is_some())
+            .collect();
+        if known.is_empty() {
+            return self.bake(model);
+        }
+        // Identifiers hold no NUL: no model id or other key equals this one.
+        let mut key = model.to_owned();
+        for (name, sprite) in &known {
+            for part in ["\0", name.as_str(), "\0", sprite.as_str()] {
+                key.push_str(part);
+            }
+        }
+        self.baked_with(&key, || {
+            use horizon_assets::model::{Material, TextureSlot};
+            let textures: BTreeMap<String, TextureSlot> = known
+                .iter()
+                .map(|(name, sprite)| {
+                    let material = Material {
+                        sprite: sprite.clone(),
+                        force_translucent: false,
+                    };
+                    (name.clone(), TextureSlot::Material(material))
+                })
+                .collect();
+            let resolved = self.library.resolve_with_textures(model, &textures)?;
+            horizon_assets::item_bake::bake_resolved(&resolved, &self.sprites)
+        })
+    }
     /// A layer baked from something other than a model id, such as an extruded sprite,
     /// cached under `key` (which no model id can equal: identifiers hold no NUL).
     fn baked_with(
@@ -992,8 +1028,8 @@ impl ItemRenderer {
         base: &str,
         parts: &[horizon_assets::item_model::SpecialPart],
     ) -> PreparedParts {
-        let part = |model: &str, tints, pose| {
-            let geometry = self.bake(model);
+        let part = |model: &str, textures: &[(String, String)], tints, pose| {
+            let geometry = self.bake_retextured(model, textures);
             PreparedPart {
                 extents: self.quad_extents(model, &geometry),
                 geometry,
@@ -1006,13 +1042,14 @@ impl ItemRenderer {
                 warn_unknown_part_once(&unknown.model);
                 vec![part(
                     MISSING_MODEL,
+                    &[],
                     Vec::new(),
                     horizon_assets::math::Mat4::IDENTITY,
                 )]
             }
             None => parts
                 .iter()
-                .map(|p| part(&p.model, p.tints.clone(), p.pose))
+                .map(|p| part(&p.model, &p.textures, p.tints.clone(), p.pose))
                 .collect(),
         };
         PreparedParts(Arc::new(PreparedSpecial {
