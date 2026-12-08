@@ -356,6 +356,13 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         self.game
             .native_draw_fluid_cuboid(&mut *self.surface, stack, bounds, faces, options)
     }
+    fn ghost_block(&mut self, block: BlockKey, properties: &[(&str, &str)], argb: u32) -> bool {
+        let Some(block) = mod_api::__private::block_key_id(block) else {
+            return false;
+        };
+        self.game
+            .native_draw_ghost_block(&mut *self.surface, block, properties, argb)
+    }
 }
 /// [`CameraDrawContext`] on the game's `crate::screen_effects::CameraQuads`.
 pub(crate) struct GameCameraDrawContext<'a, 'g> {

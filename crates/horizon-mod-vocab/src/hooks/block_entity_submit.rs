@@ -14,7 +14,9 @@ pub trait Hooks {
     /// `native_draw_quad`, `native_draw_cube`, `native_draw_block` and
     /// `native_draw_item` under `draw`'s pose stack, which starts at the
     /// block's lower north-west corner, in blocks; `draw` also has the partial
-    /// tick, the game time and the block's light.
+    /// tick, the game time and the block's light. For a see-through preview of
+    /// blocks to place (a pentacle's or a multiblock's ghost), draw them with
+    /// `BlockEntityDrawContext::ghost_block`.
     #[hook(
         side = "client",
         contract = "listen",

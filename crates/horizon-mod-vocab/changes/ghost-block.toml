@@ -1,0 +1,3 @@
+ids = ["method:BlockEntityDrawContext::ghost_block"]
+why = "Adds BlockEntityDrawContext::ghost_block: a block's model drawn see-through under a block entity's pose, in an ARGB colour with its alpha, sorted and blended in the block entities' translucent pass as fluid_box is, for a pentacle's or a multiblock's ghost preview. Faces keep the block's default tints, terrain's directional shade and their own emission, and show no glint."
+migrate = "Nothing to change: additive. A draw context that does not implement it returns false."

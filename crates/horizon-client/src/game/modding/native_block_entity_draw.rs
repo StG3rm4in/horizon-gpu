@@ -1196,21 +1196,7 @@ impl Game<'_> {
         block: &str,
         properties: &[(&str, &str)],
     ) -> bool {
-        let registry = &self.pack.assets.registry;
-        let Some(mut state) = registry
-            .default_state(block)
-            .and_then(|id| registry.state(id))
-            .cloned()
-        else {
-            return false;
-        };
-        for (key, value) in properties {
-            match state.properties.get_mut(*key) {
-                Some(v) => *v = (*value).to_owned(),
-                None => return false,
-            }
-        }
-        let Some(id) = registry.id(&state) else {
+        let Some(id) = self.native_block_state_with(block, properties) else {
             return false;
         };
         let pose = draw.pose();
@@ -1218,6 +1204,25 @@ impl Game<'_> {
         self.block_model_vertices(id, 42, pose, draw.light, true, &mut draw.vertices);
         draw.glint_from(start);
         true
+    }
+
+    /// Block `block`'s state with `properties` (`[("axis", "x")]`), the rest default, as
+    /// `native_draw_block` and `native_draw_ghost_block` draw it: None for an unknown block, an
+    /// unknown property or a value the property does not take.
+    pub(super) fn native_block_state_with(
+        &self,
+        block: &str,
+        properties: &[(&str, &str)],
+    ) -> Option<BlockStateId> {
+        let registry = &self.pack.assets.registry;
+        let mut state = registry
+            .default_state(block)
+            .and_then(|id| registry.state(id))
+            .cloned()?;
+        for (key, value) in properties {
+            *state.properties.get_mut(*key)? = (*value).to_owned();
+        }
+        registry.id(&state)
     }
 
     /// Resolve a registered standalone model once in `client_setup` and again in

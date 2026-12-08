@@ -186,6 +186,29 @@ draw.fluid_cuboid(&stack, [0.375, 0.0, 0.0, 0.625, 0.625, 0.25], faces, FluidBox
 - Colour, light, material and refusals are those of `fluid_box`. A flowing face whose sprite
   has no layer is `FluidBoxError::MissingSprite`.
 
+## Ghost blocks
+
+`draw.ghost_block(block, properties, argb)` draws a block's model as `draw.block` does, but
+see-through, for a pentacle's or a multiblock's preview of the blocks still to place:
+
+```rust,ignore
+// A half-transparent stone where the next block goes.
+draw.push();
+draw.translate([1.0, 0.0, 0.0]);
+draw.ghost_block(stone, &[], 0x80FF_FFFF);
+draw.pop();
+```
+
+- Every face is `argb` (`0xAARRGGBB`, alpha included) times the block's default tints and
+  terrain's directional shade (top 1, bottom 0.5, north and south 0.8, west and east 0.6). Sky
+  light is the draw's own, and block light rises to a face's emission. Faces show no glint.
+- The faces use `fluid_box`'s material: sorted far to near, alpha blended, culled from behind
+  and depth-writing, drawn with the block entities before the level's translucent terrain.
+- It returns false, drawing nothing, for an unknown block, an unknown property or a value the
+  property does not take. An alpha of 0 draws nothing and returns true.
+- Widen `block_entity_render_bounding_box` to cover the ghosts you draw beyond your block, or
+  they vanish when the block itself leaves the view.
+
 ## Before and after a living entity draws
 
 Each mob and player in view gets the render hook pair once a frame, NeoForge's

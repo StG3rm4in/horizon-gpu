@@ -521,6 +521,19 @@ pub trait BlockEntityDrawContext {
     ) -> Result<(), FluidBoxError> {
         unimplemented!("BlockEntityDrawContext::draw_fluid_cuboid")
     }
+    /// Draws block `block`'s model in the state with `properties` (`[("axis", "x")]`, the rest
+    /// default) under `draw`'s pose as [`block`](Self::block) does, but see-through: every face
+    /// times `argb` (`0xAARRGGBB`, alpha included) and the block's default tints, shaded by
+    /// direction as terrain is, lit by `draw.light` raised by each face's own emission. Faces are
+    /// sorted far to near, alpha blended, and drawn with the block entities' translucent pass
+    /// before the level's translucent terrain, as [`fluid_box`](Self::fluid_box)'s are; they show
+    /// no glint. For a pentacle's or a multiblock's ghost: widen
+    /// `block_entity_render_bounding_box` to cover what you draw. False for an unknown block or
+    /// property, whatever the alpha; an alpha of 0 draws nothing and is true. A context that
+    /// does not implement it (a test's own) returns false.
+    fn ghost_block(&mut self, block: BlockKey, properties: &[(&str, &str)], argb: u32) -> bool {
+        false
+    }
 }
 /// What `block_screen_effect_draw` draws with, one per hook call: quads in camera space, in
 /// blocks, with `+x` right, `+y` up and the camera at the origin looking down `-z`. It is the

@@ -218,4 +218,13 @@ mod tests {
         renderers["mymod:dart"].submit(&state, &mut dart).unwrap();
         assert_eq!((bolt.0, dart.0), (3, 2));
     }
+
+    /// A draw context that does not implement ghost blocks refuses them, alpha or not.
+    #[test]
+    fn a_context_without_ghost_blocks_refuses_them() {
+        let mut light = Light::default();
+        let draw: &mut dyn BlockEntityDrawContext = &mut light;
+        assert!(!draw.ghost_block(crate::BlockKey(1), &[("axis", "x")], 0x80FF_FFFF));
+        assert!(!draw.ghost_block(crate::BlockKey(1), &[], 0));
+    }
 }
