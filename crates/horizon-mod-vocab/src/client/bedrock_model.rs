@@ -154,7 +154,7 @@ impl GeoModel {
     /// Replays `ModelPart.translateAndRotate` on `draw`, with `translate`, `rotate_about` and
     /// `scale`, for each part from the root down to the bone named `bone`, so that what is drawn
     /// next sits on that bone, as `HumanoidModel.translateToHand` puts an item in a hand. The
-    /// bone is found among this model's bones as `AnimationHolder::bake` finds bones (a bone
+    /// bone is found among this model's bones as `GeoAnimation::bake` finds bones (a bone
     /// named `root` is that bone, not [`GeoModel::root`]); the transforms are those of the same
     /// parts in `posed`, this model's root or a copy of it posed for the frame. Push the pose
     /// first and pop it after the item. False when the model has no such bone or `posed` lacks
