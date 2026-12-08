@@ -42,6 +42,8 @@ pub(super) fn mesh_section(
         translucent_layers: &settings.translucent_layers,
         leaf_culling: settings.leaf_culling,
         hidden_states: &context.hidden_states,
+        disguise_states: &context.disguise_states,
+        disguise_reveal: settings.disguise_reveal,
         part_tables: &context.part_tables,
         assets: &context.assets,
         render: &context.render,
@@ -75,6 +77,7 @@ impl Streaming {
             translucent_layers: self.translucent_layers.clone(),
             block_layers: self.block_layers.clone(),
             leaf_culling: self.leaf_culling,
+            disguise_reveal: self.disguise_reveal,
         }
     }
 }

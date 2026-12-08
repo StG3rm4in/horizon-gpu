@@ -41,6 +41,7 @@ impl Game<'_> {
             self.tick_chat_queue();
             self.tick_music();
             self.tick_sound_engine();
+            self.tick_disguise_reveal();
             // ClientTickEvent.Post, the tick's work done.
             self.native_client_tick_post();
             self.clock.record(started.elapsed());

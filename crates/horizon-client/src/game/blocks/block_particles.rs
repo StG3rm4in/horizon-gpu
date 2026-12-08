@@ -115,11 +115,16 @@ impl Game<'_> {
         particle.scale(0.6);
         self.particles.push(particle);
     }
+    /// The sprite and tint of a block particle of `state` at `pos` (crumbs, step and landing
+    /// dust, a brush's, a mace's): those of the state a mod draws it as there (`shown_state_at`:
+    /// the real state within a reveal), as a model swap shows in Java. The boxes crumbs burst
+    /// from stay the real state's outline.
     pub(super) fn particle_sprite(
         &self,
         state: BlockStateId,
         pos: [i32; 3],
     ) -> Option<(String, u32)> {
+        let state = self.shown_state_at(state, pos);
         let sprite = Self::block_particle_sprite(&self.pack, state)?;
         let chunks = &self.world.chunks;
         let (cx, cz) = (pos[0] >> 4, pos[2] >> 4);

@@ -283,6 +283,7 @@ struct MeshSettings {
     translucent_layers: Arc<[bool]>,
     block_layers: Arc<crate::mesher::BlockLayerTable>,
     leaf_culling: LeafCullingMode,
+    disguise_reveal: Option<([i32; 3], u8)>,
 }
 enum Job {
     Generate(i32, i32),
@@ -1054,6 +1055,9 @@ pub struct Streaming {
     pub block_layers: Arc<crate::mesher::BlockLayerTable>,
     /// What the mesher does with leaf faces inside a canopy (`LeafCullingMode`).
     pub leaf_culling: LeafCullingMode,
+    /// The block and radius around which disguised blocks show their real state
+    /// (`Mesher::disguise_reveal`); whoever moves it marks the sections it changes dirty.
+    pub disguise_reveal: Option<([i32; 3], u8)>,
     /// Incremental relighting of block edits on lit chunks (see `light::relight`).
     light_tables: Arc<LightTables>,
     /// Applied edits by sequence, replayed onto light jobs snapshotted before them.
@@ -1689,6 +1693,9 @@ pub struct WorkerContext {
     /// The block states a mod hides from the mesher, by state id (`Mesher::hidden_states`); empty
     /// for none.
     pub hidden_states: Arc<[bool]>,
+    /// By state id, the state a mod draws instead (`Mesher::disguise_states`), or the state
+    /// itself; empty when no part subscribes or nothing is disguised.
+    pub disguise_states: Arc<[u32]>,
     /// The client `BlockPart` answers the mesher reads (`Mesher::part_tables`); empty for none.
     pub part_tables: Arc<crate::mesher::part_tables::PartTables>,
 }
@@ -1818,6 +1825,7 @@ impl Streaming {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            disguise_reveal: None,
             light_tables,
             light_log: Vec::new(),
             light_edit_sequence: 0,
@@ -1848,6 +1856,20 @@ impl Streaming {
     pub fn reload_resources(&mut self, world: &mut World, context: Arc<WorkerContext>) {
         *self.shared.context.write().unwrap() = context;
         self.reload_sections(world);
+    }
+    /// Whether the workers mesh with every part of `context`, by identity: the same assets,
+    /// tables, biome colours and mod tables. A level kept aside while the resources or a mod's
+    /// tables changed does not, and reloads when it is in place again.
+    pub fn meshes_with(&self, context: &WorkerContext) -> bool {
+        let ours = self.shared.context.read().unwrap();
+        Arc::ptr_eq(&ours.assets, &context.assets)
+            && Arc::ptr_eq(&ours.render, &context.render)
+            && Arc::ptr_eq(&ours.tables, &context.tables)
+            && Arc::ptr_eq(&ours.biomes, &context.biomes)
+            && Arc::ptr_eq(&ours.light, &context.light)
+            && Arc::ptr_eq(&ours.hidden_states, &context.hidden_states)
+            && Arc::ptr_eq(&ours.disguise_states, &context.disguise_states)
+            && Arc::ptr_eq(&ours.part_tables, &context.part_tables)
     }
     /// `LevelExtractor.allChanged`: discard mesh work made before the reload and
     /// rebuild every loaded, lit section.
@@ -4741,6 +4763,7 @@ mod tests {
             assets,
             render,
             hidden_states: Arc::from([]),
+            disguise_states: Arc::from([]),
             part_tables: Default::default(),
         });
         let generator = Arc::new(Generator::default());
@@ -5613,6 +5636,7 @@ mod tests {
             translucent_layers: Arc::from([]),
             block_layers: Arc::default(),
             leaf_culling: LeafCullingMode::Off,
+            disguise_reveal: None,
         };
         let mut meshed = FxHashSet::default();
         let mut meshing = FxHashMap::default();

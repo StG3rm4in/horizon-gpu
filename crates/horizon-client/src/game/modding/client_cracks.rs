@@ -9,6 +9,7 @@ impl Game<'_> {
     }
 
     pub(super) fn reset_client_world(&mut self, seed: i64) {
+        self.end_disguise_reveal();
         self.destroying.clear();
         self.world = Game::world_for_mods(self.res.facts().air, seed);
     }

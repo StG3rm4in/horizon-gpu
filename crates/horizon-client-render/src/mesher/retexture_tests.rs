@@ -60,6 +60,8 @@ impl Fixture {
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
+            disguise_states: &[],
+            disguise_reveal: None,
             part_tables: Default::default(),
         }
     }

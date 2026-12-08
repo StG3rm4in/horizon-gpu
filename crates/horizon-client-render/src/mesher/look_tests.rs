@@ -41,6 +41,8 @@ fn mesh_for(
         translucent_layers: &[],
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
+        disguise_states: &[],
+        disguise_reveal: None,
         part_tables: Default::default(),
     };
     let mut mesh = mesher.mesh(&region, 0);
@@ -404,6 +406,8 @@ pub(crate) fn meshed(
         translucent_layers: &[],
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
+        disguise_states: &[],
+        disguise_reveal: None,
         part_tables: Default::default(),
     };
     let mut mesh = mesher.mesh(&region, 0);

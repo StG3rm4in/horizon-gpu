@@ -392,7 +392,11 @@ mod sprite_pixels_tests {
                 "stone is opaque"
             );
             assert!(
-                stone.as_chunks::<4>().0.iter().any(|p| p[..3] != stone[..3]),
+                stone
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[..3] != stone[..3]),
                 "stone is not one flat colour"
             );
             assert!(
@@ -507,6 +511,7 @@ mod block_tint_color_tests {
                 biomes: biomes.clone(),
                 light: old.light.clone(),
                 hidden_states: old.hidden_states.clone(),
+                disguise_states: old.disguise_states.clone(),
                 part_tables: old.part_tables.clone(),
             });
             game.world_biomes = Some(biomes.clone());

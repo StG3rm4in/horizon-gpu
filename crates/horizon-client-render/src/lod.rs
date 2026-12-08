@@ -5746,6 +5746,7 @@ mod tests {
             render,
             biomes: Arc::new(Biomes::load(&resource_root)?),
             hidden_states: Arc::from([]),
+            disguise_states: Arc::from([]),
             part_tables: Default::default(),
         };
         let kinds = state_kinds(&facts);
@@ -5823,6 +5824,7 @@ mod tests {
             render,
             biomes: Arc::new(Biomes::load(&resource_root)?),
             hidden_states: Arc::from([]),
+            disguise_states: Arc::from([]),
             part_tables: Default::default(),
         };
         let kinds = state_kinds(&facts);
@@ -5974,6 +5976,7 @@ mod tests {
             render,
             biomes: biomes.clone(),
             hidden_states: Arc::from([]),
+            disguise_states: Arc::from([]),
             part_tables: Default::default(),
         });
         let source = Arc::new(TestTerrain::new(assets.registry, &biomes)?);
@@ -7314,6 +7317,7 @@ mod tests {
             render,
             biomes,
             hidden_states: Arc::from([]),
+            disguise_states: Arc::from([]),
             part_tables: Default::default(),
         });
         Ok((context, facts))

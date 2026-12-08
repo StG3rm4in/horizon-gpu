@@ -1,0 +1,24 @@
+# The daily tests of disguised blocks and their reveal (horizon-client, horizon-client-render): each is #[ignore = "daily"] in
+# its source and runs once a day in the daily run, where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::disguise_reveal_tests::a_client_mod_reveals_the_real_blocks_around_the_player lib daily resources
+horizon-client game::disguise_reveal_tests::a_reveal_marks_only_the_sections_it_changes lib daily resources
+horizon-client game::disguise_reveal_tests::the_crumbs_follow_the_reveal lib daily resources
+horizon-client game::disguise_reveal_tests::the_reveal_ends_when_the_player_changes_level lib daily resources
+horizon-client game::disguise_reveal_tests::without_a_disguise_a_reveal_marks_nothing_and_meshes_the_same lib daily resources
+horizon-client game::render_disguise_tests::a_client_parts_disguise_reaches_the_mesher_table_and_the_crumbs lib daily resources
+horizon-client game::render_disguise_tests::a_local_world_resolves_the_disguise_and_a_parked_level_takes_new_tables lib daily resources
+horizon-client game::render_disguise_tests::the_disguise_and_the_hidden_state_survive_a_resource_reload lib daily resources
+horizon-client game::render_tick::tests::the_overlay_of_a_disguised_block_is_its_disguise lib daily resources
+horizon-client-render mesher::disguise_tests::a_block_disguised_as_air_lists_its_real_light_and_block_entity lib daily resources
+horizon-client-render mesher::disguise_tests::a_block_shown_as_a_hidden_state_draws_as_air lib daily resources
+horizon-client-render mesher::disguise_tests::a_cell_ten_blocks_away_is_real_and_eleven_away_disguised_on_every_axis lib daily resources
+horizon-client-render mesher::disguise_tests::a_column_of_every_state_meshes_with_any_disguise_table lib daily resources
+horizon-client-render mesher::disguise_tests::a_disguised_block_lists_its_real_light_and_block_entity lib daily resources
+horizon-client-render mesher::disguise_tests::a_hidden_state_stays_hidden_when_disguised lib daily resources
+horizon-client-render mesher::disguise_tests::a_padded_cell_across_a_section_border_follows_its_world_position lib daily resources
+horizon-client-render mesher::disguise_tests::a_reveal_at_the_world_edges_meshes lib daily resources
+horizon-client-render mesher::disguise_tests::a_reveal_without_a_disguise_changes_no_byte lib daily resources
+horizon-client-render mesher::disguise_tests::a_uniform_section_keeps_the_fast_path_unless_it_or_a_neighbour_is_disguised lib daily resources
+horizon-client-render mesher::disguise_tests::an_identity_disguise_table_meshes_a_mixed_section_byte_identically lib daily resources
+horizon-client-render mesher::disguise_tests::faces_between_a_disguised_and_a_real_block_cull_by_the_shown_model lib daily resources
+horizon-client-render mesher::disguise_tests::stone_disguised_as_andesite_meshes_exactly_as_andesite lib daily resources

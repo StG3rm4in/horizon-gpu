@@ -1982,8 +1982,16 @@ declared motion (its tick moves the particle) but the declared spawn values stil
 - Hidden blocks for client mods (ore scanners, cutaways): the `block_render_visibility` Part method (`state`, `hidden`)
   makes a state draw nothing: the mesher sees it as air, so its neighbours' faces toward it show and it stops hiding what
   is behind it. Its fluid layer and block entity are hidden too; light, collision and the server are untouched. It is
-  asked once per state when the client joins a world and again when a mod calls `refresh_render_visibility()`, which
-  remeshes the loaded terrain. Attach it to vanilla blocks with `block_part_tag`. With no part answering, meshing is unchanged.
+  asked once per state when the client joins or opens a world, after a resource reload and again when a mod calls
+  `refresh_render_visibility()`, which remeshes the loaded terrain. Attach it to vanilla blocks with `block_part_tag`. With no part answering, meshing is unchanged.
+- Disguised blocks for client mods (Occultism's covered otherworld ores): the `block_render_disguise` Part method
+  (`state`, `shown`) makes a state mesh, cull and crumble as `shown`, while the world, light, block entities, collision
+  and the server keep the real state. It is resolved with `block_render_visibility`, so a hidden state stays hidden;
+  every other state is asked once and the table applied in one pass, so disguises never chain, and a `shown` outside
+  the registry is ignored. With no part answering, meshing is unchanged.
+  `set_disguise_reveal(Some(DisguiseReveal::new(10)))` shows the real state within 10 blocks of the local player (a
+  cube that follows the player, as Occultism's third eye) until `set_disguise_reveal(None)`; only the sections near the
+  area remesh, at most once every 10 ticks.
 
 ### Screenshots
 

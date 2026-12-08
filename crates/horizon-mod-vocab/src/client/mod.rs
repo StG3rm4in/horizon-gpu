@@ -2,6 +2,7 @@
 
 pub(crate) mod bedrock_animation;
 pub(crate) mod bedrock_model;
+pub(crate) mod block_disguise;
 pub(crate) mod block_state_definition;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]

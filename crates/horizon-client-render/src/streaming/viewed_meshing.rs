@@ -120,6 +120,8 @@ impl Streaming {
         let settings = MeshSettings {
             // These sections draw in the raster view, outside the player's ray scene.
             looks: self.looks,
+            // The reveal follows the player in its own level.
+            disguise_reveal: None,
             ..self.mesh_settings()
         };
         MeshSource {

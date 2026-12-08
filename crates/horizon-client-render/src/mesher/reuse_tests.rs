@@ -193,6 +193,8 @@ fn a_shader_pack_lights_the_faces_itself() {
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
+            disguise_states: &[],
+            disguise_reveal: None,
             part_tables: Default::default(),
         };
         let mut colours: Vec<u32> = mesher
@@ -260,6 +262,8 @@ fn a_shader_pack_lights_every_nether_face_like_an_up_face() {
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
+            disguise_states: &[],
+            disguise_reveal: None,
             part_tables: Default::default(),
         };
         let mesh = mesher.mesh(&region, 0);
@@ -323,6 +327,8 @@ fn separate_ao_passes_ao_in_alpha_without_darkening_rgb() {
         translucent_layers: &[],
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
+        disguise_states: &[],
+        disguise_reveal: None,
         part_tables: Default::default(),
     };
     let mesh = mesher.mesh(&region, 0);
@@ -409,6 +415,8 @@ fn reused_mesh_matches_fresh_geometry_across_sections_and_resource_reload() {
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
+            disguise_states: &[],
+            disguise_reveal: None,
             part_tables: Default::default(),
         };
         for (case, (center, east)) in [
@@ -569,6 +577,8 @@ fn a_shader_pack_s_still_water_top_starts_at_its_south_west_corner() {
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
             hidden_states: &[],
+            disguise_states: &[],
+            disguise_reveal: None,
             part_tables: Default::default(),
         };
         let mesh = mesher.mesh(&region, 0);

@@ -40,7 +40,8 @@ const BLOCK_OVERLAYS: [BlockScreenEffect; 3] = [
 /// The block overlays of `ScreenEffectRenderer` a frame shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BlockScreenEffects {
-    /// The view-blocking block the camera is inside, drawn with its particle texture.
+    /// The view-blocking block the camera is inside, as a mod shows it (`shown_state_at`): drawn
+    /// with its particle texture.
     block: Option<BlockStateId>,
     /// The eye is under water.
     water: bool,
@@ -516,7 +517,8 @@ impl Game<'_> {
                             &mut custom[0],
                         )
                     {
-                        block = Some(state);
+                        // Drawn as the state a mod shows there, as a model swap is in Java.
+                        block = Some(self.shown_state_at(state, pos));
                     }
                     break;
                 }
@@ -1145,6 +1147,49 @@ mod tests {
                     (BlockScreenEffect::Fire, fire, feet),
                 ]
             );
+        });
+    }
+
+    /// The camera inside stone a mod draws as andesite sees andesite's overlay, and stone's
+    /// within a reveal around it.
+    #[test]
+    #[ignore = "daily"]
+    fn the_overlay_of_a_disguised_block_is_its_disguise() {
+        use horizon_client::streaming::WorkerContext;
+        use horizon_core::geometry::Vec3;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let registry = game.pack.assets.registry;
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let andesite = registry.default_state("minecraft:andesite").unwrap();
+            let chunk = Chunk::with_layout(0, 0, game.world.layout());
+            game.world.chunks.insert((0, 0), Arc::new(chunk));
+            game.world.set(0, 65, 0, stone).unwrap();
+            let mut player =
+                horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+            player.position = Vec3::new(0.5, 64.0, 0.5);
+            game.player = Some(player);
+            let mut table: Vec<u32> = (0..registry.len() as u32).collect();
+            table[stone.0 as usize] = andesite.0;
+            let old = game.pack.context.clone();
+            game.pack.context = Arc::new(WorkerContext {
+                assets: old.assets.clone(),
+                render: old.render.clone(),
+                tables: old.tables.clone(),
+                biomes: old.biomes.clone(),
+                light: old.light.clone(),
+                hidden_states: old.hidden_states.clone(),
+                disguise_states: table.into(),
+                part_tables: old.part_tables.clone(),
+            });
+            let effects = |game: &mut super::Game<'_>| {
+                let p = game.player.as_ref().unwrap();
+                let eye = [0.5, 64.0 + f64::from(p.dimensions.eye_height), 0.5];
+                game.block_screen_effects(p, eye, 0.0, [854, 480], 1.0)
+                    .block
+            };
+            assert_eq!(effects(game), Some(andesite));
+            game.streaming.disguise_reveal = Some(([0, 64, 0], 1));
+            assert_eq!(effects(game), Some(stone));
         });
     }
 }

@@ -1036,6 +1036,9 @@ struct Game<'a> {
     /// The other players' cracks (`LevelRenderer.destroyingBlocks`): breaker id to the block,
     /// the stage (0..=9) and the game time it last changed.
     destroying: HashMap<i32, ([i32; 3], u8, i64)>,
+    /// Where disguised blocks show their real state around the local player
+    /// (`set_disguise_reveal`): its centre, radius and ticks since it last moved.
+    disguise_reveal: Option<disguise_reveal::RevealArea>,
     destroy_delay: u32,
     use_delay: u32,
     creative: bool,
@@ -6552,6 +6555,9 @@ impl Game<'_> {
         self.selected = level.selected_slot.clamp(0, 8) as usize;
         self.streaming = streaming;
         self.world = world;
+        // The client parts this world bound hide and disguise states as a server's Login does
+        // (`refresh_render_visibility` there): asked once the world's streaming is in place.
+        self.refresh_render_visibility();
         self.inventory = inventory;
         self.save = self.with_profession_save_snapshot(save);
         // MinecraftServer.prepareLevels: the saved tickets come back.
@@ -10882,6 +10888,7 @@ impl<'a> Game<'a> {
             scratch_slot: None,
             mining: None,
             destroying: HashMap::new(),
+            disguise_reveal: None,
             destroy_delay: 0,
             use_delay: 0,
             creative,

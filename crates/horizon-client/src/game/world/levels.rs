@@ -140,7 +140,7 @@ const IDLE_TICKS: u32 = 300;
 /// A level that is not in place: every per-level field of `Game`.
 pub(super) struct Parked {
     pub(super) world: World,
-    streaming: Streaming,
+    pub(super) streaming: Streaming,
     locator: Option<Arc<VanillaTerrain>>,
     save: Arc<SaveDir>,
     block_ticks: Ticks,
@@ -960,6 +960,12 @@ impl Game<'_> {
         // level: a level swap keeps it.
         self.world.carrier_data_existed_at_open = p.world.carrier_data_existed_at_open;
         swap(&mut self.streaming, &mut p.streaming);
+        // A level kept aside through a resource reload or a mod's new hidden or disguised states
+        // meshes with what it was opened with: it takes the current ones, once.
+        let context = self.worker_context();
+        if !self.streaming.meshes_with(&context) {
+            self.streaming.reload_resources(&mut self.world, context);
+        }
         let mut locator = self.end.locator();
         swap(&mut locator, &mut p.locator);
         self.end.set_locator(locator);

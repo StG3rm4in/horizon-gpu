@@ -707,6 +707,8 @@ fn remesh(
                         translucent_layers: &[],
                         leaf_culling,
                         hidden_states: &[],
+                        disguise_states: &[],
+                        disguise_reveal: None,
                         part_tables: Default::default(),
                     };
                     let mut scratch = MeshScratch::default();

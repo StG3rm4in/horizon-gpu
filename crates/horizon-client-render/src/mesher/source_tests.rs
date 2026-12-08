@@ -228,6 +228,7 @@ fn a_dispatched_mesh_keeps_streaming_busy_until_its_result_is_adopted() {
         biomes: Arc::new(biomes),
         light: Arc::new(crate::light::tests::tables()),
         hidden_states: Arc::from([]),
+        disguise_states: Arc::from([]),
         part_tables: Default::default(),
     });
     let (entered, running) = mpsc::channel();
@@ -276,6 +277,8 @@ fn terrain_source_cpu_multipart_and_waterlogged_faces_keep_their_owner() {
     ];
     let mut mesher = Mesher {
         hidden_states: &[],
+        disguise_states: &[],
+        disguise_reveal: None,
         part_tables: Default::default(),
         nether_shading: false,
         shader_pack_lighting: false,
@@ -715,6 +718,8 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
     let run_mesh = |tables: &MeshTables, separate_ao: bool, shader_pack: bool| {
         let mut mesher = Mesher {
             hidden_states: &[],
+            disguise_states: &[],
+            disguise_reveal: None,
             part_tables: Default::default(),
             nether_shading: false,
             shader_pack_lighting: false,
@@ -1023,6 +1028,8 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
     let panel_quads = |render: &RenderAssets| {
         let mut mesher = Mesher {
             hidden_states: &[],
+            disguise_states: &[],
+            disguise_reveal: None,
             part_tables: Default::default(),
             nether_shading: false,
             shader_pack_lighting: false,

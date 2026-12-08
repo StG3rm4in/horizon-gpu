@@ -145,6 +145,8 @@ fn scene(
         translucent_layers: &[],
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
+        disguise_states: &[],
+        disguise_reveal: None,
         part_tables: Default::default(),
     };
     let section_y = int(&row["section_y"])?;

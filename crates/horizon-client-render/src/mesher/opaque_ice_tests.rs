@@ -73,6 +73,8 @@ fn mesh(f: &Fixture, chunk: &Chunk, opaque_ice: bool) -> SectionMesh {
         translucent_layers: &[],
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
+        disguise_states: &[],
+        disguise_reveal: None,
         part_tables: Default::default(),
     };
     mesher.mesh(&region, 0)

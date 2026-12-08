@@ -26,12 +26,21 @@ pub trait ClientRenderClientHost {
     #[access(PublishedResources)]
     fn instance_group_destroy(&self, group: InstanceGroupRef) -> Result<(), GroupError>;
     /// Side: client.
-    /// Asks `block_render_visibility` again for every state and, when the answers differ
-    /// from those in use, remeshes every loaded section with them. Call it when your answer changes (a toggle key, a scan
-    /// finishing) and once when the player joins, not every frame: a rebuild takes the workers a
-    /// few seconds. With no part answering, nothing is asked and the mesher keeps its no-mod path.
+    /// Asks `block_render_visibility` and `block_render_disguise` again for every state and,
+    /// when the answers differ from those in use, remeshes every loaded section with them: the
+    /// hidden states and the disguises refresh together. Call it when your answer changes (a
+    /// toggle key, a scan finishing) and once when the player joins, not every frame: a rebuild
+    /// takes the workers a few seconds. With no part answering, nothing is asked and the mesher
+    /// keeps its no-mod path.
     #[access(WorldOnly)]
     fn refresh_render_visibility(&mut self);
+    /// Side: client.
+    /// Shows the real look of disguised blocks (`block_render_disguise`) within `reveal.radius`
+    /// blocks of the local player (a cube, as Occultism's third eye), following the player as it
+    /// moves; `None` disguises them everywhere again. Only sections near the old and new areas
+    /// remesh, at most once every 10 ticks. Cleared when the player changes level.
+    #[access(WorldOnly)]
+    fn set_disguise_reveal(&mut self, reveal: Option<DisguiseReveal>);
     /// Side: client.
     /// Asks `biome_colors` again for every biome and, when the colours
     /// differ from those in use, rebuilds every loaded section and the far

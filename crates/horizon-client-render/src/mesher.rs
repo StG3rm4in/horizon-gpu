@@ -1723,6 +1723,50 @@ impl Padded {
         }
     }
 }
+/// The padded cells (`pi`'s coordinates, lowest and highest corners) within `radius` blocks of
+/// world block `centre` (`Mesher::disguise_reveal`) for a section whose block 0 is at world block
+/// `origin`; `None` when no padded cell is.
+fn revealed_cells(centre: [i32; 3], radius: u8, origin: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
+    let (mut low, mut high) = ([0; 3], [0; 3]);
+    for axis in 0..3 {
+        let local = i64::from(centre[axis]) - i64::from(origin[axis]);
+        let from = (local - i64::from(radius)).max(i64::from(-B));
+        let to = (local + i64::from(radius)).min(i64::from(15 + B));
+        if from > to {
+            return None;
+        }
+        // Both are within the padded range now.
+        (low[axis], high[axis]) = (from as i32, to as i32);
+    }
+    Some((low, high))
+}
+/// Whether `disguise` (`Mesher::disguise_states`) shows state `id` as itself: always without
+/// a table.
+fn shown_as_itself(disguise: &[u32], id: u32) -> bool {
+    disguise.get(id as usize).is_none_or(|&shown| shown == id)
+}
+/// Gives every padded cell its `disguise` entry, those within `revealed` (`revealed_cells`)
+/// excepted: they keep their real state.
+fn disguise_padded(blocks: &mut [u32], disguise: &[u32], revealed: Option<([i32; 3], [i32; 3])>) {
+    let Some((low, high)) = revealed else {
+        for id in blocks {
+            if let Some(&shown) = disguise.get(*id as usize) {
+                *id = shown;
+            }
+        }
+        return;
+    };
+    for (i, id) in blocks.iter_mut().enumerate() {
+        // `pi`'s index taken apart: x, then z, then y.
+        let cell = [i % P, i / (P * P), i / P % P].map(|c| c as i32 - B);
+        if (0..3).all(|axis| (low[axis]..=high[axis]).contains(&cell[axis])) {
+            continue;
+        }
+        if let Some(&shown) = disguise.get(*id as usize) {
+            *id = shown;
+        }
+    }
+}
 /// Where the cells of one chunk column at one height come from (`Padded::fill`).
 enum Source<'a> {
     /// A neighbour not loaded.
@@ -1880,6 +1924,8 @@ fn row_masks_match_cell_definition() {
         }
     }
 }
+#[cfg(test)]
+mod disguise_tests;
 #[cfg(test)]
 mod leaf_culling_tests;
 #[cfg(test)]
@@ -2501,6 +2547,17 @@ pub struct Mesher<'a> {
     /// a hidden block draws nothing, its neighbours' faces toward it show and it never occludes.
     /// Empty when no mod hides any.
     pub hidden_states: &'a [bool],
+    /// By state id, the state a mod draws instead (`block_render_disguise`), or the state itself:
+    /// after `hidden_states`, every block of the padded section takes its shown state for its
+    /// model, culling and neighbours' culling, and one shown as a hidden state draws as air. The
+    /// block entities and lights the mesh lists keep the real state, shown as air too. Empty when
+    /// no mod disguises any.
+    pub disguise_states: &'a [u32],
+    /// Where disguised blocks show their real state (`set_disguise_reveal`): a world block and a
+    /// radius. A padded cell within that Chebyshev distance of the block, by its world position,
+    /// skips `disguise_states`, so a section and its neighbours agree on every cell. `None`
+    /// without a reveal; nothing changes with an empty `disguise_states`.
+    pub disguise_reveal: Option<([i32; 3], u8)>,
     /// The answers of the client `BlockPart` methods the fluid mesher reads; empty tables when
     /// no part subscribes.
     pub part_tables: &'a part_tables::PartTables,
@@ -2561,7 +2618,10 @@ impl Mesher<'_> {
         if self.hidden_states.is_empty() && section.blocks.bits() == 0 {
             let id = section.blocks.get(0);
             let state = &self.tables.info[id as usize];
-            if !state.block_entity && state.emission == 0 {
+            // A disguised state draws another's model: the section, and the neighbours it is
+            // culled against, must show as themselves.
+            let disguise = self.disguise_states;
+            if !state.block_entity && state.emission == 0 && shown_as_itself(disguise, id) {
                 // Check the six orthogonal neighbour sections (a missing horizontal
                 // chunk copies the centre's edge column, which is `section` itself).
                 let neighbors = [
@@ -2575,7 +2635,10 @@ impl Mesher<'_> {
                 let uniform_skip = if state.solid && state.fluid.kind() == FluidKind::Empty {
                     let surrounded = neighbors.into_iter().all(|n| {
                         n.is_some_and(|s| {
-                            s.blocks.bits() == 0 && self.tables.solid[s.blocks.get(0) as usize]
+                            let first = s.blocks.get(0);
+                            s.blocks.bits() == 0
+                                && self.tables.solid[first as usize]
+                                && shown_as_itself(disguise, first)
                         })
                     });
                     surrounded.then_some(0u64)
@@ -2616,6 +2679,25 @@ impl Mesher<'_> {
                 }
             }
         }
+        // Every model, culling and neighbour read below sees the shown state; `own` keeps the
+        // section's real states for the block entities and lights the mesh lists.
+        let disguised = !self.disguise_states.is_empty();
+        if disguised {
+            let origin = [center.x * 16, base_y, center.z * 16];
+            let revealed = self
+                .disguise_reveal
+                .and_then(|(block, radius)| revealed_cells(block, radius, origin));
+            disguise_padded(&mut scratch.padded.blocks, self.disguise_states, revealed);
+            // A block shown as a hidden state draws as air, as that state does.
+            if !self.hidden_states.is_empty() {
+                for id in &mut scratch.padded.blocks {
+                    if self.hidden_states.get(*id as usize) == Some(&true) {
+                        *id = 0;
+                    }
+                }
+            }
+        }
+        let own: &[u32; 4096] = own;
         let pad = &scratch.padded;
         solid_rows(pad, &self.tables.solid, &mut scratch.solid_rows);
         let opaque = &scratch.solid_rows;
@@ -2649,15 +2731,31 @@ impl Mesher<'_> {
                 for x in 0..16 {
                     let cell = row + x as usize;
                     let id = pad.blocks[cell];
+                    if disguised {
+                        // A disguised block lists its real state, shown as air too: its block
+                        // entity and light stay the real state's. A hidden one lists nothing.
+                        let real = own[(y << 8 | z << 4 | x) as usize];
+                        let hidden_real = self.hidden_states.get(real as usize) == Some(&true);
+                        let lists = real != 0 && !hidden_real;
+                        if let Some(listed) = info.get(real as usize).filter(|_| lists) {
+                            let at = [center.x * 16 + x, base_y + y, center.z * 16 + z];
+                            if listed.block_entity {
+                                out.block_entities.push((at, real));
+                            }
+                            if listed.emission > 0 {
+                                out.lights.push((at, real));
+                            }
+                        }
+                    }
                     if id == 0 {
                         continue;
                     }
                     let state = &info[id as usize];
-                    if state.block_entity {
+                    if !disguised && state.block_entity {
                         out.block_entities
                             .push(([center.x * 16 + x, base_y + y, center.z * 16 + z], id));
                     }
-                    if state.emission > 0 {
+                    if !disguised && state.emission > 0 {
                         out.lights
                             .push(([center.x * 16 + x, base_y + y, center.z * 16 + z], id));
                     }

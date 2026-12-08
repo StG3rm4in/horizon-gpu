@@ -643,6 +643,9 @@ impl Game<'_> {
         // A pack that may replace leaf models falls back to `Off` before the
         // reload marks every section dirty.
         self.streaming.leaf_culling = self.effective_leaf_culling();
+        // The new context starts without the client parts' hidden, disguised and fluid-face
+        // tables: they are asked again over the new resources before the one remesh.
+        self.resolve_render_tables();
         let context = self.worker_context();
         self.streaming.reload_resources(&mut self.world, context);
         self.pending_uploads.clear();
