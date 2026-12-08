@@ -70,6 +70,10 @@ impl Game<'_> {
             C::CustomPayload(p) if p.channel == horizon_protocol::passage_sync::CHANNEL => {
                 self.remote_passage_sync(&p.data);
             }
+            // An animation the server triggered on an entity (`EntityRef::trigger_animation`).
+            C::CustomPayload(p) if p.channel == horizon_protocol::entity_animation::CHANNEL => {
+                self.remote_entity_animation(&p.data);
+            }
             // PingDebugMonitor.onPongReceived.
             C::PongResponse(p) => {
                 let delay = self.debug_millis() - p.time;

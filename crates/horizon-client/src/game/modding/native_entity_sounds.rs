@@ -1,7 +1,7 @@
-//! An entity's sounds, game events, entity events and spectator state for
+//! An entity's sounds, game events, entity events, triggered animations and spectator state for
 //! native server mods, through an `EntityRef` (docs/modding/src/how-to/native-mods.md, "Entity
 //! and level handles"): `Entity.playSound`, `gameEvent`,
-//! `Level.broadcastEntityEvent`, `getSoundSource` and `isSpectator`. They
+//! `Level.broadcastEntityEvent`, GeckoLib's `triggerAnim`, `getSoundSource` and `isSpectator`. They
 //! return None or false for a stale handle, on a client, and for an entity
 //! that is not in the level in place (a player in a parked level).
 use super::{Game, commands::Target};
@@ -140,6 +140,66 @@ impl Game<'_> {
         self.lan_entity_event(entity_id, id as i8, at);
         true
     }
+    /// GeckoLib's `triggerAnim`: animation `animation` plays once on `entity` for every Horizon
+    /// client tracking it (`horizon:entity_animation`), single player's own window included, as
+    /// that is a guest of this hub. Vanilla clients get nothing, and nothing is stored. True means
+    /// queued; false for a stale handle, an entity outside the level in place, or an id over 256
+    /// bytes.
+    pub(super) fn entity_trigger_animation(
+        &self,
+        entity: EntityRef,
+        animation: &mod_api::Identifier,
+    ) -> bool {
+        use horizon_protocol::entity_animation::{self, Trigger};
+        if self.native_entity_target(entity).is_none() || !self.native_entity_here(entity) {
+            return false;
+        }
+        let Ok(id) = i32::try_from(entity.id()) else {
+            return false;
+        };
+        let trigger = Trigger {
+            entity: id,
+            animation: animation.to_string(),
+        };
+        let Ok(data) = entity_animation::encode(&trigger) else {
+            return false;
+        };
+        if let Some(host) = &self.lan {
+            host.hub.send_to_tracking_horizon(
+                id,
+                &horizon_protocol::packets::play::Clientbound::CustomPayload(
+                    horizon_protocol::packets::configuration::CustomPayload {
+                        channel: entity_animation::CHANNEL.into(),
+                        data,
+                    },
+                ),
+            );
+        }
+        true
+    }
+    /// A `horizon:entity_animation` message from the server, heard by `entity_animation_triggered`.
+    /// One that cannot be read, or that names a negative id, is logged at debug and dropped; with
+    /// no listener it is dropped once read.
+    pub(super) fn remote_entity_animation(&self, data: &[u8]) {
+        let trigger = match horizon_protocol::entity_animation::decode(data) {
+            Ok(trigger) => trigger,
+            Err(e) => {
+                log::debug!("Horizon: entity animation dropped: {e}");
+                return;
+            }
+        };
+        if !mod_api::__private::listened(mod_api::HookId::EntityAnimationTriggered) {
+            return;
+        }
+        let Ok(entity) = u32::try_from(trigger.entity) else {
+            log::debug!(
+                "Horizon: entity animation for id {} dropped",
+                trigger.entity
+            );
+            return;
+        };
+        self.native_entity_animation_triggered(entity, &trigger.animation);
+    }
     /// `Entity.isSpectator`: true for a player in spectator mode, false for
     /// every other entity.
     pub(super) fn entity_spectator(&self, entity: EntityRef) -> Option<bool> {
@@ -256,6 +316,80 @@ mod tests {
             assert!(!game.entity_broadcast_event(stale, 3));
             assert!(!game.entity_game_event(stale, "minecraft:step"));
             assert_eq!(game.lan_entity_events.len(), 1);
+        });
+    }
+
+    /// A trigger on an entity in place is queued, with an id of 256 bytes too; one with an id of
+    /// 257 bytes, or on a stale handle, is refused.
+    #[test]
+    #[ignore = "daily"]
+    fn trigger_animation_is_refused_for_a_stale_entity_and_a_long_id() {
+        with_game(|game| {
+            let cow = spawn(game, 10, "minecraft:cow");
+            let id = |path: &str| mod_api::Identifier::from_parts("test", path).unwrap();
+            assert!(game.entity_trigger_animation(cow, &id("attack")));
+            // "test:" and 251 bytes make 256.
+            assert!(game.entity_trigger_animation(cow, &id(&"a".repeat(251))));
+            assert!(!game.entity_trigger_animation(cow, &id(&"a".repeat(252))));
+            let stale = EntityRef::new(WorldEpoch::new(cow.epoch().get() + 1), 10);
+            assert!(!game.entity_trigger_animation(stale, &id("attack")));
+        });
+    }
+
+    type Heard = std::sync::Arc<std::sync::Mutex<Vec<(u32, String)>>>;
+
+    /// Records each triggered animation it hears.
+    struct Animator(Heard);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Animator {
+        fn entity_animation_triggered(
+            &self,
+            _: &dyn mod_api::ClientHost,
+            event: &mut mod_api::EntityAnimationTriggeredEvent<'_>,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.entity, event.animation.to_owned()));
+        }
+    }
+
+    /// A client mod hears a trigger from the server once, with the entity's id and the
+    /// animation's; a message with a trailing byte is dropped without a call and without
+    /// closing the connection.
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_mod_hears_a_triggered_animation_once() {
+        use crate::game::native_client_session::tests::logged_client;
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use horizon_protocol::entity_animation::{CHANNEL, Trigger, encode};
+        use horizon_protocol::packets::{configuration::CustomPayload, play::Clientbound};
+        let payload = |data| {
+            Clientbound::CustomPayload(CustomPayload {
+                channel: CHANNEL.into(),
+                data,
+            })
+        };
+        let heard = Heard::default();
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "animator",
+            Box::new(Animator(heard.clone())),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_client_game(|game| {
+                let _server = logged_client(game);
+                let mut data = encode(&Trigger {
+                    entity: 10,
+                    animation: "test:attack".into(),
+                })
+                .unwrap();
+                game.apply_packet(payload(data.clone())).unwrap();
+                assert_eq!(*heard.lock().unwrap(), [(10, "test:attack".to_owned())]);
+                data.push(0);
+                game.apply_packet(payload(data)).unwrap();
+                assert_eq!(heard.lock().unwrap().len(), 1, "a bad message is dropped");
+            });
         });
     }
 

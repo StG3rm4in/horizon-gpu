@@ -100,6 +100,31 @@ impl Hub {
         self.send_view_trackers(id, packet);
     }
 
+    /// [`Self::send_to_tracking`] of an engine payload only Horizon clients read: every placed
+    /// guest on a Horizon client that tracks the entity `id`. The clients viewing the level get
+    /// no wrapped copy. Nothing is written when nobody tracks it; a packet that cannot be
+    /// written is not sent.
+    pub fn send_to_tracking_horizon(&self, id: i32, packet: &C) {
+        let mut trackers = self
+            .guests
+            .iter()
+            .filter(|g| self.here(g) && g.is_horizon() && g.tracker.is_tracking(id))
+            .peekable();
+        if trackers.peek().is_none() {
+            return;
+        }
+        let body = match packet.try_encode() {
+            Ok(body) => body,
+            Err(e) => {
+                log::debug!("Horizon: payload for the trackers of {id} not sent: {e}");
+                return;
+            }
+        };
+        for g in trackers {
+            g.sender.send(body.clone());
+        }
+    }
+
     /// `ServerChunkCache.sendToTrackingPlayersAndSelf`: send to every placed
     /// guest that tracks the entity `id`, and to the guest whose entity it is.
     pub fn send_to_tracking_and_self(&self, id: i32, packet: &C) {

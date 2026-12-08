@@ -997,6 +997,15 @@ pub trait EntitiesBackendMut {
     #[access(WorldOnly)]
     fn entity_broadcast_event(&mut self, entity: EntityRef, id: u8) -> bool;
     /// Side: server.
+    /// Plays animation `animation` once on `entity` for every Horizon client tracking it, single
+    /// player's own window included (GeckoLib's `triggerAnim`); clients hear it in
+    /// `entity_animation_triggered`. Vanilla clients get nothing. Nothing is stored: a player who
+    /// starts tracking the entity later does not get it, so an entity summoned this tick, which
+    /// nobody tracks yet, plays nothing. True means queued; false for a stale handle, an entity
+    /// outside the level in place, or an id over 256 bytes.
+    #[access(WorldOnly)]
+    fn entity_trigger_animation(&mut self, entity: EntityRef, animation: &Identifier) -> bool;
+    /// Side: server.
     /// Sets the remaining fire ticks (`Entity.setRemainingFireTicks`).
     #[access(WorldOnly)]
     fn entity_set_remaining_fire_ticks(&mut self, entity: EntityRef, ticks: i32) -> bool;

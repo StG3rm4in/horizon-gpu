@@ -1,0 +1,3 @@
+ids = ["hook:entity_animation_triggered", "type:EntityAnimationTriggeredEvent", "handle:EntityRef::trigger_animation"]
+why = "Adds server-triggered entity animations (GeckoLib's triggerAnim): a server mod plays a named animation once on an entity for every Horizon client tracking it, over the new engine channel horizon:entity_animation, and client mods hear it in a new listen hook. Vanilla clients get nothing and nothing is replayed for players who start tracking the entity later."
+migrate = "Nothing to change: additive. Without a call nothing is sent, and without a listener a received trigger is dropped."

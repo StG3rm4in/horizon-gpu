@@ -11,6 +11,7 @@ pub mod chunk;
 pub mod connection;
 pub mod crypto;
 pub mod custom_book;
+pub mod entity_animation;
 pub mod entity_data;
 pub mod frame;
 pub mod hash_ops;
