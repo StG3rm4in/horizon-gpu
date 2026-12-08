@@ -502,6 +502,18 @@ impl Mob {
             .swing_right_arm
             .is_some_and(|right| right == self.main_arm_left())
     }
+    /// `Avatar.DATA_PLAYER_MAIN_HAND` as a player's data sets it. A swing keeps its hand: vanilla
+    /// reads `currentSwing.hand().asArm(getMainArm())` each frame, so when the main arm changes
+    /// mid-swing the swing goes on in the other arm.
+    pub fn set_main_hand_left(&mut self, left: bool) {
+        let before = self.main_arm_left();
+        self.extra.main_hand_left = left;
+        if self.main_arm_left() != before
+            && let Some(right) = self.extra.swing_right_arm.as_mut()
+        {
+            *right = !*right;
+        }
+    }
     /// LivingEntity.swing
     pub fn swing(&mut self) {
         if self.start_swing(6) {
@@ -8526,5 +8538,39 @@ mod walk_target_tests {
         assert!(!is_inert_static_mannequin_inside("mymod:magic_pad"));
         assert!(!is_inert_static_mannequin_below("minecraft:magma_block"));
         assert!(!is_inert_static_mannequin_inside("minecraft:powder_snow"));
+    }
+}
+
+#[cfg(test)]
+mod swing_arm_tests {
+    use super::*;
+
+    /// A player's main arm changing mid-swing (`DATA_PLAYER_MAIN_HAND`): the swing keeps its
+    /// hand and goes on in the other arm, as `currentSwing.hand().asArm(getMainArm())` read each
+    /// frame does; an unchanged arm leaves it alone.
+    #[test]
+    fn a_main_arm_change_mid_swing_moves_the_swing_with_its_hand() {
+        let mut m = Mob::new(5, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
+        m.swing_hand(false, 6);
+        assert_eq!(
+            m.extra.swing_right_arm,
+            Some(true),
+            "a right-handed main hand"
+        );
+        m.set_main_hand_left(false);
+        assert_eq!(m.extra.swing_right_arm, Some(true), "no change");
+        m.set_main_hand_left(true);
+        assert_eq!(
+            m.extra.swing_right_arm,
+            Some(false),
+            "the main hand is the left arm now"
+        );
+        assert!(!m.swing_is_off_hand(), "still the main hand's swing");
+        m.set_main_hand_left(false);
+        assert_eq!(m.extra.swing_right_arm, Some(true));
+        // A swing that named no hand stays the main hand's.
+        m.extra.swing_right_arm = None;
+        m.set_main_hand_left(true);
+        assert_eq!(m.extra.swing_right_arm, None);
     }
 }

@@ -1,0 +1,4 @@
+# Server override of a player's main arm (PlayerRef::set_main_arm_override).
+# PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+horizon-client game::native_entity_riding::tests::a_guests_own_main_arm_picks_the_horse_side_it_gets_off_on lib daily resources
+horizon-client game::native_main_arm::tests::a_mods_forced_left_arm_reaches_the_players_own_client_and_another_player lib daily resources

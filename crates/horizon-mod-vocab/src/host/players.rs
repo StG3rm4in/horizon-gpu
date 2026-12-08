@@ -446,6 +446,15 @@ pub trait PlayersBackend {
     /// for a stale or unavailable player.
     #[access(WorldOnly)]
     fn player_text_filtering(&self, player: PlayerRef) -> Option<bool>;
+    /// Side: both.
+    /// `Player.getMainArm`: the arm the player holds their main-hand item in (the off-hand item
+    /// is in the other one). On a server, the arm `player_set_main_arm_override` forced, else the
+    /// one their client's information chose (`ClientInformation.mainHand`): the arm their own
+    /// client and everyone who sees them are sent (`Avatar.DATA_PLAYER_MAIN_HAND`). On a client,
+    /// for the local player only: the arm a server mod forces on it, else the player's option.
+    /// None for a stale or unavailable player.
+    #[access(WorldOnly)]
+    fn player_main_arm(&self, player: PlayerRef) -> Option<MainHand>;
     /// Side: server.
     /// Whether `player_set_sleep_ignored` left the player out of the night's sleep count. False
     /// for a player never ignored. None for a stale handle or a player who isn't online.
@@ -1341,6 +1350,21 @@ pub trait PlayersBackendMut {
     /// farthest chunk (1,875,000 on an axis) and off a server.
     #[access(WorldOnly)]
     fn player_set_view_center(&mut self, player: PlayerRef, center: Option<ChunkPos>) -> bool;
+    /// Side: server.
+    /// Forces the player's main arm (`Player.getMainArm`: the arm the main-hand item is held in,
+    /// the off-hand item in the other) to `arm` whatever their client's option says, or gives it
+    /// back to the option with `None`, as a mod does for a player who lost an arm. Everyone who
+    /// sees them is sent it, as the usual `Avatar.DATA_PLAYER_MAIN_HAND` entity data and only
+    /// when it changes; their own Horizon client is told of the force and draws its items, swings
+    /// and HUD with it (a vanilla client keeps its option); the server's own uses of the arm,
+    /// a horse's dismount side included, follow it. A client information packet while it holds changes
+    /// the option the arm goes back to, not the arm. The force lives with the connection: it stays
+    /// through deaths, respawns and level changes, is never saved, and is gone when the player
+    /// connects again (set it again in `player_logged_in`). The player of the window that runs an
+    /// integrated server (a LAN world's host) joins it as any player and is forced the same way.
+    /// False, changing nothing, for a stale handle, a player not online and off a server.
+    #[access(WorldOnly)]
+    fn player_set_main_arm_override(&mut self, player: PlayerRef, arm: Option<MainHand>) -> bool;
     /// Side: server.
     /// `ServerPlayerGameMode.destroyBlock`: breaks the block at `pos` in the player's level as
     /// this player breaks it, as FTB Ultimine does for each block of a vein. The player's own

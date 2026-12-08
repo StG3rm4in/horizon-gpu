@@ -88,11 +88,7 @@ fn a_mob_rides_a_minecart() {
     cart_at(&mut game, 7, at);
     game.ride_mount(Target::Mob(1), Target::Cart(7))
         .expect("a minecart takes a mob as its passenger");
-    assert_eq!(
-        game.mobs[0].mount,
-        Some(7),
-        "the zombie rides the cart"
-    );
+    assert_eq!(game.mobs[0].mount, Some(7), "the zombie rides the cart");
     game.sync_riders();
     let p = game.mobs[0].position;
     let want = at[1] + 0.1875 - f64::from(0.7_f32);

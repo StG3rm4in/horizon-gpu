@@ -240,6 +240,7 @@ impl Game<'_> {
         );
         let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
         let shown = self.hands_shown();
+        let main_arm_left = self.player_main_arm_left();
         let used_hand = self.used_hand();
         let spinning = self
             .player
@@ -315,7 +316,7 @@ impl Game<'_> {
                 to_world * native_hooks::hand_pose_matrix(pose)
             };
             // The main hand on its arm, the off hand on the other one.
-            let left = self.settings.main_hand_left != (hand == Hand::Off);
+            let left = main_arm_left != (hand == Hand::Off);
             // A Legacy sword held up hides the off hand's shield.
             if hand == Hand::Off && legacy_block {
                 continue;

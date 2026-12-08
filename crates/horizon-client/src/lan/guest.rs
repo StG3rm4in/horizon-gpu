@@ -477,8 +477,13 @@ pub struct Guest {
     pub glide_end_unsent: bool,
     /// Pose last delivered to this player's own entity data, initially Standing.
     pub sent_pose: Pose,
-    /// Avatar.DATA_PLAYER_MAIN_HAND last sent to this player's own entity data, RIGHT (1) first.
+    /// Avatar.DATA_PLAYER_MAIN_HAND last sent to this player's own entity data, RIGHT (1) first;
+    /// [`ARM_UNSENT`] has the next sync send it again.
     pub sent_main_hand: i32,
+    /// The main arm a mod forced (`PlayerRef::set_main_arm_override`), as a `HumanoidArm` id (0
+    /// LEFT, 1 RIGHT), in place of `info.main_hand`. It lives with this connection: kept through
+    /// respawns and level changes, never saved, none for a new connection.
+    pub main_arm_override: Option<i32>,
     /// The skin parts (Avatar.DATA_PLAYER_MODE_CUSTOMISATION) last delivered to
     /// this player's own entity data, initially 0: the bits the client's own model
     /// shows, which its player starts at (no layer) until the server sends them.
@@ -600,7 +605,21 @@ pub struct Guest {
     pub recipes_unlocked: Vec<String>,
 }
 
+/// `HumanoidArm.BY_ID`: 1 is RIGHT, every other id LEFT (0).
+pub fn humanoid_arm(id: i32) -> i32 {
+    i32::from(id == 1)
+}
+
+/// A `sent_main_hand` no arm equals: the next sync sends the arm again.
+pub const ARM_UNSENT: i32 = -1;
+
 impl Guest {
+    /// `Player.getMainArm` as a `HumanoidArm` id: a mod's forced arm, else the client's option.
+    pub fn main_arm(&self) -> i32 {
+        self.main_arm_override
+            .unwrap_or_else(|| humanoid_arm(self.info.main_hand))
+    }
+
     /// Allocate the next protocol window and a non-reusable menu identity.
     pub fn next_menu_window(&mut self) -> i32 {
         self.next_window = self.next_window % 100 + 1;
@@ -888,6 +907,7 @@ impl Guest {
             glide_end_unsent: false,
             sent_pose: Pose::Standing,
             sent_main_hand: 1,
+            main_arm_override: None,
             sent_skin: 0,
             sent_shoulders: [None; 2],
             sent_stuck: (0, 0),

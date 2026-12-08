@@ -543,10 +543,11 @@ impl Game<'_> {
             .map_or(25, |s| Self::charge_ticks(s).max(1)) as i32;
         let attack = (self.swing.old_animation, self.swing.animation);
         let swinging = self.swing.swinging();
+        // Player.getMainArm: the arm a server mod forces, else the option.
+        let main_arm_left = self.player_main_arm_left();
         // currentSwing.hand().asArm(mainArm).
         let swing_right_arm = swinging.then(|| {
-            (self.swing.attack_hand() == mod_api::client::first_person::Hand::Main)
-                != self.settings.main_hand_left
+            (self.swing.attack_hand() == mod_api::client::first_person::Hand::Main) != main_arm_left
         });
         // LivingEntity.isVisuallySwimming and Entity.isInWater.
         let visually_swimming =
@@ -672,7 +673,7 @@ impl Game<'_> {
             Some(r) => r.own_shoulders,
             None => shoulder_variants(self.level.player_extra.as_ref()),
         };
-        m.extra.main_hand_left = self.settings.main_hand_left;
+        m.extra.main_hand_left = main_arm_left;
         m.extra.hidden_model_parts = !self.settings.file.model_customisation() & 0x7F;
         m.extra.spectator = spectator;
         m.extra.using_item = using;

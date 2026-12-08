@@ -31,16 +31,21 @@ impl Game<'_> {
                 self.cart_dismount_mob(vehicle_id, rider)
             }
         } else if let Some(mount) = vehicle {
+            // Player.getMainArm of the passenger asked about.
             match self.native_entity_target(passenger)? {
-                Target::Player => {
-                    Some(self.player_dismount_from_lent_mob(mount, self.yaw, self.player.as_ref()?))
-                }
+                Target::Player => Some(self.player_dismount_from_lent_mob(
+                    mount,
+                    self.yaw,
+                    self.player.as_ref()?,
+                    self.player_main_arm_left(),
+                )),
                 Target::Guest(conn) => {
                     let guest = self.command_guest(conn)?;
                     Some(self.player_dismount_from_lent_mob(
                         mount,
                         guest.yaw,
                         guest.motion.as_deref()?,
+                        guest.main_arm() != 1,
                     ))
                 }
                 _ => None,
@@ -287,10 +292,21 @@ impl Game<'_> {
         let id = vehicle.id();
         let at = match self.native_entity_target(passenger.entity())? {
             Target::Mob(rider) => self.mob_dismount_point(id, rider),
-            Target::Player => self.player_dismount_point(id, self.yaw, self.player.as_ref()?),
+            // Player.getMainArm of the passenger asked about, not of whoever acts.
+            Target::Player => self.player_dismount_point(
+                id,
+                self.yaw,
+                self.player.as_ref()?,
+                self.player_main_arm_left(),
+            ),
             Target::Guest(conn) => {
                 let guest = self.command_guest(conn)?;
-                self.player_dismount_point(id, guest.yaw, guest.motion.as_deref()?)
+                self.player_dismount_point(
+                    id,
+                    guest.yaw,
+                    guest.motion.as_deref()?,
+                    guest.main_arm() != 1,
+                )
             }
             _ => return None,
         };
@@ -1958,6 +1974,43 @@ mod tests {
             });
             let marker = game.entity(132).unwrap();
             assert_eq!(marker.dismount_location(game, living), None);
+        });
+    }
+
+    /// `AbstractHorse.getDismountLocationForPassenger` tries `passenger.getMainArm()`'s side
+    /// first: asked about a guest, the query takes that guest's arm in effect (a mod's force
+    /// included), not the acting player's nor the server's own option.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guests_own_main_arm_picks_the_horse_side_it_gets_off_on() {
+        use horizon_client::motion::PlayerMotion;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            lay_floor(game);
+            let at = Vec3::new(0.5, 64.0, 0.5);
+            let guest = super::super::native_player_death::tests::add_guest(game);
+            let player = guest.entity();
+            let motion = PlayerMotion::new(game.motion, at).unwrap();
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(1, |g| g.motion = Some(Box::new(motion)))
+                .unwrap();
+            let horse = add_mob(game, 170, "minecraft:horse", at);
+            let living = LivingRef::new(player);
+            assert!(
+                !game.settings.main_hand_left,
+                "the server's own option is RIGHT"
+            );
+            let right = horse.dismount_location(game, living).unwrap();
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            assert!(hub.set_main_arm_override(guest.uuid(), player.id(), Some(0)));
+            let left = horse.dismount_location(game, living).unwrap();
+            assert_ne!(left, right, "the left side first");
+            // The other side of the horse's centre (x 0.5).
+            assert_near(left, [1.0 - right[0], right[1], right[2]]);
+            // On the guest's own turn the same arm decides.
+            game.as_guest(1, |game| {
+                assert_near(horse.dismount_location(game, living).unwrap(), left);
+            })
+            .unwrap();
         });
     }
 

@@ -736,6 +736,12 @@ pub(super) struct Remote {
     /// shows only this viewer included), with the local pose it arrived over: the third-person
     /// body draws it until the local pose changes.
     pub(super) own_pose: Option<(crate::pose::Pose, crate::pose::Pose)>,
+    /// The main arm a server mod forces on the own player (`horizon:main_arm`), true for LEFT:
+    /// the arm in effect while one holds (`Game::player_main_arm_left`). None, the option
+    /// decides, as vanilla's `LocalPlayer.getMainArm`; the own `DATA_PLAYER_MAIN_HAND` echoes
+    /// are not read, so none of an option changed since can move the arm. Kept through
+    /// respawns, as the server keeps the force; cleared by a Login.
+    pub(super) forced_main_arm: Option<bool>,
     /// The local player's profile UUID (always in the level).
     pub(super) profile: u128,
     /// The local player's profile name: its score holder and team member.

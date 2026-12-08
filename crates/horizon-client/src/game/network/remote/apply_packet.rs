@@ -35,6 +35,13 @@ impl Game<'_> {
                     }
                 }
             }
+            // The main arm a server mod forces on this player, or none (`player_main_arm_left`).
+            C::CustomPayload(p) if p.channel == horizon_protocol::main_arm::CHANNEL => {
+                let forced = horizon_protocol::main_arm::decode(&p.data)?;
+                if let Some(remote) = self.remote.as_mut() {
+                    remote.forced_main_arm = forced;
+                }
+            }
             // Private custom recipe-book settings and placement protocol.
             C::CustomPayload(p)
                 if p.channel == horizon_client::recipe_book::settings_sync::CHANNEL =>
@@ -117,6 +124,7 @@ impl Game<'_> {
                     r.own_invisible = false;
                     r.own_on_fire = false;
                     r.own_pose = None;
+                    r.forced_main_arm = None;
                     r.online_mode = p.online_mode;
                     r.levels.clone_from(&p.levels);
                     r.enforces_secure_chat = p.enforces_secure_chat;
@@ -691,7 +699,7 @@ impl Game<'_> {
                         if let (15, Value::Id(arm)) = (index, value)
                             && let Some(m) = self.mob_index.get_mut(&mut self.mobs, p.id as u32)
                         {
-                            m.extra.main_hand_left = *arm == 0;
+                            m.set_main_hand_left(*arm == 0);
                         }
                         // Avatar.DATA_PLAYER_MODE_CUSTOMISATION: the skin layers
                         // the player shows (PlayerModelPart bits).

@@ -114,7 +114,7 @@ impl Game<'_> {
         };
         let options = ParticleOptions::block(ParticleType::Block, sprite, tint);
         // The arm that brushes: the main arm, or the other one for the off hand.
-        let flip = if off_hand == self.settings.main_hand_left {
+        let flip = if off_hand == self.player_main_arm_left() {
             1.0
         } else {
             -1.0

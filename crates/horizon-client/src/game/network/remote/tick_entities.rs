@@ -46,9 +46,7 @@ impl Game<'_> {
             // box test comes before the lookups that far mobs never need (#14053).
             if !m.alive()
                 || m.species() == horizon_client::mobs::Species::Bat
-                || self
-                    .riding
-                    .is_some_and(|v| v == m.id || m.mount == Some(v))
+                || self.riding.is_some_and(|v| v == m.id || m.mount == Some(v))
                 || !m.bounds().intersects(bounds)
             {
                 continue;

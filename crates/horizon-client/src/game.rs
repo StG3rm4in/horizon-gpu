@@ -5048,7 +5048,7 @@ impl Game<'_> {
                     let partial = g.clock.fraction() as f32;
                     let inputs = hud_layout::HotbarInputs {
                         selected: g.selected as i32,
-                        right_handed: !g.settings.main_hand_left,
+                        right_handed: !g.player_main_arm_left(),
                         offhand: g.offhand.is_some(),
                         slots: std::array::from_fn(|i| {
                             g.inventory[i]

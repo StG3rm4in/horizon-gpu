@@ -18,6 +18,7 @@ pub mod hash_ops;
 pub mod ids;
 pub mod item;
 pub mod level_precipitation;
+pub mod main_arm;
 pub mod menu_extra;
 pub mod menu_slots;
 pub mod mod_list;

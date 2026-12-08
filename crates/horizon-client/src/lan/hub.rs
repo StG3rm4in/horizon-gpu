@@ -11,7 +11,7 @@ use super::{
     data::SyncData,
     entity::{Entities, EntityState},
     equipment_cache,
-    guest::{Guest, InboxItem, SentEffect, stack_to_network},
+    guest::{ARM_UNSENT, Guest, InboxItem, SentEffect, stack_to_network},
 };
 use crate::{
     chunk::Chunk,
@@ -47,6 +47,7 @@ pub mod chat_filter;
 mod fake_kicks;
 mod item_particles;
 mod joined;
+mod main_arm;
 mod move_collision;
 mod moves;
 pub mod passage_cross;
@@ -1646,6 +1647,10 @@ impl Hub {
             online_mode: self.lan.shared.config.online.is_some(),
             enforces_secure_chat: self.enforces_secure_chat(),
         }));
+        // An arm a mod forced before the Login, which the client would have dropped with it.
+        if g.main_arm_override.is_some() {
+            main_arm::send_main_arm_force(g);
+        }
         g.send(&C::ChangeDifficulty(play::ChangeDifficulty {
             difficulty: ctx.difficulty,
             locked: ctx.difficulty_locked,
@@ -3650,7 +3655,8 @@ impl Hub {
                     g.living_flags,
                     g.bed,
                     g.info.model_customisation,
-                    g.info.main_hand,
+                    // Player.getMainArm: a mod's forced arm wins over the option.
+                    g.main_arm(),
                     g.health,
                     equipment,
                     g.motion
@@ -3918,7 +3924,8 @@ impl Hub {
             }
             // ServerEntity.sendDirtyEntityData: the player's own data goes to
             // it too (ChunkMap.java:1352-1356); 1 is RIGHT, the rest LEFT.
-            let arm = if g.info.main_hand == 1 { 1 } else { 0 };
+            // The arm in effect: a mod's forced arm, else the option.
+            let arm = g.main_arm();
             if arm != g.sent_main_hand {
                 g.sent_main_hand = arm;
                 g.send(&C::SetEntityData(play::SetEntityData {
@@ -5412,8 +5419,11 @@ impl Hub {
         self.guests.update(i, |g| {
             g.sent_pose = crate::pose::Pose::Standing;
             // PlayerList.respawn: the new tracker sends the hand again
-            // (ServerEntity.java:311-312); the default is what a fresh one holds.
-            g.sent_main_hand = 1;
+            // (ServerEntity.java:311-312); the default is what a fresh one holds. An arm a
+            // mod forced before the respawn (`player_clone`) is still to send.
+            if g.sent_main_hand != ARM_UNSENT {
+                g.sent_main_hand = 1;
+            }
             // ClientPacketListener.handleRespawn without KEEP_ENTITY_DATA: the client's new player is
             // built from zero data, so the skin parts its dead one held are gone too. Pairing this
             // reset with the pose's keeps the outer layer sent again on the next tick; without it the

@@ -761,7 +761,7 @@ impl Game<'_> {
             rainfall: info.map_or(0.0, |b| b.downfall),
             held_items,
             held_light,
-            right_handed: !self.settings.main_hand_left,
+            right_handed: !self.player_main_arm_left(),
             on_ground: self.player.as_ref().is_some_and(|p| p.ground.on_ground),
             min_y: self.world.shape.min_y,
             height: self.world.shape.height,

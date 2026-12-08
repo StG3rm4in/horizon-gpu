@@ -190,7 +190,10 @@ impl Game<'_> {
                 if &*saddle.item != "minecraft:saddle" || self.kept_on(&saddle) {
                     return None;
                 }
-                (horizon_items::equipment::SADDLE, "minecraft:item.saddle.unequip")
+                (
+                    horizon_items::equipment::SADDLE,
+                    "minecraft:item.saddle.unequip",
+                )
             }
         };
         self.shear_equipment(index, slot, sound);
@@ -199,7 +202,10 @@ impl Game<'_> {
     /// `EnchantmentHelper.has(stack, PREVENT_ARMOR_CHANGE)` for a survival
     /// player: `attemptToShearEquipment` leaves such an item on.
     pub(super) fn kept_on(&self, stack: &ItemStack) -> bool {
-        !self.creative && world_stations!(self).enchantments.prevents_armor_change(stack)
+        !self.creative
+            && world_stations!(self)
+                .enchantments
+                .prevents_armor_change(stack)
     }
     /// `Mob.shearItem` on mob `index`'s `slot` (BODY or SADDLE), then
     /// `attemptToShearEquipment`'s `playSound(equippable.shearingSound())`:
@@ -808,7 +814,8 @@ impl Game<'_> {
         let Some(p) = self.player.as_ref() else {
             return;
         };
-        let (spot, pose) = self.mount_player_dismount(&mount, self.yaw, p);
+        let left = self.player_main_arm_left();
+        let (spot, pose) = self.mount_player_dismount(&mount, self.yaw, p, left);
         if let Some(p) = self.player.as_mut() {
             p.position = spot;
             p.velocity = Vec3::ZERO;
@@ -821,17 +828,20 @@ impl Game<'_> {
         }
     }
     /// Where `mount` lets a player in `p` facing `yaw` off, and the pose they take there.
+    /// `main_arm_left`: that player's `Player.getMainArm` (a mod's forced arm, else their
+    /// option), whose side a horse tries first.
     fn mount_player_dismount(
         &self,
         mount: &Mount,
         yaw: f32,
         p: &PlayerMotion,
+        main_arm_left: bool,
     ) -> (Vec3, Option<Pose>) {
         let rider = Rider {
             yaw,
             width: p.dimensions.width,
             poses: rider_poses(p),
-            main_arm_left: self.settings.main_hand_left,
+            main_arm_left,
         };
         dismount_location(mount, &rider, &GameDismountWorld(self))
     }
@@ -842,20 +852,23 @@ impl Game<'_> {
         mount: &Mob,
         yaw: f32,
         player: &PlayerMotion,
+        main_arm_left: bool,
     ) -> Vec3 {
         if mount.species() == Species::HappyGhast {
             on_top(mount)
         } else {
-            self.mount_player_dismount(&Mount::of(mount), yaw, player).0
+            self.mount_player_dismount(&Mount::of(mount), yaw, player, main_arm_left)
+                .0
         }
     }
-    /// Where `stop_riding` sets a player in `p` facing `yaw` down off `vehicle`: None when
-    /// `vehicle` is no boat, cart or mob.
+    /// Where `stop_riding` sets a player in `p` facing `yaw`, main arm `main_arm_left`, down
+    /// off `vehicle`: None when `vehicle` is no boat, cart or mob.
     pub(in crate::game) fn player_dismount_point(
         &self,
         vehicle: u32,
         yaw: f32,
         p: &PlayerMotion,
+        main_arm_left: bool,
     ) -> Option<Vec3> {
         if let Some(i) = self.boats.iter().position(|b| b.id == vehicle) {
             return Some(self.boat_player_dismount_target(i, yaw));
@@ -867,7 +880,10 @@ impl Game<'_> {
         if mount.species() == Species::HappyGhast {
             return Some(on_top(mount));
         }
-        Some(self.mount_player_dismount(&Mount::of(mount), yaw, p).0)
+        Some(
+            self.mount_player_dismount(&Mount::of(mount), yaw, p, main_arm_left)
+                .0,
+        )
     }
     /// `AbstractHorse.tameWithName`: the acting player owns `mob`, then gets
     /// the `tame_animal` trigger.
