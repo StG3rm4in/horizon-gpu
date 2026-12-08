@@ -56,75 +56,65 @@ impl Game<'_> {
     /// SkyRenderer.renderSunMoonAndStars: bodies on a frame rotated Y -90 then X by angle.
     /// Returns the sun and moon quads, and the stars' frame and brightness
     /// (the renderer keeps their geometry, built once). The bodies fade with
-    /// the rain (`rainBrightness = 1 - rainLevel`, their colour's alpha).
+    /// the rain (`rainBrightness = 1 - rainLevel`, their colour's alpha). `moon` is a client
+    /// mod's look for the moon (`moon_appearance`); `None`, always so without a listener, draws
+    /// vanilla's.
     pub(super) fn celestial_geometry(
         &self,
         sky: &horizon_client::environment::Sky,
         rain: f32,
+        moon: Option<&MoonLook>,
     ) -> (Vec<Vertex>, Option<(glam::Mat4, f32)>) {
-        const MOON_PHASES: [&str; 8] = [
-            "environment/celestial/moon/full_moon",
-            "environment/celestial/moon/waning_gibbous",
-            "environment/celestial/moon/third_quarter",
-            "environment/celestial/moon/waning_crescent",
-            "environment/celestial/moon/new_moon",
-            "environment/celestial/moon/waxing_crescent",
-            "environment/celestial/moon/first_quarter",
-            "environment/celestial/moon/waxing_gibbous",
-        ];
-        let body_color =
-            0x00FF_FFFF | (((1.0 - rain).clamp(0.0, 1.0) * 255.0).round() as u32) << 24;
-        let mut out = Vec::with_capacity(8);
-        let atlas = &self.gui.atlas;
-        let frame = |angle: f32| {
-            glam::Mat4::from_rotation_y((-90.0f32).to_radians())
-                * glam::Mat4::from_rotation_x(angle.to_radians())
-        };
-        let mut body = |name: &str, angle: f32, size: f32, moon: bool| {
-            let Some(r) = atlas.sprites.get(name).copied() else {
-                return;
-            };
-            // How brightly HDR output lets the body shine (mesher::hdr_tier):
-            // the moon at the low tier, not the sun's.
-            let tier = if moon {
-                horizon_client::mesher::LOW
-            } else {
-                horizon_client::mesher::VERY_BRIGHT
-            };
-            let m = frame(angle);
-            let corners = [(-size, -size), (size, -size), (size, size), (-size, size)];
-            // buildCelestialQuad (sun) vs buildMoonPhases: the moon's UVs run
-            // the other way round.
-            let uv = if moon {
-                [[r.u1, r.v1], [r.u0, r.v1], [r.u0, r.v0], [r.u1, r.v0]]
-            } else {
-                [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]]
-            };
-            for ((x, z), uv) in corners.iter().zip(uv) {
-                let p = m.transform_point3(glam::Vec3::new(*x, 100.0, *z));
-                out.push(Vertex {
-                    normal: [0; 4],
-                    pos: p.to_array(),
-                    uv,
-                    layer: 2 | u32::from(tier) << 16,
-                    color: body_color,
-                    light: 0,
-
-                    glint_uv: [0.0, 0.0],
-                });
-            }
-        };
-        body("environment/celestial/sun", sky.sun_angle, 30.0, false);
-        body(
-            MOON_PHASES[sky.moon_phase as usize],
-            sky.moon_angle,
-            20.0,
-            true,
-        );
+        let sprites = &self.gui.atlas.sprites;
+        if let Some(name) = moon.and_then(|look| look.sprite.as_deref())
+            && !sprites.contains_key(name)
+            && !UNKNOWN_MOON_SPRITE_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            log::warn!(
+                "Horizon: moon_appearance: no sprite {name} in the GUI atlas, the phase's moon is \
+                 drawn instead (logged once)"
+            );
+        }
+        let out = celestial_bodies(sprites, sky, rain, moon);
         // SkyRenderer.renderStars: the static star buffer on the same frame.
-        let stars =
-            (sky.star_brightness > 0.0).then(|| (frame(sky.star_angle), sky.star_brightness));
+        let stars = (sky.star_brightness > 0.0)
+            .then(|| (celestial_frame(sky.star_angle), sky.star_brightness));
         (out, stars)
+    }
+    /// A client mod's moon and sky light for this frame (`moon_appearance`), asked only while a
+    /// mod listens: `sky`'s light colour takes the mod's tint and the moon it asks for is
+    /// returned. Without a listener nothing is asked, `sky` stays as it is to the bit and the
+    /// moon is vanilla's (`None`).
+    pub(super) fn ask_moon_look(
+        &self,
+        sky: &mut horizon_client::environment::Sky,
+        partial: f32,
+    ) -> Option<MoonLook> {
+        if !mod_api::__private::listened(mod_api::HookId::MoonAppearance) {
+            return None;
+        }
+        let mut phase = sky.moon_phase;
+        let mut size = MOON_SIZE;
+        let mut argb = u32::MAX;
+        let mut sprite = None;
+        let mut sky_light_argb = u32::MAX;
+        self.native_moon_appearance(mod_api::__private::MoonAppearanceCall {
+            partial,
+            day_time: self.view_day_time(),
+            phase: &mut phase,
+            size: &mut size,
+            argb: &mut argb,
+            sprite: &mut sprite,
+            sky_light_argb: &mut sky_light_argb,
+        });
+        sky.sky_light_color =
+            horizon_client::environment::tint_sky_light(sky.sky_light_color, sky_light_argb);
+        Some(MoonLook {
+            phase,
+            size,
+            argb,
+            sprite,
+        })
     }
     /// The atlas entry and model width that the first-person arms use, including
     /// the fallback when the player's skin has not reached the atlas.
@@ -593,6 +583,154 @@ impl Game<'_> {
         rain
     }
 }
+
+/// The moon's phase sprites, 0 full moon to 7 waxing gibbous (`buildMoonPhases`).
+const MOON_PHASES: [&str; 8] = [
+    "environment/celestial/moon/full_moon",
+    "environment/celestial/moon/waning_gibbous",
+    "environment/celestial/moon/third_quarter",
+    "environment/celestial/moon/waning_crescent",
+    "environment/celestial/moon/new_moon",
+    "environment/celestial/moon/waxing_crescent",
+    "environment/celestial/moon/first_quarter",
+    "environment/celestial/moon/waxing_gibbous",
+];
+const SUN: &str = "environment/celestial/sun";
+/// Half the sun's and the moon's quad side at distance 100.
+const SUN_SIZE: f32 = 30.0;
+const MOON_SIZE: f32 = 20.0;
+/// The largest moon a mod's look draws: half a side of 200 at distance 100 already spans most
+/// of the sky.
+const MAX_MOON_SIZE: f32 = 200.0;
+
+/// Whether a mod's moon sprite the atlas lacks was logged: once a run.
+static UNKNOWN_MOON_SPRITE_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A client mod's moon for one frame (`moon_appearance`), as its listeners left it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MoonLook {
+    /// 0 full moon to 7; a larger phase wraps.
+    pub(super) phase: u32,
+    /// Half the quad's side at distance 100; one that isn't finite and positive draws 20, and
+    /// one over 200 draws 200.
+    pub(super) size: f32,
+    /// ARGB, times the white body colour; its alpha times the rain fade.
+    pub(super) argb: u32,
+    /// A GUI atlas sprite drawn instead of the phase's; one the atlas lacks draws the phase's.
+    pub(super) sprite: Option<String>,
+}
+
+/// SkyRenderer's frame for a body or the stars at `angle`: Y -90 degrees, then X by `angle`.
+fn celestial_frame(angle: f32) -> glam::Mat4 {
+    glam::Mat4::from_rotation_y((-90.0f32).to_radians())
+        * glam::Mat4::from_rotation_x(angle.to_radians())
+}
+
+/// The bodies' colour, ABGR: white, its alpha the rain fade (`rainBrightness = 1 - rainLevel`).
+fn body_color(rain: f32) -> u32 {
+    0x00FF_FFFF | (((1.0 - rain).clamp(0.0, 1.0) * 255.0).round() as u32) << 24
+}
+
+/// `x * y / 255` rounded to the nearest, for two 8-bit channels.
+fn mul_255(x: u8, y: u8) -> u8 {
+    ((u16::from(x) * u16::from(y) + 127) / 255) as u8
+}
+
+/// The ABGR body colour times a mod's `argb`, channel by channel: white takes the mod's colour,
+/// and the rain fade's alpha is multiplied by the mod's alpha. A white opaque `argb` keeps it.
+fn tint_abgr(abgr: u32, argb: u32) -> u32 {
+    let [a, r, g, b] = argb.to_be_bytes();
+    let [body_r, body_g, body_b, body_a] = abgr.to_le_bytes();
+    u32::from_le_bytes([
+        mul_255(body_r, r),
+        mul_255(body_g, g),
+        mul_255(body_b, b),
+        mul_255(body_a, a),
+    ])
+}
+
+/// One body's quad (`buildCelestialQuad`, `buildMoonPhases`): sprite `r`, `size` half its side
+/// at distance 100 on the frame turned by `angle`, colour `color` (ABGR). The moon shines at the
+/// low HDR tier (`mesher::hdr_tier`), not the sun's, and its UVs run the other way round.
+fn celestial_quad(
+    r: &horizon_client::hud::Rect,
+    angle: f32,
+    size: f32,
+    moon: bool,
+    color: u32,
+) -> [Vertex; 4] {
+    let tier = if moon {
+        horizon_client::mesher::LOW
+    } else {
+        horizon_client::mesher::VERY_BRIGHT
+    };
+    let m = celestial_frame(angle);
+    let corners = [(-size, -size), (size, -size), (size, size), (-size, size)];
+    let uv = if moon {
+        [[r.u1, r.v1], [r.u0, r.v1], [r.u0, r.v0], [r.u1, r.v0]]
+    } else {
+        [[r.u0, r.v0], [r.u1, r.v0], [r.u1, r.v1], [r.u0, r.v1]]
+    };
+    std::array::from_fn(|i| {
+        let (x, z) = corners[i];
+        Vertex {
+            normal: [0; 4],
+            pos: m.transform_point3(glam::Vec3::new(x, 100.0, z)).to_array(),
+            uv: uv[i],
+            layer: 2 | u32::from(tier) << 16,
+            color,
+            light: 0,
+            glint_uv: [0.0, 0.0],
+        }
+    })
+}
+
+/// The moon phase's sprite; a phase over 7 wraps.
+fn moon_phase_sprite(sprites: &Sprites, phase: u32) -> Option<&horizon_client::hud::Rect> {
+    sprites.get(MOON_PHASES[(phase % 8) as usize])
+}
+
+/// The sun's quad, then the moon's, from the GUI atlas' `sprites`; a body whose sprite is missing
+/// is left out. Under `moon` `None` the moon is the sky's phase at size 20 in the body colour, as
+/// vanilla draws it. A mod's look takes its phase (wrapped), its size (20 when not finite and
+/// positive, at most 200), its colour times the body's, and its sprite (the phase's when the
+/// atlas lacks it).
+fn celestial_bodies(
+    sprites: &Sprites,
+    sky: &horizon_client::environment::Sky,
+    rain: f32,
+    moon: Option<&MoonLook>,
+) -> Vec<Vertex> {
+    let body = body_color(rain);
+    let mut out = Vec::with_capacity(8);
+    if let Some(r) = sprites.get(SUN) {
+        out.extend(celestial_quad(r, sky.sun_angle, SUN_SIZE, false, body));
+    }
+    let (sprite, size, color) = match moon {
+        None => (moon_phase_sprite(sprites, sky.moon_phase), MOON_SIZE, body),
+        Some(look) => (
+            look.sprite
+                .as_deref()
+                .and_then(|name| sprites.get(name))
+                .or_else(|| moon_phase_sprite(sprites, look.phase)),
+            if look.size.is_finite() && look.size > 0.0 {
+                look.size.min(MAX_MOON_SIZE)
+            } else {
+                MOON_SIZE
+            },
+            tint_abgr(body, look.argb),
+        ),
+    };
+    if let Some(r) = sprite {
+        out.extend(celestial_quad(r, sky.moon_angle, size, true, color));
+    }
+    out
+}
+
+#[cfg(test)]
+#[path = "tests/moon_appearance_tests.rs"]
+mod moon_appearance_tests;
 
 // `destroy_stage_0` .. `destroy_stage_9`: the sprite name by stage, so the
 // lookup does not format a string per crack.

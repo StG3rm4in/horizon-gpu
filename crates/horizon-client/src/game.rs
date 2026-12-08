@@ -8484,6 +8484,13 @@ impl Game<'_> {
                 std::array::from_fn(|i| sky.sky_color[i] + (flash[i] - sky.sky_color[i]) * 0.22);
             sky.sky_light_factor = 1.0;
         }
+        // A client mod's moon and sky light tint (`moon_appearance`), asked only while one
+        // listens: the tint reaches the lightmap through `sky`, the moon `celestial_geometry`.
+        let moon_look = if self.title.is_none() {
+            self.ask_moon_look(&mut sky, alpha as f32)
+        } else {
+            None
+        };
         pr.lap("pr_environment");
         // FishingHookRenderer's line, then DebugRenderer: chunk borders and
         // hitboxes (F3+G, F3+B).
@@ -8797,7 +8804,7 @@ impl Game<'_> {
             && self.potions.effects.get("blindness").is_none()
         {
             // Camera.doesMobEffectBlockSky: no sun, moon or stars.
-            self.celestial_geometry(&sky, rain)
+            self.celestial_geometry(&sky, rain, moon_look.as_ref())
         } else if self.end_skybox() && self.settings.horizon.sky {
             (self.end_flash_geometry(), None)
         } else {

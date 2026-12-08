@@ -1213,6 +1213,23 @@ pub fn sky_darken(environment: &Environment, day_time: i64, rain: f32, thunder: 
     (15.0 - level) as i32
 }
 
+/// A client mod's tint of the sky light colour (`moon_appearance`'s `sky_light_argb`): each
+/// component times `1 + (c / 255 - 1) * a / 255`, `c` the tint's red, green or blue and `a` its
+/// alpha, so the alpha mixes from no change (0) to the full tint (255). A transparent or white
+/// tint keeps `color` bit for bit, so the lightmap's key stays.
+pub fn tint_sky_light(color: [f32; 3], argb: u32) -> [f32; 3] {
+    let [a, r, g, b] = argb.to_be_bytes();
+    if a == 0 || [r, g, b] == [u8::MAX; 3] {
+        return color;
+    }
+    let factor = |c: u8| 1.0 + (f32::from(c) / 255.0 - 1.0) * f32::from(a) / 255.0;
+    [
+        color[0] * factor(r),
+        color[1] * factor(g),
+        color[2] * factor(b),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

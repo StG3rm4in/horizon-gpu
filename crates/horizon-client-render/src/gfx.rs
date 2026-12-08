@@ -15845,6 +15845,53 @@ mod tests {
             super::LightmapKey::new(&sky, 0.9, 1.0, 0.8, 0.4, 0.7, true)
         );
     }
+    /// `moon_appearance`'s sky light tint: the hook's default, a transparent and a white tint keep
+    /// the sky light colour to the bit and so the lightmap's key; a blood moon's red changes both.
+    #[test]
+    fn a_moon_appearance_sky_light_tint_reaches_the_lightmap_key() {
+        use crate::environment::tint_sky_light;
+        let sky = super::Sky {
+            sky_light_color: [0.5, 0.6, 0.7],
+            ..Default::default()
+        };
+        let key = |sky: &super::Sky| super::LightmapKey::new(sky, 0.1, 0.5, 0.2, 0.05, 0.3, false);
+        let base = key(&sky);
+        for argb in [u32::MAX, 0x0099_0000, 0x0000_0000, 0x80FF_FFFF] {
+            let mut same = sky;
+            same.sky_light_color = tint_sky_light(sky.sky_light_color, argb);
+            assert_eq!(
+                same.sky_light_color.map(f32::to_bits),
+                sky.sky_light_color.map(f32::to_bits),
+                "{argb:08X}"
+            );
+            assert_eq!(key(&same), base, "{argb:08X}");
+        }
+        // Opaque 0x990000: red is kept at 0x99 / 255 of itself, green and blue go out.
+        let mut red = sky;
+        red.sky_light_color = tint_sky_light(sky.sky_light_color, 0xFF99_0000);
+        assert!(
+            (red.sky_light_color[0] - 0.5 * 153.0 / 255.0).abs() < 1e-6,
+            "{:?}",
+            red.sky_light_color
+        );
+        assert_eq!(red.sky_light_color[1], 0.0);
+        assert_eq!(red.sky_light_color[2], 0.0);
+        assert_ne!(key(&red), base);
+        // Half the alpha goes half the way.
+        let half = tint_sky_light(sky.sky_light_color, 0x8099_0000);
+        let mix: f32 = 128.0 / 255.0;
+        assert!((half[1] - 0.6 * (1.0 - mix)).abs() < 1e-6, "{half:?}");
+        // Every alpha stays between the tinted and the untinted colour, without a panic.
+        for a in 0..=255u32 {
+            let mixed = tint_sky_light(sky.sky_light_color, (a << 24) | 0x0099_0000);
+            for (i, (m, s)) in mixed.into_iter().zip(sky.sky_light_color).enumerate() {
+                assert!(
+                    m.is_finite() && (0.0..=s).contains(&m),
+                    "alpha {a}, component {i}: {m}"
+                );
+            }
+        }
+    }
     #[test]
     fn animated_tick_cache_animates_newly_visible_layers_on_same_tick() {
         let mut cache = super::AnimatedTickCache::new(2);
