@@ -288,8 +288,9 @@ fn bake_resolves_bones_among_the_models_bones() {
     ));
 }
 
-/// GeckoLib's `{"vector", "easing", "easingArgs"}` keyframe reads as a linear one, its easing not
-/// read yet; a string that parses as a number is that number, a time key included.
+/// GeckoLib's `{"vector", "easing", "easingArgs"}` keyframe reads as a linear one: the first
+/// keyframe's easing shapes no segment. A string that parses as a number is that number, a time
+/// key included.
 #[test]
 fn easing_is_ignored_and_numeric_strings_are_numbers() {
     let channel = channel_of(
@@ -369,7 +370,7 @@ fn faults_are_refused_with_named_errors() {
         matches!(result, Err(GeoAnimationError::Animation { .. })),
         "{result:?}"
     );
-    let expression = "Math.cos(query.anim_time * 360) * 17";
+    let expression = "query.ground_speed * 17";
     assert_eq!(
         read(json!({"b": {"rotation": {"0": [expression, 0, 0]}}})),
         Err(GeoAnimationError::Molang {
@@ -403,5 +404,229 @@ fn no_panic_on_any_truncated_prefix() {
             result.is_err(),
             "a prefix of {end} bytes read as {result:?}"
         );
+    }
+}
+
+/// The one animation, `length` seconds long, of a file whose one animation has `bones`.
+fn timed(length: f32, bones: Value) -> GeoAnimation {
+    let bytes = file(json!({"a": {"animation_length": length, "bones": bones}}));
+    let animations = parse_geo_animations(&bytes, &id()).unwrap();
+    animations.into_iter().next().unwrap()
+}
+
+/// `easeInOutBack` with its default overshoot, written out from the formula.
+fn ease_in_out_back(t: f32) -> f32 {
+    let ease_in = |u: f32| u * u * (2.70158 * u - 1.70158);
+    if t < 0.5 {
+        ease_in(2.0 * t) / 2.0
+    } else {
+        1.0 - ease_in(2.0 - 2.0 * t) / 2.0
+    }
+}
+
+/// An `easeInOutBack` segment, resampled into linear keyframes 1/60 s apart, stays within 1e-3
+/// of its curve at 100 points; `easingArgs` sets `easeInBack`'s overshoot, the name in any case.
+#[test]
+fn eased_segments_follow_their_curve() {
+    let animation = one(json!({
+        "b": {"position": {
+            "0": [0, 0, 0],
+            "1": {"vector": [1, 0, 0], "easing": "easeInOutBack"}
+        }},
+        "c": {"position": {
+            "0": [0, 0, 0],
+            "1": {"vector": [1, 0, 0], "easing": "EaseInBack", "easingArgs": [2]}
+        }}
+    }));
+    let channel = &animation.holder.bones[0].1[0];
+    for point in 0..100 {
+        let t = point as f32 / 99.0;
+        let x = channel.sample(t, 1.0).unwrap()[0];
+        assert!((x - ease_in_out_back(t)).abs() < 1e-3, "{x} at {t}");
+    }
+    // easeInBack with an overshoot of 2, halfway: 0.25 * (3 * 0.5 - 2).
+    let back = &animation.holder.bones[1].1[0];
+    assert_near(back.sample(0.5, 1.0).unwrap(), [-0.125, 0.0, 0.0]);
+}
+
+/// The `step` easing holds the previous value until its keyframe's time, then jumps.
+#[test]
+fn step_easing_jumps() {
+    let channel = channel_of(
+        "position",
+        json!({"0": {"vector": [0, 0, 0]}, "1": {"vector": [4, 0, 0], "easing": "step"}}),
+    );
+    assert_eq!(channel.keyframes.len(), 2);
+    assert_near(channel.sample(0.99, 1.0).unwrap(), [0.0; 3]);
+    assert_near(channel.sample(1.01, 1.0).unwrap(), [4.0, 0.0, 0.0]);
+}
+
+/// A 1 s eased segment becomes 61 linear keyframes 1/60 s apart, its ends included; an unknown
+/// easing is refused, naming it.
+#[test]
+fn a_one_second_eased_segment_has_61_keyframes() {
+    let channel = channel_of(
+        "position",
+        json!({"0": [0, 0, 0], "1": {"vector": [1, 0, 0], "easing": "easeInSine"}}),
+    );
+    assert_eq!(channel.keyframes.len(), 61);
+    for (index, keyframe) in channel.keyframes.iter().enumerate() {
+        assert!((keyframe.time - index as f32 / 60.0).abs() < 1e-6);
+        assert_eq!(keyframe.interpolation, Interpolation::Linear);
+        assert_eq!(keyframe.pre, keyframe.post);
+    }
+    assert_eq!(channel.keyframes[60].post, [1.0, 0.0, 0.0]);
+    let reason = refused(json!({"b": {"position": {
+        "0": [0, 0, 0],
+        "1": {"vector": [1, 0, 0], "easing": "easeInWobble"}
+    }}}));
+    assert!(reason.contains("\"easeInWobble\""), "{reason:?}");
+}
+
+/// When a channel has a resampled segment, its Catmull-Rom segments are resampled from the
+/// keyframes as written, so that each spline keeps its neighbours.
+#[test]
+fn catmull_rom_segments_beside_a_resampled_one_are_resampled() {
+    let channel = channel_of(
+        "position",
+        json!({
+            "0": [0, 0, 0],
+            "1": {"vector": [1, 0, 0], "easing": "easeInQuad"},
+            "2": {"post": [3, 0, 0], "lerp_mode": "catmullrom"}
+        }),
+    );
+    assert_eq!(channel.keyframes.len(), 121);
+    // Mth.catmullrom(0.5, 0, 1, 3, 3): the sampler's spline from 1 to 2 s, halfway.
+    assert_near(channel.sample(1.5, 1.0).unwrap(), [2.0625, 0.0, 0.0]);
+}
+
+/// Occultism's walk cycle, `Math.cos(query.anim_time * 360) * 17` as a constant channel, is
+/// resampled over the animation's length: 17, 0 and -17 degrees at 0, 0.25 and 0.5 s.
+#[test]
+fn a_constant_of_time_is_resampled_over_the_length() {
+    let animation = timed(
+        1.0,
+        json!({"leg": {"rotation": ["Math.cos(query.anim_time * 360) * 17", 0, 0]}}),
+    );
+    let channel = &animation.holder.bones[0].1[0];
+    assert_eq!(channel.keyframes.len(), 61);
+    for (seconds, degrees) in [(0.0, 17.0), (0.25, 0.0), (0.5, -17.0)] {
+        let x = channel.sample(seconds, 1.0).unwrap()[0].to_degrees();
+        assert!((x - degrees).abs() < 1e-3, "{x} at {seconds}");
+    }
+}
+
+/// A segment with an expression of time at one end is resampled, both ends evaluated at each new
+/// keyframe's time.
+#[test]
+fn a_segment_of_time_is_resampled() {
+    let channel = channel_of(
+        "position",
+        json!({"0": ["q.anim_time * 10", 0, 0], "1": [0, 0, 0]}),
+    );
+    assert_eq!(channel.keyframes.len(), 61);
+    // From 10 t to 0, halfway: 5 + (0 - 5) / 2.
+    assert_near(channel.sample(0.5, 1.0).unwrap(), [2.5, 0.0, 0.0]);
+}
+
+/// An expression without `query.anim_time` is read as its value: one keyframe.
+#[test]
+fn a_constant_expression_is_its_value() {
+    let channel = channel_of("position", json!(["2 * 3", "-(1 + 1) / 4", 0]));
+    assert_eq!(channel.keyframes.len(), 1);
+    assert_eq!(channel.keyframes[0].post, [6.0, 0.5, 0.0]);
+}
+
+/// `math.clamp` and `math.lerp`, named in any case, read as values and over time.
+#[test]
+fn clamp_and_lerp() {
+    let channel = channel_of(
+        "position",
+        json!([
+            "math.clamp(5, 0, 2)",
+            "Math.Lerp(2, 4, 0.25)",
+            "MATH.CLAMP(-1, 0, 2)"
+        ]),
+    );
+    assert_eq!(channel.keyframes[0].post, [2.0, -2.5, 0.0]);
+    let animation = timed(1.0, json!({"b": {"scale": "math.lerp(1, 3, q.anim_time)"}}));
+    let scale = &animation.holder.bones[0].1[0];
+    assert_near(scale.sample(0.5, 1.0).unwrap(), [1.0; 3]);
+}
+
+/// An expression outside the subset is refused as `Molang`, quoted as written.
+#[test]
+fn expressions_outside_the_subset_are_refused() {
+    let expressions = [
+        "query.ground_speed",
+        "math.pow(2, 3)",
+        "math.sin(1, 2)",
+        "q.anim_time > 1 ? 1 : 0",
+        "variable.x = 1; return 2;",
+        "2 ** 3",
+    ];
+    for expression in expressions {
+        assert_eq!(
+            read(json!({"b": {"position": [expression, 0, 0]}})),
+            Err(GeoAnimationError::Molang {
+                name: "a".to_owned(),
+                expression: expression.to_owned(),
+            }),
+            "{expression}"
+        );
+    }
+}
+
+/// A division by zero gives a value that isn't finite, refused as `Animation`, whether the
+/// expression is read as its value or over time.
+#[test]
+fn division_by_zero_is_refused() {
+    let folded = refused(json!({"b": {"position": ["1 / 0", 0, 0]}}));
+    assert!(folded.contains("\"1 / 0\""), "{folded:?}");
+    let of_time = refused(json!({"b": {"position": {
+        "0": ["1 / q.anim_time", 0, 0],
+        "1": [0, 0, 0]
+    }}}));
+    assert!(
+        of_time.contains("not a finite number at 0 s"),
+        "{of_time:?}"
+    );
+}
+
+/// The Molang parser never panics: not on 1,000 random byte strings, mostly of its own
+/// characters, nor on any truncated prefix of an expression, which it refuses.
+#[test]
+fn molang_parser_never_panics() {
+    let alphabet = b"0123456789.+-*/(), qQmMathTsincoablerpu_y";
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..1000 {
+        let length = (next() % 40) as usize;
+        let bytes: Vec<u8> = (0..length)
+            .map(|_| {
+                let roll = next();
+                if roll % 4 == 0 {
+                    (roll >> 8) as u8
+                } else {
+                    alphabet[(roll >> 8) as usize % alphabet.len()]
+                }
+            })
+            .collect();
+        let text = String::from_utf8_lossy(&bytes);
+        if let Some(expression) = super::molang::parse(&text) {
+            let _ = expression.eval(0.5);
+        }
+    }
+    let expression =
+        "math.clamp(Math.cos(query.anim_time * 360) * -17, -(2 / 3), math.lerp(1, 2, q.anim_time))";
+    assert!(super::molang::parse(expression).is_some());
+    for end in 0..expression.len() {
+        let prefix = &expression[..end];
+        assert!(super::molang::parse(prefix).is_none(), "{prefix:?}");
     }
 }

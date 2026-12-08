@@ -31,17 +31,57 @@
 //!
 //! - an array of three components;
 //! - for a scale only, one component standing for all three;
-//! - `{"vector": [x, y, z]}`, as GeckoLib's Blockbench plugin writes it: its `easing` and
-//!   `easingArgs` are not read yet (logged at debug level) and the keyframe is linear;
+//! - `{"vector": [x, y, z], "easing": ..., "easingArgs": [...]}`, as GeckoLib's Blockbench
+//!   plugin writes it, the easing shaping the segment that ends at it (see "Easing");
 //! - `{"pre": ..., "post": ..., "lerp_mode": ...}`, `pre` and `post` each an array or
 //!   `{"vector": [x, y, z]}`, either one standing for both when the other is missing.
 //!
-//! A component is a number, or a string that parses as one (`"-2.5"`). Any other string is a
-//! Molang expression, refused as [`GeoAnimationError::Molang`]. Every number, times included, is
-//! finite as an `f32`. `format_version`, `anim_time_update`, `blend_weight`,
-//! `override_previous_animation`, `timeline`, `sound_effects` and `particle_effects` are ignored.
-//! A key written twice in `animations` or `bones` keeps its first place and its last value, as
-//! GeckoLib's JSON reader keeps it.
+//! A component is a number, a string that parses as one (`"-2.5"`), or a Molang expression (see
+//! "Molang"). Every number, times included, is finite as an `f32`. `format_version`,
+//! `anim_time_update`, `blend_weight`, `override_previous_animation`, `timeline`,
+//! `sound_effects` and `particle_effects` are ignored. A key written twice in `animations` or
+//! `bones` keeps its first place and its last value, as GeckoLib's JSON reader keeps it.
+//!
+//! # Easing
+//!
+//! A keyframe's `easing`, named in any case, shapes the segment that ends at it, from the
+//! previous keyframe's `post` to its own `pre`; the first keyframe's is unused. `linear` is a
+//! straight line and `step` holds the previous value until the keyframe's time, as `lerp_mode`
+//! `step` does. The others are `easeIn`, `easeOut` or `easeInOut` of a shape, the curves GeckoLib
+//! and Blockbench take from React Native's `Easing`, `t` running from 0 to 1 along the segment:
+//!
+//! | Shape | `easeIn(t)` |
+//! |---|---|
+//! | `Sine` | `1 - cos(t π/2)` |
+//! | `Quad`, `Cubic`, `Quart`, `Quint` | `t²`, `t³`, `t⁴`, `t⁵` |
+//! | `Expo` | `2^(10t - 10)`, and 0 at 0 |
+//! | `Circ` | `1 - √(1 - t²)` |
+//! | `Back` | `t² ((s + 1) t - s)`, the overshoot `s` from `easingArgs[0]`, else 1.70158 |
+//! | `Elastic` | `1 - cos(t π/2)³ cos(t n π)`, the bounciness `n` from `easingArgs[0]`, else 1 |
+//! | `Bounce` | React Native's `bounce`: parabolas reaching 1 at 4/11, 8/11, 10/11 and 1 |
+//!
+//! `easeOut(t)` is `1 - easeIn(1 - t)`, and `easeInOut(t)` is `easeIn(2t) / 2` before halfway and
+//! `1 - easeIn(2 - 2t) / 2` after. [`Interpolation`] has no easing, so an eased segment is
+//! resampled into linear keyframes at most 1/60 s apart: a 1 s segment gets 59 between its two
+//! ends. An easing decides its segment whatever the keyframe's `lerp_mode`. An unknown easing is
+//! refused.
+//!
+//! # Molang
+//!
+//! A string that isn't a number is a Molang expression of this subset, names in any case:
+//! numbers, `+ - * /`, unary minus, parentheses, `query.anim_time` or `q.anim_time` (the
+//! animation's time in seconds), `math.sin` and `math.cos` of degrees, `math.abs`,
+//! `math.clamp(v, min, max)` and `math.lerp(a, b, t)`. Any other expression is refused as
+//! [`GeoAnimationError::Molang`], quoted as written. An expression without `query.anim_time` is
+//! read as its value. A segment with an expression of time at either end is resampled as an eased
+//! one is, both ends evaluated at each new keyframe's time; a channel of one keyframe with such an
+//! expression is resampled over the animation's whole length. Before a channel's first keyframe
+//! and after its last, it holds its value there. A value that isn't finite, as a division by zero
+//! gives, is refused.
+//!
+//! When a channel has a resampled segment, its Catmull-Rom segments are resampled too, from the
+//! keyframes as written, so that each spline keeps its neighbours. A channel has at most 32,768
+//! keyframes once resampled.
 //!
 //! # The bone named `root`
 //!
@@ -82,12 +122,19 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
+#[path = "bedrock_molang.rs"]
+mod molang;
+
 #[cfg(test)]
 #[path = "bedrock_animation_tests.rs"]
 mod tests;
 
 /// The keys that make an object one keyframe rather than a map from times to keyframes.
 const KEYFRAME_KEYS: [&str; 3] = ["vector", "pre", "post"];
+/// Keyframes a second in a resampled segment.
+const SAMPLES_PER_SECOND: f64 = 60.0;
+/// The most keyframes one channel has once resampled: about 9 minutes at 60 a second.
+const MAX_KEYFRAMES: usize = 1 << 15;
 
 /// What an animation does once it reaches its length (GeckoLib's `Animation.LoopType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,14 +232,15 @@ pub enum GeoAnimationError {
     /// its `bones` or a bone that isn't an object.
     Json(String),
     /// An animation can't be read: a time that isn't a number, a vector of other than three
-    /// values, a number that isn't finite as an `f32`, an unknown `lerp_mode`, and the like.
+    /// values, a number or an evaluated expression that isn't finite as an `f32`, an unknown
+    /// `lerp_mode` or easing, a channel too long to resample, and the like.
     Animation {
         /// The animation's name.
         name: String,
         /// What is wrong, naming the bone, the channel and the time.
         reason: String,
     },
-    /// A value is a Molang expression, which isn't read yet.
+    /// A value is a Molang expression outside the subset the module's "Molang" lists.
     Molang {
         /// The animation's name.
         name: String,
@@ -297,6 +345,11 @@ impl Channel {
     }
 }
 
+/// Where a channel's problem is.
+fn place(bone: &str, kind: Channel) -> String {
+    format!("bone {bone:?} {}", kind.name())
+}
+
 /// One animation's holder, its `id` the file's, and its loop mode.
 fn animation(id: &Identifier, json: &AnimationJson) -> Result<(AnimationHolder, GeoLoop), Problem> {
     let loop_mode = match &json.looping {
@@ -305,36 +358,47 @@ fn animation(id: &Identifier, json: &AnimationJson) -> Result<(AnimationHolder, 
         Some(Value::String(mode)) if mode == "hold_on_last_frame" => GeoLoop::HoldOnLastFrame,
         _ => GeoLoop::PlayOnce,
     };
-    let mut bones = Vec::with_capacity(json.bones.0.len());
+    let mut read = Vec::with_capacity(json.bones.0.len());
     for (bone, channels) in &json.bones.0 {
-        let mut read = Vec::new();
+        let mut raw = Vec::new();
         for (kind, value) in [
             (Channel::Rotation, &channels.rotation),
             (Channel::Position, &channels.position),
             (Channel::Scale, &channels.scale),
         ] {
             if let Some(value) = value {
-                let place = || format!("bone {bone:?} {}", kind.name());
-                read.push(channel(kind, value).map_err(|problem| problem.within(&place()))?);
+                raw.push(
+                    channel(kind, value).map_err(|problem| problem.within(&place(bone, kind)))?,
+                );
             }
         }
-        bones.push((bone.clone(), read));
+        read.push((bone, raw));
     }
     let length = match &json.animation_length {
-        Some(value) => {
-            let length = component(value).map_err(|problem| problem.within("animation_length"))?;
-            if length < 0.0 {
+        Some(value) => match component(value).map_err(|p| p.within("animation_length"))? {
+            Component::Number(length) if length < 0.0 => {
                 return Err(reason(format!("animation_length {length} is negative")));
             }
-            length
-        }
-        None => bones
+            Component::Number(length) => length,
+            Component::Expression(_, text) => return Err(Problem::Molang(text)),
+        },
+        None => read
             .iter()
             .flat_map(|(_, channels)| channels)
             .filter_map(|channel| channel.keyframes.last())
             .map(|keyframe| keyframe.time)
             .fold(0.0, f32::max),
     };
+    let mut bones = Vec::with_capacity(read.len());
+    for (bone, channels) in read {
+        let mut resolved = Vec::with_capacity(channels.len());
+        for channel in channels {
+            let kind = channel.kind;
+            let locate = |problem: Problem| problem.within(&place(bone, kind));
+            resolved.push(resolve(channel, length).map_err(locate)?);
+        }
+        bones.push((bone.clone(), resolved));
+    }
     let holder = AnimationHolder {
         id: id.clone(),
         length,
@@ -345,10 +409,69 @@ fn animation(id: &Identifier, json: &AnimationJson) -> Result<(AnimationHolder, 
     Ok((holder, loop_mode))
 }
 
-/// A channel's keyframes in time order: one at time 0 for a constant, else one per time key. A
-/// `step` keyframe's `pre` is the previous keyframe's `post`.
-fn channel(kind: Channel, json: &Value) -> Result<AnimationChannel, Problem> {
-    let mut read = match json {
+/// One component of a value as the file gives it.
+#[derive(Clone)]
+enum Component {
+    /// A number, or an expression without `query.anim_time`, read as its value.
+    Number(f32),
+    /// An expression of the animation's time, and its text as written.
+    Expression(molang::Expr, String),
+}
+
+impl Component {
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Expression(..))
+    }
+
+    /// Its value `time` seconds into the animation.
+    fn at(&self, time: f32) -> Result<f32, Problem> {
+        match self {
+            Self::Number(number) => Ok(*number),
+            Self::Expression(expression, text) => finite(expression.eval(f64::from(time)))
+                .ok_or_else(|| {
+                    reason(format!(
+                        "the expression {text:?} is not a finite number at {time} s"
+                    ))
+                }),
+        }
+    }
+}
+
+/// A value as the file gives it, in the file's frame.
+type Vector = [Component; 3];
+
+/// Whether a value is an expression of the animation's time.
+fn dynamic(vector: &Vector) -> bool {
+    vector.iter().any(Component::is_dynamic)
+}
+
+/// A value `time` seconds into the animation, in the file's frame.
+fn evaluate([x, y, z]: &Vector, time: f32) -> Result<[f32; 3], Problem> {
+    Ok([x.at(time)?, y.at(time)?, z.at(time)?])
+}
+
+/// A keyframe as the file gives it: its values in the file's frame, maybe expressions of the
+/// animation's time, and its easing not applied yet.
+struct Raw {
+    time: f32,
+    pre: Vector,
+    post: Vector,
+    interpolation: Interpolation,
+    /// It arrives at the previous keyframe's `post` (`step`).
+    step: bool,
+    /// The easing curve of the segment that ends at it.
+    curve: Option<Curve>,
+}
+
+/// A bone's channel as the file gives it, its keyframes in time order.
+struct RawChannel {
+    kind: Channel,
+    keyframes: Vec<Raw>,
+}
+
+/// A channel's keyframes in time order: one at time 0 for a constant, else one per time key.
+fn channel(kind: Channel, json: &Value) -> Result<RawChannel, Problem> {
+    let mut keyframes = match json {
         Value::Object(map) if !KEYFRAME_KEYS.iter().any(|key| map.contains_key(*key)) => map
             .iter()
             .map(|(key, value)| {
@@ -359,18 +482,150 @@ fn channel(kind: Channel, json: &Value) -> Result<AnimationChannel, Problem> {
             .collect::<Result<Vec<_>, _>>()?,
         constant => vec![keyframe(kind, 0.0, constant)?],
     };
-    read.sort_by(|(a, _), (b, _)| a.time.total_cmp(&b.time));
-    let mut keyframes: Vec<Keyframe> = Vec::with_capacity(read.len());
-    for (mut keyframe, step) in read {
-        if let (true, Some(previous)) = (step, keyframes.last()) {
-            keyframe.pre = previous.post;
+    keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+    Ok(RawChannel { kind, keyframes })
+}
+
+/// A channel's [`Keyframe`]s in vanilla's frame, as the module's "Easing" and "Molang" describe:
+/// a `step` keyframe arrives at the previous keyframe's `post`; an eased segment and one with an
+/// expression of time at either end are resampled, and then every Catmull-Rom segment too; a lone
+/// keyframe with an expression of time is resampled over `[0, length]`.
+fn resolve(channel: RawChannel, length: f32) -> Result<AnimationChannel, Problem> {
+    let RawChannel {
+        kind,
+        keyframes: raw,
+    } = channel;
+    let mut keyframes: Vec<Keyframe> = Vec::with_capacity(raw.len());
+    if let [only] = raw.as_slice()
+        && (dynamic(&only.pre) || dynamic(&only.post))
+    {
+        let steps = steps(length)?;
+        for step in 0..=steps {
+            let time = if steps == 0 {
+                0.0
+            } else {
+                length * (step as f32 / steps as f32)
+            };
+            let value = evaluate(&only.post, time)?;
+            push(&mut keyframes, kind, linear(time, value, value))?;
         }
-        keyframes.push(keyframe);
+        return Ok(AnimationChannel {
+            target: kind.target(),
+            keyframes,
+        });
+    }
+    let resampled = raw.iter().any(|k| dynamic(&k.pre) || dynamic(&k.post))
+        || raw.iter().skip(1).any(|k| k.curve.is_some() && !k.step);
+    let mut left_from: Option<[f32; 3]> = None;
+    for (index, keyframe) in raw.iter().enumerate() {
+        let mut pre = evaluate(&keyframe.pre, keyframe.time)?;
+        let post = evaluate(&keyframe.post, keyframe.time)?;
+        let mut interpolation = keyframe.interpolation;
+        let catmull = keyframe.curve.is_none() && interpolation == Interpolation::CatmullRom;
+        let previous = index.checked_sub(1).map(|at| &raw[at]);
+        if let (Some(previous), Some(held)) = (previous, left_from) {
+            if keyframe.step {
+                pre = held;
+            } else if keyframe.time > previous.time
+                && (keyframe.curve.is_some()
+                    || dynamic(&previous.post)
+                    || dynamic(&keyframe.pre)
+                    || (resampled && catmull))
+            {
+                let steps = steps(keyframe.time - previous.time)?;
+                for step in 1..steps {
+                    let alpha = step as f32 / steps as f32;
+                    let time = previous.time + (keyframe.time - previous.time) * alpha;
+                    let value = segment(&raw, index, time, alpha)?;
+                    push(&mut keyframes, kind, linear(time, value, value))?;
+                }
+                // The spline arrives at the keyframe's `post`, as the sampler draws it.
+                if catmull {
+                    pre = post;
+                }
+                interpolation = Interpolation::Linear;
+            }
+        }
+        let keyframe = Keyframe {
+            time: keyframe.time,
+            pre,
+            post,
+            interpolation,
+        };
+        push(&mut keyframes, kind, keyframe)?;
+        left_from = Some(post);
     }
     Ok(AnimationChannel {
         target: kind.target(),
         keyframes,
     })
+}
+
+/// The value, in the file's frame, `time` seconds into the animation and `alpha` of the way along
+/// the segment that ends at `raw[index]` (`index` from 1): its easing curve from the previous
+/// keyframe's `post` to its `pre`; else the Catmull-Rom spline through the neighbouring keyframes'
+/// `post`s, as the sampler draws it; else a straight line.
+fn segment(raw: &[Raw], index: usize, time: f32, alpha: f32) -> Result<[f32; 3], Problem> {
+    let keyframe = &raw[index];
+    let post = |at: usize| evaluate(&raw[at].post, time);
+    let from = post(index - 1)?;
+    if keyframe.curve.is_none() && keyframe.interpolation == Interpolation::CatmullRom {
+        let before = post(index.saturating_sub(2))?;
+        let to = post(index)?;
+        let after = post((index + 1).min(raw.len() - 1))?;
+        return Ok(std::array::from_fn(|i| {
+            catmullrom(alpha, before[i], from[i], to[i], after[i])
+        }));
+    }
+    let to = evaluate(&keyframe.pre, time)?;
+    let eased = keyframe
+        .curve
+        .map_or(alpha, |curve| curve.ease(f64::from(alpha)) as f32);
+    Ok(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * eased))
+}
+
+/// `Mth.catmullrom`, as the sampler draws a Catmull-Rom segment.
+fn catmullrom(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+    0.5 * (2.0 * p1
+        + (p2 - p0) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
+        + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t)
+}
+
+/// How many steps of at most 1/60 s cover `seconds`, refused past [`MAX_KEYFRAMES`].
+fn steps(seconds: f32) -> Result<usize, Problem> {
+    let steps = (f64::from(seconds) * SAMPLES_PER_SECOND - 1e-6)
+        .ceil()
+        .max(0.0);
+    if steps > MAX_KEYFRAMES as f64 {
+        return Err(reason(format!(
+            "{seconds} s is too long to resample at 60 keyframes a second"
+        )));
+    }
+    Ok(steps as usize)
+}
+
+/// Pushes `keyframe`, its values in the file's frame, converted to vanilla's; refuses a value that
+/// isn't finite and a channel past [`MAX_KEYFRAMES`].
+fn push(keyframes: &mut Vec<Keyframe>, kind: Channel, keyframe: Keyframe) -> Result<(), Problem> {
+    if keyframes.len() >= MAX_KEYFRAMES {
+        return Err(reason(format!(
+            "more than {MAX_KEYFRAMES} keyframes once resampled"
+        )));
+    }
+    let (pre, post) = (kind.convert(keyframe.pre), kind.convert(keyframe.post));
+    if !pre.iter().chain(&post).all(|value| value.is_finite()) {
+        return Err(reason(format!(
+            "the value at {} s is not finite",
+            keyframe.time
+        )));
+    }
+    keyframes.push(Keyframe {
+        pre,
+        post,
+        ..keyframe
+    });
+    Ok(())
 }
 
 /// A time key in seconds.
@@ -381,36 +636,36 @@ fn time(key: &str) -> Result<f32, Problem> {
     finite(time).ok_or_else(|| reason(format!("the time {key:?} is not a finite number")))
 }
 
-/// One keyframe at `time`, converted to vanilla's frame, and whether its `lerp_mode` is `step`.
-fn keyframe(kind: Channel, time: f32, json: &Value) -> Result<(Keyframe, bool), Problem> {
+/// One keyframe at `time`, as the file gives it.
+fn keyframe(kind: Channel, time: f32, json: &Value) -> Result<Raw, Problem> {
     let Value::Object(map) = json else {
-        let value = kind.convert(vector(kind, json)?);
-        return Ok((linear(time, value, value), false));
+        let value = vector(kind, json)?;
+        return Ok(Raw {
+            time,
+            pre: value.clone(),
+            post: value,
+            interpolation: Interpolation::Linear,
+            step: false,
+            curve: None,
+        });
     };
-    if let Some(easing) = map.get("easing") {
-        log::debug!("geo animation: easing {easing} is not read yet; the keyframe is linear");
-    }
     let (pre, post) = match (side(kind, map, "pre")?, side(kind, map, "post")?) {
         (Some(pre), Some(post)) => (pre, post),
-        (Some(one), None) | (None, Some(one)) => (one, one),
+        (Some(one), None) | (None, Some(one)) => (one.clone(), one),
         (None, None) => match map.get("vector") {
             Some(value) => {
                 let value = vector(kind, value)?;
-                (value, value)
+                (value.clone(), value)
             }
             None => return Err(reason("a keyframe object without vector, pre or post")),
         },
     };
-    let mut keyframe = linear(time, kind.convert(pre), kind.convert(post));
-    let step = match map.get("lerp_mode") {
-        None => false,
+    let (mut interpolation, mut step) = match map.get("lerp_mode") {
+        None => (Interpolation::Linear, false),
         Some(Value::String(mode)) => match mode.as_str() {
-            "linear" => false,
-            "catmullrom" => {
-                keyframe.interpolation = Interpolation::CatmullRom;
-                false
-            }
-            "step" => true,
+            "linear" => (Interpolation::Linear, false),
+            "catmullrom" => (Interpolation::CatmullRom, false),
+            "step" => (Interpolation::Linear, true),
             other => return Err(reason(format!("unknown lerp_mode {other:?}"))),
         },
         Some(other) => {
@@ -420,7 +675,177 @@ fn keyframe(kind: Channel, time: f32, json: &Value) -> Result<(Keyframe, bool), 
             )));
         }
     };
-    Ok((keyframe, step))
+    let curve = match map.get("easing") {
+        None => None,
+        Some(easing) => {
+            // An easing decides its segment, whatever the `lerp_mode`.
+            interpolation = Interpolation::Linear;
+            match easing_of(easing, map.get("easingArgs"))? {
+                Easing::Linear => None,
+                Easing::Step => {
+                    step = true;
+                    None
+                }
+                Easing::Curve(curve) => Some(curve),
+            }
+        }
+    };
+    Ok(Raw {
+        time,
+        pre,
+        post,
+        interpolation,
+        step,
+        curve,
+    })
+}
+
+/// A keyframe's `easing`, as the module's "Easing" names them.
+enum Easing {
+    Linear,
+    Step,
+    Curve(Curve),
+}
+
+/// `easeIn`, `easeOut` or `easeInOut` of a shape, with the shape's argument.
+#[derive(Clone, Copy)]
+struct Curve {
+    shape: Shape,
+    mode: Mode,
+    argument: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    In,
+    Out,
+    InOut,
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Sine,
+    Quad,
+    Cubic,
+    Quart,
+    Quint,
+    Expo,
+    Circ,
+    Back,
+    Elastic,
+    Bounce,
+}
+
+impl Shape {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "sine" => Self::Sine,
+            "quad" => Self::Quad,
+            "cubic" => Self::Cubic,
+            "quart" => Self::Quart,
+            "quint" => Self::Quint,
+            "expo" => Self::Expo,
+            "circ" => Self::Circ,
+            "back" => Self::Back,
+            "elastic" => Self::Elastic,
+            "bounce" => Self::Bounce,
+            _ => return None,
+        })
+    }
+
+    /// Its `easeIn` at `t`, as the module's "Easing" gives it.
+    fn ease_in(self, t: f64, argument: Option<f64>) -> f64 {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        match self {
+            Self::Sine => 1.0 - (t * FRAC_PI_2).cos(),
+            Self::Quad => t * t,
+            Self::Cubic => t.powi(3),
+            Self::Quart => t.powi(4),
+            Self::Quint => t.powi(5),
+            Self::Expo if t <= 0.0 => 0.0,
+            Self::Expo => (10.0 * t - 10.0).exp2(),
+            Self::Circ => 1.0 - (1.0 - t * t).max(0.0).sqrt(),
+            Self::Back => {
+                let overshoot = argument.unwrap_or(1.70158);
+                t * t * ((overshoot + 1.0) * t - overshoot)
+            }
+            Self::Elastic => {
+                let bounciness = argument.unwrap_or(1.0);
+                1.0 - (t * FRAC_PI_2).cos().powi(3) * (t * bounciness * PI).cos()
+            }
+            Self::Bounce => bounce(t),
+        }
+    }
+}
+
+impl Curve {
+    /// How far along its segment the value is at `t` of the segment's time, 0 at 0 and 1 at 1.
+    fn ease(self, t: f64) -> f64 {
+        let ease_in = |t: f64| self.shape.ease_in(t, self.argument);
+        match self.mode {
+            Mode::In => ease_in(t),
+            Mode::Out => 1.0 - ease_in(1.0 - t),
+            Mode::InOut if t < 0.5 => ease_in(t * 2.0) / 2.0,
+            Mode::InOut => 1.0 - ease_in((1.0 - t) * 2.0) / 2.0,
+        }
+    }
+}
+
+/// React Native's `Easing.bounce`.
+fn bounce(t: f64) -> f64 {
+    let (from, base) = if t < 1.0 / 2.75 {
+        (0.0, 0.0)
+    } else if t < 2.0 / 2.75 {
+        (1.5 / 2.75, 0.75)
+    } else if t < 2.5 / 2.75 {
+        (2.25 / 2.75, 0.9375)
+    } else {
+        (2.625 / 2.75, 0.984375)
+    };
+    7.5625 * (t - from) * (t - from) + base
+}
+
+/// A keyframe's `easing`, named in any case, with its `easingArgs`.
+fn easing_of(json: &Value, arguments: Option<&Value>) -> Result<Easing, Problem> {
+    let Value::String(name) = json else {
+        return Err(reason(format!("easing is {}, not a string", kind_of(json))));
+    };
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "linear" => return Ok(Easing::Linear),
+        "step" => return Ok(Easing::Step),
+        _ => {}
+    }
+    let modes = [
+        ("easeinout", Mode::InOut),
+        ("easein", Mode::In),
+        ("easeout", Mode::Out),
+    ];
+    let Some((mode, shape)) = modes
+        .into_iter()
+        .find_map(|(prefix, mode)| Some((mode, Shape::named(lower.strip_prefix(prefix)?)?)))
+    else {
+        return Err(reason(format!("unknown easing {name:?}")));
+    };
+    let argument = match arguments {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => match items.first().map(component).transpose()? {
+            None => None,
+            Some(Component::Number(argument)) => Some(f64::from(argument)),
+            Some(Component::Expression(_, text)) => return Err(Problem::Molang(text)),
+        },
+        Some(other) => {
+            return Err(reason(format!(
+                "easingArgs is {}, not an array",
+                kind_of(other)
+            )));
+        }
+    };
+    Ok(Easing::Curve(Curve {
+        shape,
+        mode,
+        argument,
+    }))
 }
 
 fn linear(time: f32, pre: [f32; 3], post: [f32; 3]) -> Keyframe {
@@ -433,7 +858,7 @@ fn linear(time: f32, pre: [f32; 3], post: [f32; 3]) -> Keyframe {
 }
 
 /// A keyframe's `pre` or `post`, an array or `{"vector": ...}`, as the file writes it.
-fn side(kind: Channel, map: &Map<String, Value>, key: &str) -> Result<Option<[f32; 3]>, Problem> {
+fn side(kind: Channel, map: &Map<String, Value>, key: &str) -> Result<Option<Vector>, Problem> {
     let Some(value) = map.get(key) else {
         return Ok(None);
     };
@@ -449,7 +874,7 @@ fn side(kind: Channel, map: &Map<String, Value>, key: &str) -> Result<Option<[f3
 }
 
 /// A value as the file writes it: three components, or for a scale one for all three.
-fn vector(kind: Channel, json: &Value) -> Result<[f32; 3], Problem> {
+fn vector(kind: Channel, json: &Value) -> Result<Vector, Problem> {
     match json {
         Value::Array(items) => match items.as_slice() {
             [x, y, z] => Ok([component(x)?, component(y)?, component(z)?]),
@@ -458,7 +883,7 @@ fn vector(kind: Channel, json: &Value) -> Result<[f32; 3], Problem> {
         Value::Number(_) | Value::String(_) => {
             let value = component(json)?;
             match kind {
-                Channel::Scale => Ok([value; 3]),
+                Channel::Scale => Ok([value.clone(), value.clone(), value]),
                 _ => Err(reason(format!(
                     "one number is a value for a scale only, not a {}",
                     kind.name()
@@ -473,12 +898,12 @@ fn vector(kind: Channel, json: &Value) -> Result<[f32; 3], Problem> {
 }
 
 /// A number, or a string that parses as one; any other string is a Molang expression.
-fn component(json: &Value) -> Result<f32, Problem> {
+fn component(json: &Value) -> Result<Component, Problem> {
     let number = match json {
         Value::Number(number) => number.as_f64(),
         Value::String(text) => match text.trim().parse::<f64>() {
             Ok(number) => Some(number),
-            Err(_) => return Err(Problem::Molang(text.clone())),
+            Err(_) => return expression(text),
         },
         other => {
             return Err(reason(format!(
@@ -489,7 +914,22 @@ fn component(json: &Value) -> Result<f32, Problem> {
     };
     number
         .and_then(finite)
+        .map(Component::Number)
         .ok_or_else(|| reason(format!("{json} is not a finite number")))
+}
+
+/// A Molang expression of the module's subset, read as its value when it doesn't use
+/// `query.anim_time`; any other string is refused as Molang.
+fn expression(text: &str) -> Result<Component, Problem> {
+    let Some(expression) = molang::parse(text) else {
+        return Err(Problem::Molang(text.to_owned()));
+    };
+    if expression.uses_time() {
+        return Ok(Component::Expression(expression, text.to_owned()));
+    }
+    finite(expression.eval(0.0))
+        .map(Component::Number)
+        .ok_or_else(|| reason(format!("the expression {text:?} is not a finite number")))
 }
 
 /// A number that stays finite as an `f32`: 1e39 doesn't, it would become infinity.
