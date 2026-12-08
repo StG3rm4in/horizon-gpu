@@ -431,8 +431,10 @@ pub trait LivingBackendMut {
     /// `Entity.setSprinting` for a mob: sets its shared sprinting flag (the one a
     /// cat or ocelot dashing after its target keeps) and sends it to the players
     /// tracking it. Players are refused: their sprint is what their own client
-    /// reports, so the server could not hold it (Paper's `Player#setSprinting`
-    /// is not covered yet). False for a player, a guest, an armor stand, the
+    /// reports, so the server could not hold it. A server stops a player's
+    /// sprint with `PlayerRef::stop_sprinting` (Paper's
+    /// `Player#setSprinting(false)`) and refuses a start with
+    /// `player_sprint_start`. False for a player, a guest, an armor stand, the
     /// dragon or a stale handle.
     #[access(WorldOnly)]
     fn living_set_sprinting(&mut self, living: LivingRef, sprinting: bool) -> bool;

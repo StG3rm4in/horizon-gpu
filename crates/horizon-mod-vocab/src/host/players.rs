@@ -872,6 +872,19 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_close_container(&mut self, player: PlayerRef) -> bool;
     /// Side: server.
+    /// Stop the player's sprint now, as `ServerPlayer.setSprinting(false)` does (Paper's
+    /// `Player#setSprinting(false)`): the server's sprint flag is cleared and sent to the players
+    /// who see them and to the player's own client, the sprint speed modifier is removed and the
+    /// movement speed sent again, and the sprint's exhaustion and sprint-attack knockback end with
+    /// it. Works for a player whose state is swapped in (the hook's own player) and for any other
+    /// online player. The player's client drops its sprint, and starts it again by itself while
+    /// the sprint key is held, without asking the server: movement is the client's. A new start
+    /// it asks for is heard by `player_sprint_start`, which can refuse it. `player_sprint` is not
+    /// heard. A player can only be stopped here, never started. Returns false on a client, for a
+    /// stale or offline player, and for a player who is not sprinting on the server.
+    #[access(WorldOnly)]
+    fn player_stop_sprinting(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
     /// Replace the open block-entity mod menu's container slot positions in place.
     /// None and omitted trailing positions hide their slots. The window and cursor stack stay.
     #[access(WorldOnly)]

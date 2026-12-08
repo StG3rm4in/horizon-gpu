@@ -1,0 +1,3 @@
+ids = ["hook:player_sprint_start", "handle:PlayerRef::stop_sprinting"]
+why = "A server mod can keep a player from sprinting: player_sprint_start hears a START_SPRINTING before the server takes it and can refuse it, and PlayerRef::stop_sprinting ends a running sprint as ServerPlayer.setSprinting(false) does (the flag and the speed modifier cleared and resent to the player and the players who see them; no sprint exhaustion or sprint-attack knockback). Movement stays the client's: a client holding the sprint key runs again without asking."
+migrate = "Additive. player_sprint keeps its contract and still hears a start that is taken. With no listener a start is taken in place as before."

@@ -54,6 +54,7 @@ mod pending_move;
 mod raw_inbox;
 mod selector_sync;
 mod spawn_info;
+mod sprint_control;
 pub(super) mod terrain;
 mod view_center;
 use advancements::AdvancementOwners;
@@ -197,6 +198,9 @@ pub enum HostEvent {
     ),
     /// A changed movement report is held for the game to rule on ([`Hub::resolve_move`]).
     PlayerMove(u32),
+    /// A guest's START_SPRINTING the server would take waits for the game to rule on it
+    /// ([`Hub::resolve_sprint_start`]); the guest's later packets wait behind it.
+    SprintStart(u32),
     /// A validated movement packet, whether or not it changes anything (`player_move_packet`).
     PlayerMovePacket {
         conn: u32,
@@ -402,6 +406,10 @@ pub struct Hub {
     /// Whether a mod listens for `player_pong`: only then is a pong answering a ping queued. The
     /// game sets it before each poll.
     pub pong_listened: bool,
+    /// Whether a mod listens for `player_sprint_start`: only then does a start the server would
+    /// take wait for the game's ruling ([`HostEvent::SprintStart`]). The game sets it before
+    /// each poll.
+    pub sprint_starts_listened: bool,
     /// Players a native mod hid (`native_hide_player`), by UUID, on or off:
     /// only players of at least that permission level see them, in the
     /// player list, the world and their joining and leaving.
@@ -912,6 +920,7 @@ impl Hub {
             native_reload_pending: false,
             mods_loaded: false,
             pong_listened: false,
+            sprint_starts_listened: false,
             hidden: Default::default(),
             refreshing: Vec::new(),
             teams: Vec::new(),
@@ -4631,6 +4640,13 @@ impl Hub {
                     events.push(HostEvent::Packet(conn, Box::new(S::PlayerCommand(p))));
                 }
                 S::PlayerCommand(p) => match p.action {
+                    // `player_sprint_start`: a start the server would take waits for the
+                    // game's ruling, the turn paused so later packets stay behind it.
+                    1 if self.sprint_starts_listened && !self.guests[i].sprinting => {
+                        events.push(HostEvent::SprintStart(conn));
+                        events.push(HostEvent::InputCredits(std::mem::take(&mut credits)));
+                        return true;
+                    }
                     1 | 2 => {
                         let sprinting = p.action == 1;
                         let changed = self.guests[i].sprinting != sprinting;

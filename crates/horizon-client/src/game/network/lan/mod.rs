@@ -2428,6 +2428,7 @@ impl Game<'_> {
                     }
                 }
                 HostEvent::PlayerMove(conn) => self.lan_player_move(conn),
+                HostEvent::SprintStart(conn) => self.lan_sprint_start(conn),
                 HostEvent::PlayerMovePacket {
                     conn,
                     to,

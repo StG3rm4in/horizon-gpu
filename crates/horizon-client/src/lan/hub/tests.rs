@@ -19,6 +19,7 @@ mod pending_move_tests;
 mod pong_tests;
 mod skin_outer_layer_tests;
 mod sound_tests;
+mod sprint_start_tests;
 mod terrain_send_bench;
 mod terrain_view_tests;
 use super::*;
