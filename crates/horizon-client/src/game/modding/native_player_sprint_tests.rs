@@ -1,8 +1,11 @@
-//! `player_sprint_start` and `PlayerRef::stop_sprinting` in the real game tick: a listening mod
-//! refuses a start and stops a running sprint, and the server's player reads not sprinting.
+//! `player_sprint_start`, `PlayerRef::stop_sprinting` and `PlayerRef::set_sprint_forbidden` in the
+//! real game tick: a listening mod refuses a start and stops a running sprint, and the server's
+//! player reads not sprinting; a forbidden guest neither starts a sprint nor runs.
 use super::native_guest_turn_tests::with_guests;
 use horizon_client::lan::guest::{Guest, InboxItem};
-use horizon_protocol::packets::play::{PlayerCommand, Serverbound as S};
+use horizon_client::lan::hub::sprint_limit::GRACE_TICKS;
+use horizon_protocol::packets::Empty;
+use horizon_protocol::packets::play::{MovePlayerPos, PlayerCommand, Serverbound as S};
 use mod_api::{Flow, Hooks, ModEntry, PlayerSprintEvent, PlayerSprintStartEvent, ServerHost};
 use std::sync::{
     Arc, Mutex,
@@ -139,6 +142,108 @@ fn a_listening_mod_refuses_a_start_and_stops_a_running_sprint() {
             assert_eq!(legs.take(), ["start", "sprint", "stopped"]);
             assert!(!guest(game).sprinting);
             assert_eq!(sprint_modifier(game), Some(false));
+        });
+    });
+}
+
+/// Guest 13 lifted into the air, inside its own chunk, with no correction pending: its moves meet
+/// no block.
+fn lift(game: &mut super::Game<'_>) {
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.update_guest(13, |g| {
+        g.position = [0.5, 300.0, 5.0];
+        g.first_good = g.position;
+        g.awaiting_teleport = None;
+    });
+}
+
+/// One client tick of guest 13 at server tick `tick`, run by the real game: a move `by` blocks
+/// east, then the tick's end.
+fn walk(game: &mut super::Game<'_>, tick: u64, by: f64) {
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.ticks = tick;
+    hub.update_guest(13, |g| {
+        g.first_good = g.position;
+        g.known_moves = g.received_moves;
+        let [x, y, z] = g.position;
+        let to = MovePlayerPos {
+            x: x + by,
+            y,
+            z,
+            flags: 0,
+        };
+        let packets = [S::MovePlayerPos(to), S::ClientTickEnd(Empty)];
+        g.inbox.extend(packets.map(|p| InboxItem::Packet(p, None)));
+    });
+    game_tick(game);
+}
+
+/// A mod forbids guest 13 to sprint: its start is refused before any mod hears it, the game's
+/// refusal of a glide reaches its limit, its walk is accepted, a run is sent back where it was,
+/// and the state lifted, it sprints again.
+#[test]
+#[ignore = "daily"]
+fn a_forbidden_guest_cannot_start_a_sprint_nor_run_until_the_state_is_lifted() {
+    let legs = Legs::default();
+    let mods = vec![ModEntry::new("legs", Box::new(legs.clone()))].into();
+    mod_platform::testing::with_mods(mods, || {
+        with_guests(|game| {
+            let epoch = game.native_lifecycle.epoch().unwrap();
+            let entity = mod_api::EntityRef::new(epoch, 13);
+            let player = mod_api::__private::game::player_ref(entity, 13);
+            queue(game, Vec::new());
+            lift(game);
+            assert_eq!(player.sprint_forbidden(&*game), Some(false));
+            assert!(player.set_sprint_forbidden(game, true));
+            assert!(!player.set_sprint_forbidden(game, true));
+            assert_eq!(player.sprint_forbidden(&*game), Some(true));
+
+            // The engine refuses the start: the listening mod never hears it.
+            queue(game, vec![start()]);
+            game_tick(game);
+            assert!(game.lan.as_ref().unwrap().hub.sprint_starts_listened);
+            assert!(legs.take().is_empty(), "no hook heard");
+            assert!(!guest(game).sprinting);
+
+            // A glide asked for without a glider: the game refuses it, and with it the start
+            // of a glide the limit allowed until then.
+            let glide = S::PlayerCommand(PlayerCommand {
+                id: 13,
+                action: 6,
+                data: 0,
+            });
+            queue(game, vec![glide]);
+            game_tick(game);
+            let limit = guest(game).sprint_limit.as_deref().unwrap();
+            assert!(limit.glide_locked() && !limit.glide_open(10));
+
+            // Past the grace, a walk is accepted and a run is sent back where it was.
+            let mut tick = 10 + GRACE_TICKS;
+            for _ in 0..40 {
+                tick += 1;
+                walk(game, tick, 0.2159);
+            }
+            assert!(guest(game).awaiting_teleport.is_none());
+            let mut sent_back = false;
+            for _ in 0..20 {
+                tick += 1;
+                let before = guest(game).position;
+                walk(game, tick, 0.2806);
+                if let Some((_, to)) = guest(game).awaiting_teleport {
+                    assert_eq!((guest(game).position, to), (before, before));
+                    sent_back = true;
+                    break;
+                }
+            }
+            assert!(sent_back, "a second at sprint speed is sent back");
+
+            // Lifted: the start is the mods' to rule again, taken, and the guest sprints.
+            assert!(player.set_sprint_forbidden(game, false));
+            assert_eq!(player.sprint_forbidden(&*game), Some(false));
+            queue(game, vec![start()]);
+            game_tick(game);
+            assert_eq!(legs.take(), ["start", "sprint"]);
+            assert!(guest(game).sprinting);
         });
     });
 }

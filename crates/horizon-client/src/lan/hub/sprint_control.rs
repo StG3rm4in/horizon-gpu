@@ -14,19 +14,22 @@ impl Hub {
     /// modifier as a server's `setSprinting(false)` would make it. The client still believes it
     /// sprints until it says otherwise (`client_sprinting`), so the anticheat's prediction keeps
     /// allowing the speed it may run at. True when the start was taken and changed the flag.
+    /// A guest whose sprint a mod forbade meanwhile (`PlayerRef::set_sprint_forbidden`, from
+    /// the hook itself) is refused whatever the ruling, and nothing is done for one a listener
+    /// disconnected meanwhile.
     pub fn resolve_sprint_start(&mut self, conn: u32, accepted: bool) -> bool {
         let Some(i) = self.guests.connection_index(conn) else {
             return false;
         };
-        if accepted {
+        if self.guests[i].disconnect_pending || self.guests[i].leaving {
+            return false;
+        }
+        if accepted && self.guests[i].sprint_limit.is_none() {
             let changed = !self.guests[i].sprinting;
             self.set_sprinting(i, true);
             return changed;
         }
-        self.guests.update(i, |g| {
-            g.client_sprinting = true;
-            resend_without_sprint(g);
-        });
+        self.guests.update(i, refuse_start);
         false
     }
 
@@ -56,6 +59,13 @@ impl Hub {
             g.sent_shared |= SPRINT_BIT;
         });
     }
+}
+
+/// A start refused: the server's player stays not sprinting, and the client, which started before
+/// it asked, is sent its flags and movement speed without the sprint.
+pub(super) fn refuse_start(g: &mut Guest) {
+    g.client_sprinting = true;
+    resend_without_sprint(g);
 }
 
 /// Marks guest `g`'s own shared flags and movement speed for the next sync, the server's sprint

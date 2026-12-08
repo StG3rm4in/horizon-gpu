@@ -76,6 +76,9 @@ pub struct Accepted {
     pub has_position: bool,
     /// The packet carried a rotation (`MovePlayerRot`, `MovePlayerPosRot`).
     pub has_rotation: bool,
+    /// `PlayerRef::set_sprint_forbidden`: the limit's ruling on this report, taken when the report
+    /// is committed (none for a player who is not forbidden).
+    pub limit: Option<super::sprint_limit::LimitState>,
 }
 
 /// An [`Accepted`] report waiting for the mods, and what it was accepted against.
@@ -223,9 +226,13 @@ impl Hub {
             flags,
             stands,
             floating,
+            limit,
             ..
         } = m;
         self.guests.update(i, |g| {
+            if let (Some(next), Some(l)) = (limit, g.sprint_limit.as_deref_mut()) {
+                l.commit(next);
+            }
             g.client_is_floating = floating;
             // Entity.move's verticalCollisionBelow, which the check above reads of the last move.
             g.rests_on_ground = stands;

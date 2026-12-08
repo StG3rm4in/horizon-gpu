@@ -45,6 +45,7 @@ fn hold(game: &mut super::Game<'_>, conn: u32, to: [f64; 3], yaw: f32) {
         on_ground: true,
         has_position: true,
         has_rotation: true,
+        limit: None,
     };
     let held = PendingMove {
         report,

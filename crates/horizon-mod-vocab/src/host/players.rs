@@ -277,6 +277,12 @@ pub trait PlayersBackend {
     #[access(WorldOnly)]
     fn player_name(&self, player: PlayerRef) -> Option<String>;
     /// Side: server.
+    /// Whether a mod forbade the player to sprint (`PlayerRef::set_sprint_forbidden`). Some(false)
+    /// for the single-player owner, who is never forbidden. None on a client and for a stale or
+    /// offline player.
+    #[access(WorldOnly)]
+    fn player_sprint_forbidden(&self, player: PlayerRef) -> Option<bool>;
+    /// Side: server.
     /// `ServerPlayer.getGameProfile`: the UUID, name and login properties (skin
     /// `textures` included) of a connected or acting player. An offline-mode
     /// player has no properties, and `player_set_profile_property` does not
@@ -884,6 +890,30 @@ pub trait PlayersBackendMut {
     /// stale or offline player, and for a player who is not sprinting on the server.
     #[access(WorldOnly)]
     fn player_stop_sprinting(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
+    /// Forbid the player to sprint, or lift it; a modified client cannot run either. While
+    /// forbidden, the server refuses every START_SPRINTING itself (`player_sprint_start` is not
+    /// heard for this player), a running sprint is stopped at once as `stop_sprinting` does, and
+    /// every move (and where a passage crossing starts) is held to what the player travels without
+    /// sprinting: one beyond it is sent back to the last accepted position, as vanilla's own
+    /// corrections are. The bound follows vanilla's travel from the server's values: the movement
+    /// speed attribute with its modifiers (effects, a mod's slowness), crouching and item use, the
+    /// ground (any friction, ice included), the air (only for a jump's or a fall's real flight),
+    /// water and lava. On flat ground it is about 14% over a straight walk and 12% under a sprint,
+    /// and a slowed player is held to its own walk. Reports that arrive late are reconciled with
+    /// the time they took (about 3 seconds of them at once). Nothing is checked for 2 seconds after
+    /// the state is set, nor while and 2 seconds after the server pushes the player itself
+    /// (knockback, explosions, wind charges, riptide), nor while gliding, flying, riding, in
+    /// creative or spectator, or waiting for a teleport to be accepted; a glide's start is allowed
+    /// until the game rules on it. A client that keeps sprinting by itself (a vanilla client
+    /// holding the sprint key) is sent back: pair the state with the client's own sprint
+    /// suppression. The state lives with the connection: it survives death, respawn and dimension
+    /// change, is never saved, and is gone after a reconnection (set it again on login). The
+    /// single-player owner (the LAN host's own player), whose client is the server, is never
+    /// forbidden. Returns true when the state changed; false on a client, for a stale or offline
+    /// player, the single-player owner, or a state already as asked.
+    #[access(WorldOnly)]
+    fn player_set_sprint_forbidden(&mut self, player: PlayerRef, forbidden: bool) -> bool;
     /// Side: server.
     /// Replace the open block-entity mod menu's container slot positions in place.
     /// None and omitted trailing positions hide their slots. The window and cursor stack stay.

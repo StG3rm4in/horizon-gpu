@@ -6,7 +6,7 @@ use super::*;
 /// The sprint bit of the shared flags.
 const SPRINT: i8 = 0x08;
 
-fn command(action: i32) -> S {
+pub(super) fn command(action: i32) -> S {
     S::PlayerCommand(play::PlayerCommand {
         id: 0,
         action,
@@ -15,7 +15,7 @@ fn command(action: i32) -> S {
 }
 
 /// The starts held for the game, by connection.
-fn held_starts(events: &[HostEvent]) -> Vec<u32> {
+pub(super) fn held_starts(events: &[HostEvent]) -> Vec<u32> {
     events
         .iter()
         .filter_map(|e| match e {
@@ -140,4 +140,22 @@ fn stopping_clears_the_sprint_and_marks_the_flags_for_resending() {
     let stranger = conn.wrapping_add(1);
     assert!(!hub.stop_sprinting(stranger), "no such guest");
     assert!(!hub.resolve_sprint_start(stranger, true), "no such guest");
+}
+
+/// A listener that disconnected the player while it ruled, and let the start through: nothing is
+/// taken for a player on its way out.
+#[test]
+fn a_start_is_not_taken_for_a_player_a_listener_disconnected() {
+    for leaving in [false, true] {
+        let mut hub = standing(false, vec![command(1)]);
+        hub.sprint_starts_listened = true;
+        let conn = hub.guests[0].conn;
+        assert_eq!(held_starts(&drain(&mut hub)), [conn]);
+        hub.guests.update(0, |g| {
+            g.disconnect_pending = !leaving;
+            g.leaving = leaving;
+        });
+        assert!(!hub.resolve_sprint_start(conn, true));
+        assert!(!hub.guests[0].sprinting);
+    }
 }

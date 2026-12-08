@@ -52,6 +52,10 @@ impl Game<'_> {
         if let Some(host) = self.lan.as_mut() {
             let _ = host.hub.update_guest(conn, |g| {
                 let gliding = start && !in_liquid;
+                // `PlayerRef::set_sprint_forbidden`: the glide's start was allowed until now.
+                if let Some(limit) = g.sprint_limit.as_deref_mut() {
+                    limit.glide_ruled(gliding);
+                }
                 if g.fall_flying != gliding {
                     g.fall_flying = gliding;
                     changed = Some((g.uuid, g.name.clone(), gliding));

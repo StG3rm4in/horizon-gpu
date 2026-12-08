@@ -55,6 +55,7 @@ mod raw_inbox;
 mod selector_sync;
 mod spawn_info;
 mod sprint_control;
+pub mod sprint_limit;
 pub(super) mod terrain;
 mod view_center;
 use advancements::AdvancementOwners;
@@ -4637,9 +4638,24 @@ impl Hub {
                     events.push(HostEvent::Packet(conn, Box::new(S::PlayerCommand(p))));
                 }
                 S::PlayerCommand(p) if matches!(p.action, 5 | 6) => {
+                    // `PlayerRef::set_sprint_forbidden`: a glide's start is allowed until the
+                    // game rules on it (`SprintLimit::glide_ruled`).
+                    if p.action == 6 && self.guests[i].sprint_limit.is_some() {
+                        let tick = self.ticks;
+                        self.guests.update(i, |g| {
+                            if let Some(limit) = g.sprint_limit.as_deref_mut() {
+                                limit.glide_asked(tick);
+                            }
+                        });
+                    }
                     events.push(HostEvent::Packet(conn, Box::new(S::PlayerCommand(p))));
                 }
                 S::PlayerCommand(p) => match p.action {
+                    // `PlayerRef::set_sprint_forbidden`: the engine refuses the start itself,
+                    // no mod asked, as a refused `player_sprint_start` is.
+                    1 if self.guests[i].sprint_limit.is_some() => {
+                        self.guests.update(i, sprint_control::refuse_start);
+                    }
                     // `player_sprint_start`: a start the server would take waits for the
                     // game's ruling, the turn paused so later packets stay behind it.
                     1 if self.sprint_starts_listened && !self.guests[i].sprinting => {
@@ -4890,6 +4906,25 @@ impl Hub {
                 return;
             }
         };
+        // `PlayerRef::set_sprint_forbidden`: a move (or the start of a crossing, the client's own
+        // report too) beyond what the player travels without sprinting is sent back where the
+        // player was, as a refused move is. The limit's ruling goes with the move and is kept
+        // only if the move is. A player who is not forbidden is never checked.
+        let limit = if matches!(hearing, Hearing::Heard | Hearing::Crossing)
+            && has_position
+            && self.guests[i].sprint_limit.is_some()
+        {
+            let Some(ruling) = self.sprint_limit_ruling(i, to) else {
+                let line = format!("{} ran while forbidden to sprint!", self.guests[i].name);
+                events.push(HostEvent::Warn(line));
+                self.guests.update(i, |g| (g.yaw, g.pitch) = (yaw, pitch));
+                self.resend_teleport(i, Some(start));
+                return;
+            };
+            Some(ruling)
+        } else {
+            None
+        };
         let (wrongly, refused, stands) = self.collide(i, to, ctx);
         if wrongly {
             let line = format!("{} moved wrongly!", self.guests[i].name);
@@ -4953,6 +4988,7 @@ impl Hub {
             on_ground: client_on_ground,
             has_position,
             has_rotation,
+            limit,
         };
         self.accept_move(i, accepted, hearing, events);
     }

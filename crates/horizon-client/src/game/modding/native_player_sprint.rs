@@ -1,5 +1,6 @@
-//! `player_sprint_start` and `PlayerRef::stop_sprinting`: the game's half of a sprint a server mod
-//! refuses or ends. The hub holds a start for the ruling; a stop clears the server's sprint.
+//! `player_sprint_start`, `PlayerRef::stop_sprinting` and `PlayerRef::set_sprint_forbidden`: the
+//! game's half of a sprint a server mod refuses, ends or forbids. The hub holds a start for the
+//! ruling; a stop clears the server's sprint; a forbidden player's limit lives on its hub record.
 use super::{Game, native_server::PlayerRead};
 use mod_api::PlayerRef;
 
@@ -60,5 +61,54 @@ impl Game<'_> {
             host.hub.stop_acting_sprint(conn);
         }
         true
+    }
+
+    /// `PlayerRef::set_sprint_forbidden`: the hub's sprint limit set on the guest's record (a
+    /// guest in its turn too), and a running sprint stopped as `stop_sprinting` does. The
+    /// single-player owner is never forbidden: its client is the server. False on a client, for a
+    /// stale or offline player, or when the state is already as asked.
+    pub(super) fn player_set_sprint_forbidden(
+        &mut self,
+        player: PlayerRef,
+        forbidden: bool,
+    ) -> bool {
+        let Some(conn) = self.sprint_limit_conn(player) else {
+            return false;
+        };
+        let changed = self
+            .lan
+            .as_mut()
+            .is_some_and(|host| host.hub.set_sprint_forbidden(conn, forbidden));
+        if changed && forbidden {
+            self.player_stop_sprinting(player);
+        }
+        changed
+    }
+
+    /// `PlayerRef::sprint_forbidden`: Some(false) for the single-player owner, None on a client
+    /// and for a stale or offline player.
+    pub(super) fn player_sprint_forbidden(&self, player: PlayerRef) -> Option<bool> {
+        if !self.is_logical_server() {
+            return None;
+        }
+        match self.player_handle_read(player)? {
+            PlayerRead::Guest(g) => Some(g.sprint_limit.is_some()),
+            PlayerRead::Acting { .. } => match self.lan_acting {
+                Some(conn) => self.lan.as_ref()?.hub.sprint_forbidden(conn),
+                None => Some(false),
+            },
+        }
+    }
+
+    /// The connection whose record holds `player`'s sprint limit: a guest's, or the acting
+    /// guest's. None on a client, for a stale or offline player, and for the single-player owner.
+    fn sprint_limit_conn(&self, player: PlayerRef) -> Option<u32> {
+        if !self.is_logical_server() {
+            return None;
+        }
+        match self.player_handle_read(player)? {
+            PlayerRead::Guest(g) => Some(g.conn),
+            PlayerRead::Acting { .. } => self.lan_acting,
+        }
     }
 }

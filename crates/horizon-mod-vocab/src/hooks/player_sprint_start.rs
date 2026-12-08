@@ -13,7 +13,9 @@ pub trait Hooks {
     /// server again until it lets go (vanilla's `LocalPlayer`): movement is
     /// the client's, and the server only owns the flag and what follows from
     /// it. To end a sprint that is already running, use
-    /// `PlayerRef::stop_sprinting`.
+    /// `PlayerRef::stop_sprinting`. A player a mod forbade to sprint
+    /// (`PlayerRef::set_sprint_forbidden`) is refused by the server itself,
+    /// and this hook is not heard for it.
     ///
     /// When the start is taken, `player_sprint` is heard after it as before.
     /// A refused start is not reported to `player_sprint`. The player's state

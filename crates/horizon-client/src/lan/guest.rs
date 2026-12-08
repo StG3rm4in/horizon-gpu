@@ -343,6 +343,9 @@ pub struct Guest {
     /// is false), and once the server's flag reaches it LocalPlayer.aiStep starts the sprint again
     /// while the sprint key is held, with nothing to say: wasSprinting never changed.
     pub client_sprinting: bool,
+    /// A mod forbade it to sprint (`PlayerRef::set_sprint_forbidden`): its starts are refused and
+    /// its moves held to a walk. Kept through deaths, respawns and dimension changes, never saved.
+    pub sprint_limit: Option<Box<super::hub::sprint_limit::SprintLimit>>,
     /// The movement prediction's replay of the client's own moves (only while it runs).
     pub replay: Option<Box<super::prediction::Replay>>,
     /// What the server sent this tick that changes how the client moves (only while it records).
@@ -821,6 +824,7 @@ impl Guest {
             anticheat: Default::default(),
             record: None,
             client_sprinting: false,
+            sprint_limit: None,
             replay: None,
             changes: Default::default(),
             pings: Default::default(),

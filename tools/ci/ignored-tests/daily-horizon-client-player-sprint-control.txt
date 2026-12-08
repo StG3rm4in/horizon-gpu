@@ -1,4 +1,6 @@
-# Server control of a player's sprint (hook player_sprint_start, PlayerRef::stop_sprinting).
+# Server control of a player's sprint (hook player_sprint_start, PlayerRef::stop_sprinting,
+# PlayerRef::set_sprint_forbidden).
 # PACKAGE TEST TARGET daily REASON; exact logical libtest identities, sorted.
+horizon-client game::native_player_sprint_tests::a_forbidden_guest_cannot_start_a_sprint_nor_run_until_the_state_is_lifted lib daily resources
 horizon-client game::native_player_sprint_tests::a_listening_mod_refuses_a_start_and_stops_a_running_sprint lib daily resources
 horizon-client game::native_player_sprint_tests::with_no_listener_a_start_is_taken_in_the_tick_as_before lib daily resources
