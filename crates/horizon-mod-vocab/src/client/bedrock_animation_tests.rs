@@ -425,7 +425,8 @@ fn ease_in_out_back(t: f32) -> f32 {
 }
 
 /// An `easeInOutBack` segment, resampled into linear keyframes 1/60 s apart, stays within 1e-3
-/// of its curve at 100 points; `easingArgs` sets `easeInBack`'s overshoot, the name in any case.
+/// of its curve at 100 points; `easingArgs` scales `easeInBack`'s overshoot as GeckoLib does, the
+/// name in any case.
 #[test]
 fn eased_segments_follow_their_curve() {
     let animation = one(json!({
@@ -444,21 +445,127 @@ fn eased_segments_follow_their_curve() {
         let x = channel.sample(t, 1.0).unwrap()[0];
         assert!((x - ease_in_out_back(t)).abs() < 1e-3, "{x} at {t}");
     }
-    // easeInBack with an overshoot of 2, halfway: 0.25 * (3 * 0.5 - 2).
+    // easeInBack with an argument of 2, an overshoot of 2 * 1.70158, halfway.
+    let overshoot = 2.0 * 1.70158;
+    let expected = 0.25 * ((overshoot + 1.0) * 0.5 - overshoot);
     let back = &animation.holder.bones[1].1[0];
-    assert_near(back.sample(0.5, 1.0).unwrap(), [-0.125, 0.0, 0.0]);
+    assert_near(back.sample(0.5, 1.0).unwrap(), [expected, 0.0, 0.0]);
 }
 
-/// The `step` easing holds the previous value until its keyframe's time, then jumps.
+/// `lerp_mode` `step`, Bedrock's, holds the previous value until its keyframe's time, then jumps;
+/// it is not the `step` easing.
 #[test]
-fn step_easing_jumps() {
+fn lerp_mode_step_jumps() {
     let channel = channel_of(
         "position",
-        json!({"0": {"vector": [0, 0, 0]}, "1": {"vector": [4, 0, 0], "easing": "step"}}),
+        json!({"0": {"vector": [0, 0, 0]}, "1": {"vector": [4, 0, 0], "lerp_mode": "step"}}),
     );
     assert_eq!(channel.keyframes.len(), 2);
     assert_near(channel.sample(0.99, 1.0).unwrap(), [0.0; 3]);
     assert_near(channel.sample(1.01, 1.0).unwrap(), [4.0, 0.0, 0.0]);
+}
+
+/// GeckoLib's `step` easing: 2 steps by default, so half the way from halfway on, and `n` steps
+/// of `1/n` with an argument, cut to a whole number; one keyframe a step, the keyframe's own value
+/// reached only at its time. Fewer than 2 steps are refused.
+#[test]
+fn step_easing_holds_each_step() {
+    let segment = |easing: Value| {
+        let mut keyframe = json!({"vector": [4, 0, 0], "easing": "step"});
+        if !easing.is_null() {
+            keyframe["easingArgs"] = easing;
+        }
+        json!({"0": [0, 0, 0], "1": keyframe})
+    };
+    let two = channel_of("position", segment(Value::Null));
+    assert_eq!(two.keyframes.len(), 3);
+    for (seconds, x) in [
+        (0.25, 0.0),
+        (0.49, 0.0),
+        (0.51, 2.0),
+        (0.99, 2.0),
+        (1.01, 4.0),
+    ] {
+        assert_near(two.sample(seconds, 1.0).unwrap(), [x, 0.0, 0.0]);
+    }
+    for argument in [json!([4]), json!([4.9])] {
+        let four = channel_of("position", segment(argument));
+        assert_eq!(four.keyframes.len(), 5);
+        let samples = [
+            (0.1, 0.0),
+            (0.3, 1.0),
+            (0.6, 2.0),
+            (0.8, 3.0),
+            (0.99, 3.0),
+            (1.01, 4.0),
+        ];
+        for (seconds, x) in samples {
+            assert_near(four.sample(seconds, 1.0).unwrap(), [x, 0.0, 0.0]);
+        }
+    }
+    let reason = refused(json!({"b": {"position": segment(json!([1]))}}));
+    assert!(reason.contains("at least 2 steps"), "{reason:?}");
+}
+
+/// GeckoLib's `back`, adjustable `bounce` (0.5 without an argument) and `expo`, read at keyframes
+/// of 1 s segments from 0 to 1; `none` is linear and `catmullrom` a Catmull-Rom segment.
+#[test]
+fn geckolib_bounce_expo_and_names() {
+    let eased = |easing: &str, arguments: Value| {
+        json!({"position": {
+            "0": [0, 0, 0],
+            "1": {"vector": [1, 0, 0], "easing": easing, "easingArgs": arguments}
+        }})
+    };
+    let animation = one(json!({
+        "in_bounce": eased("easeInBounce", json!([])),
+        "in_bounce_1": eased("easeInBounce", json!([1])),
+        "out_bounce": eased("easeOutBounce", Value::Null),
+        "in_expo": eased("EASEINEXPO", json!([])),
+        "in_out_expo": eased("easeInOutExpo", json!([])),
+        "none": eased("none", json!([])),
+        "catmullrom": {"position": {
+            "0": [0, 0, 0],
+            "1": {"vector": [1, 0, 0], "easing": "catmullrom"},
+            "2": [3, 0, 0]
+        }}
+    }));
+    // `json!` sorts an object's keys, so the bones are found by name, not by place.
+    let channel = |bone: &str| {
+        let (_, channels) = animation
+            .holder
+            .bones
+            .iter()
+            .find(|(name, _)| name == bone)
+            .unwrap();
+        &channels[0]
+    };
+    // GeckoLib's easeIn of a shape is the shape itself, and its bounce is the least of the four
+    // parabolas: 121/16 t² at 0.25, 15.125 (t - 6/11)² + 0.5 at 0.5 and 30.25 (t - 9/11)² + 0.75
+    // at 0.75.
+    let checks = [
+        ("in_bounce", 0.25, 0.47265625),
+        ("in_bounce", 0.5, 0.53125),
+        ("in_bounce", 0.75, 0.890625),
+        // A bounciness of 1: 30.25 (0.5 - 6/11)².
+        ("in_bounce_1", 0.5, 0.0625),
+        // easeOut: 1 - bounce(1 - 0.5).
+        ("out_bounce", 0.5, 1.0 - 0.53125),
+        // 2^(10 (t - 1)), and half of it at 2t for the first half of easeInOut.
+        ("in_expo", 0.5, 0.03125),
+        ("in_out_expo", 0.25, 0.015625),
+        ("none", 0.5, 0.5),
+    ];
+    for (bone, seconds, expected) in checks {
+        let x = channel(bone).sample(seconds, 1.0).unwrap()[0];
+        assert!((x - expected).abs() < 1e-5, "{bone} at {seconds}: {x}");
+    }
+    let catmull = channel("catmullrom");
+    assert_eq!(catmull.keyframes.len(), 3);
+    assert_eq!(
+        catmull.keyframes[1].interpolation,
+        Interpolation::CatmullRom
+    );
 }
 
 /// A 1 s eased segment becomes 61 linear keyframes 1/60 s apart, its ends included; an unknown

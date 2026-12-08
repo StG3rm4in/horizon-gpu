@@ -63,6 +63,19 @@ attachment point for a non-armor head item. The call returns false when it submi
 Native renderers can override `EntityRenderer::submit_living` to draw items by physical arm and
 attach the mob's worn armor to their own bones.
 
+A renderer can draw a Bedrock or GeckoLib model with its animations. Read the `*.geo.json` and
+`*.animation.json` files with `host.resource(PackType::ClientResources, ...)` in `client_setup` (and
+again in `client_resources_reloaded`), and convert them there, once: `parse_geo_model` gives a
+`GeoModel`, `parse_geo_animations` its `GeoAnimation`s, and `GeoAnimation::bake` each one on the
+model. Keep them in the renderer with one `GeoAnimators`, which holds a `GeoAnimator` per entity. In
+`submit`, clone the model's root, and in `GeoAnimators::with(entity.id, ...)` choose the base
+animation with `GeoAnimator::play` (idle or walk, from `LivingRenderState::walk_animation_speed`)
+and `GeoAnimator::pose` the clone at `entity.age`; then draw it with `draw.model_part`, outside
+`with`. One-shots the server sends (`entity_animation_triggered`) go to `GeoAnimators::trigger`,
+or to `GeoAnimator::trigger` in the next `with`. Call `GeoAnimators::end_frame` once a frame or a
+tick (`render_frame_post`, `client_tick_post`), which drops the animators of entities gone from
+view.
+
 A later registration for a type replaces the earlier one, whichever mod made it, as in NeoForge. When
 resources load, a registration for a type the game does not know is logged with the type's id and left
 out; one for a known type whose family does not draw through registered renderers yet is kept silently,

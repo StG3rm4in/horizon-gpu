@@ -550,8 +550,8 @@ impl KeyframeAnimation {
         self.apply_at(root, 0, 1.0, None);
     }
     /// `KeyframeAnimation.apply(millis, scale)`, with the registered types' code and ids for an
-    /// animation [`AnimationHolder::bake_with`] baked.
-    fn apply_at(
+    /// animation [`AnimationHolder::bake_with`] baked. `GeoAnimator` weighs its fades with `scale`.
+    pub(crate) fn apply_at(
         &self,
         root: &mut ModelPart,
         millis: i64,

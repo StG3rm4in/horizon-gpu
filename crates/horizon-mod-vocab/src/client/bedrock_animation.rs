@@ -44,27 +44,41 @@
 //!
 //! # Easing
 //!
-//! A keyframe's `easing`, named in any case, shapes the segment that ends at it, from the
-//! previous keyframe's `post` to its own `pre`; the first keyframe's is unused. `linear` is a
-//! straight line and `step` holds the previous value until the keyframe's time, as `lerp_mode`
-//! `step` does. The others are `easeIn`, `easeOut` or `easeInOut` of a shape, the curves GeckoLib
-//! and Blockbench take from React Native's `Easing`, `t` running from 0 to 1 along the segment:
+//! A keyframe's `easing` shapes the segment that ends at it, from the previous keyframe's `post`
+//! to its own `pre`; the first keyframe's is unused. The files are GeckoLib's, written by its
+//! Blockbench plugin, so the easings are GeckoLib's (`EasingType`): the same names, compared in
+//! lower case, and the same formulas, `t` running from 0 to 1 along the segment and `n` being
+//! `easingArgs[0]`. The names accepted are those GeckoLib registers:
+//!
+//! - `linear` and `none`: a straight line;
+//! - `catmullrom`: a Catmull-Rom segment, as `lerp_mode` `catmullrom` gives (its `easingArgs`
+//!   unused);
+//! - `step`: `n` steps, 2 without an argument, a number below 2 refused as GeckoLib refuses it.
+//!   The value moves by `min(⌊t n⌋, n - 1) / n` of the segment, so it holds a step for each `1/n`
+//!   of the segment and reaches the keyframe's own value only at the keyframe;
+//! - `easeinsine`, `easeoutsine`, `easeinoutsine`, and the same three of `quad`, `cubic`,
+//!   `quart`, `quint`, `expo`, `circ`, `back`, `elastic` and `bounce`.
 //!
 //! | Shape | `easeIn(t)` |
 //! |---|---|
-//! | `Sine` | `1 - cos(t π/2)` |
-//! | `Quad`, `Cubic`, `Quart`, `Quint` | `t²`, `t³`, `t⁴`, `t⁵` |
-//! | `Expo` | `2^(10t - 10)`, and 0 at 0 |
-//! | `Circ` | `1 - √(1 - t²)` |
-//! | `Back` | `t² ((s + 1) t - s)`, the overshoot `s` from `easingArgs[0]`, else 1.70158 |
-//! | `Elastic` | `1 - cos(t π/2)³ cos(t n π)`, the bounciness `n` from `easingArgs[0]`, else 1 |
-//! | `Bounce` | React Native's `bounce`: parabolas reaching 1 at 4/11, 8/11, 10/11 and 1 |
+//! | `sine` | `1 - cos(t π/2)` |
+//! | `quad`, `cubic`, `quart`, `quint` | `t²`, `t³`, `t⁴`, `t⁵` |
+//! | `expo` | `2^(10 (t - 1))` |
+//! | `circ` | `1 - √(1 - t²)` |
+//! | `back` | `t² ((s + 1) t - s)`, the overshoot `s` being `1.70158 n`, or 1.70158 without `n` |
+//! | `elastic` | `1 - cos(t π/2)³ cos(t n π)`, `n` 1 without an argument |
+//! | `bounce` | the least of `121/16 t²`, `121/4 n (t - 6/11)² + 1 - n`, `121 n² (t - 9/11)² + 1 - n²` and `484 n³ (t - 10.5/11)² + 1 - n³`, `n` 0.5 without an argument, its fractions taken as GeckoLib's `float` constants |
 //!
 //! `easeOut(t)` is `1 - easeIn(1 - t)`, and `easeInOut(t)` is `easeIn(2t) / 2` before halfway and
 //! `1 - easeIn(2 - 2t) / 2` after. [`Interpolation`] has no easing, so an eased segment is
 //! resampled into linear keyframes at most 1/60 s apart: a 1 s segment gets 59 between its two
-//! ends. An easing decides its segment whatever the keyframe's `lerp_mode`. An unknown easing is
-//! refused.
+//! ends. A `step` easing gets a keyframe at each step instead, arriving at one step and leaving
+//! at the next, and only cut further when an end is an expression of time. An easing decides its
+//! segment whatever the keyframe's `lerp_mode`: `lerp_mode` `step` (hold, then jump) is Bedrock's
+//! and differs from the `step` easing.
+//!
+//! GeckoLib reads an unknown easing name, or an `easing` that isn't a string, as `linear`. Here
+//! both are refused, naming the easing, so that a typo in an asset is found when it is read.
 //!
 //! # Molang
 //!
@@ -487,9 +501,9 @@ fn channel(kind: Channel, json: &Value) -> Result<RawChannel, Problem> {
 }
 
 /// A channel's [`Keyframe`]s in vanilla's frame, as the module's "Easing" and "Molang" describe:
-/// a `step` keyframe arrives at the previous keyframe's `post`; an eased segment and one with an
-/// expression of time at either end are resampled, and then every Catmull-Rom segment too; a lone
-/// keyframe with an expression of time is resampled over `[0, length]`.
+/// a `lerp_mode` `step` keyframe arrives at the previous keyframe's `post`; an eased segment and
+/// one with an expression of time at either end are resampled, and then every Catmull-Rom segment
+/// too; a lone keyframe with an expression of time is resampled over `[0, length]`.
 fn resolve(channel: RawChannel, length: f32) -> Result<AnimationChannel, Problem> {
     let RawChannel {
         kind,
@@ -515,7 +529,7 @@ fn resolve(channel: RawChannel, length: f32) -> Result<AnimationChannel, Problem
         });
     }
     let resampled = raw.iter().any(|k| dynamic(&k.pre) || dynamic(&k.post))
-        || raw.iter().skip(1).any(|k| k.curve.is_some() && !k.step);
+        || raw.iter().skip(1).any(|k| k.curve.is_some());
     let mut left_from: Option<[f32; 3]> = None;
     for (index, keyframe) in raw.iter().enumerate() {
         let mut pre = evaluate(&keyframe.pre, keyframe.time)?;
@@ -532,16 +546,43 @@ fn resolve(channel: RawChannel, length: f32) -> Result<AnimationChannel, Problem
                     || dynamic(&keyframe.pre)
                     || (resampled && catmull))
             {
-                let steps = steps(keyframe.time - previous.time)?;
-                for step in 1..steps {
-                    let alpha = step as f32 / steps as f32;
-                    let time = previous.time + (keyframe.time - previous.time) * alpha;
-                    let value = segment(&raw, index, time, alpha)?;
-                    push(&mut keyframes, kind, linear(time, value, value))?;
+                let span = keyframe.time - previous.time;
+                // A `step` easing's pieces each hold one step; any other segment is one piece.
+                let pieces = keyframe.curve.map_or(1, Curve::pieces);
+                let moving = pieces == 1 || dynamic(&previous.post) || dynamic(&keyframe.pre);
+                for piece in 0..pieces {
+                    let start = piece as f64 / pieces as f64;
+                    let end = (piece + 1) as f64 / pieces as f64;
+                    let cuts = if moving {
+                        steps(span * (end - start) as f32)?
+                    } else {
+                        1
+                    };
+                    for cut in 1..cuts {
+                        let alpha = start + (end - start) * (cut as f64 / cuts as f64);
+                        let time = previous.time + span * alpha as f32;
+                        let value = if pieces == 1 {
+                            segment(&raw, index, time, alpha as f32)?
+                        } else {
+                            between(&raw, index, time, start)?
+                        };
+                        push(&mut keyframes, kind, linear(time, value, value))?;
+                    }
+                    if piece + 1 < pieces {
+                        // It arrives at this step and leaves at the next.
+                        let time = previous.time + span * end as f32;
+                        let arriving = between(&raw, index, time, start)?;
+                        let leaving = between(&raw, index, time, end)?;
+                        push(&mut keyframes, kind, linear(time, arriving, leaving))?;
+                    }
                 }
-                // The spline arrives at the keyframe's `post`, as the sampler draws it.
                 if catmull {
+                    // The spline arrives at the keyframe's `post`, as the sampler draws it.
                     pre = post;
+                } else if pieces > 1 {
+                    // The last step holds until the keyframe, which then gives its own value.
+                    let last = (pieces - 1) as f64 / pieces as f64;
+                    pre = between(&raw, index, keyframe.time, last)?;
                 }
                 interpolation = Interpolation::Linear;
             }
@@ -567,9 +608,9 @@ fn resolve(channel: RawChannel, length: f32) -> Result<AnimationChannel, Problem
 /// `post`s, as the sampler draws it; else a straight line.
 fn segment(raw: &[Raw], index: usize, time: f32, alpha: f32) -> Result<[f32; 3], Problem> {
     let keyframe = &raw[index];
-    let post = |at: usize| evaluate(&raw[at].post, time);
-    let from = post(index - 1)?;
     if keyframe.curve.is_none() && keyframe.interpolation == Interpolation::CatmullRom {
+        let post = |at: usize| evaluate(&raw[at].post, time);
+        let from = post(index - 1)?;
         let before = post(index.saturating_sub(2))?;
         let to = post(index)?;
         let after = post((index + 1).min(raw.len() - 1))?;
@@ -577,11 +618,21 @@ fn segment(raw: &[Raw], index: usize, time: f32, alpha: f32) -> Result<[f32; 3],
             catmullrom(alpha, before[i], from[i], to[i], after[i])
         }));
     }
-    let to = evaluate(&keyframe.pre, time)?;
     let eased = keyframe
         .curve
-        .map_or(alpha, |curve| curve.ease(f64::from(alpha)) as f32);
-    Ok(std::array::from_fn(|i| from[i] + (to[i] - from[i]) * eased))
+        .map_or(f64::from(alpha), |curve| curve.ease(f64::from(alpha)));
+    between(raw, index, time, eased)
+}
+
+/// The value, in the file's frame, `time` seconds into the animation and `fraction` of the way
+/// from the previous keyframe's `post` to `raw[index]`'s `pre` (`index` from 1).
+fn between(raw: &[Raw], index: usize, time: f32, fraction: f64) -> Result<[f32; 3], Problem> {
+    let from = evaluate(&raw[index - 1].post, time)?;
+    let to = evaluate(&raw[index].pre, time)?;
+    let fraction = fraction as f32;
+    Ok(std::array::from_fn(|i| {
+        from[i] + (to[i] - from[i]) * fraction
+    }))
 }
 
 /// `Mth.catmullrom`, as the sampler draws a Catmull-Rom segment.
@@ -679,14 +730,20 @@ fn keyframe(kind: Channel, time: f32, json: &Value) -> Result<Raw, Problem> {
         None => None,
         Some(easing) => {
             // An easing decides its segment, whatever the `lerp_mode`.
-            interpolation = Interpolation::Linear;
+            step = false;
             match easing_of(easing, map.get("easingArgs"))? {
-                Easing::Linear => None,
-                Easing::Step => {
-                    step = true;
+                Easing::Linear => {
+                    interpolation = Interpolation::Linear;
                     None
                 }
-                Easing::Curve(curve) => Some(curve),
+                Easing::CatmullRom => {
+                    interpolation = Interpolation::CatmullRom;
+                    None
+                }
+                Easing::Curve(curve) => {
+                    interpolation = Interpolation::Linear;
+                    Some(curve)
+                }
             }
         }
     };
@@ -702,12 +759,16 @@ fn keyframe(kind: Channel, time: f32, json: &Value) -> Result<Raw, Problem> {
 
 /// A keyframe's `easing`, as the module's "Easing" names them.
 enum Easing {
+    /// `linear` or `none`.
     Linear,
-    Step,
+    /// `catmullrom`.
+    CatmullRom,
+    /// `step` or one of the `easeIn`, `easeOut` and `easeInOut` curves.
     Curve(Curve),
 }
 
-/// `easeIn`, `easeOut` or `easeInOut` of a shape, with the shape's argument.
+/// `easeIn`, `easeOut` or `easeInOut` of a shape, with the shape's argument (`easingArgs[0]`).
+/// The `step` easing is `easeIn` of `Shape::Step`.
 #[derive(Clone, Copy)]
 struct Curve {
     shape: Shape,
@@ -734,6 +795,8 @@ enum Shape {
     Back,
     Elastic,
     Bounce,
+    /// GeckoLib's `step` easing: its argument, at least 2, is how many steps.
+    Step,
 }
 
 impl Shape {
@@ -753,7 +816,7 @@ impl Shape {
         })
     }
 
-    /// Its `easeIn` at `t`, as the module's "Easing" gives it.
+    /// Its `easeIn` at `t`, as the module's "Easing" gives it after GeckoLib's `EasingType`.
     fn ease_in(self, t: f64, argument: Option<f64>) -> f64 {
         use std::f64::consts::{FRAC_PI_2, PI};
         match self {
@@ -762,24 +825,36 @@ impl Shape {
             Self::Cubic => t.powi(3),
             Self::Quart => t.powi(4),
             Self::Quint => t.powi(5),
-            Self::Expo if t <= 0.0 => 0.0,
-            Self::Expo => (10.0 * t - 10.0).exp2(),
+            Self::Expo => (10.0 * (t - 1.0)).exp2(),
             Self::Circ => 1.0 - (1.0 - t * t).max(0.0).sqrt(),
             Self::Back => {
-                let overshoot = argument.unwrap_or(1.70158);
+                let overshoot = argument.map_or(BACK_OVERSHOOT, |n| n * BACK_OVERSHOOT);
                 t * t * ((overshoot + 1.0) * t - overshoot)
             }
             Self::Elastic => {
                 let bounciness = argument.unwrap_or(1.0);
                 1.0 - (t * FRAC_PI_2).cos().powi(3) * (t * bounciness * PI).cos()
             }
-            Self::Bounce => bounce(t),
+            Self::Bounce => bounce(t, argument.unwrap_or(0.5)),
+            Self::Step => {
+                let steps = step_count(argument) as f64;
+                ((t * steps).floor().min(steps - 1.0) / steps).max(0.0)
+            }
         }
     }
 }
 
+/// The `back` easing's overshoot without an argument, and its unit with one.
+const BACK_OVERSHOOT: f64 = 1.70158;
+
+/// How many steps a `step` easing has: its argument cut to a whole number, else 2.
+fn step_count(argument: Option<f64>) -> usize {
+    argument.map_or(2, |steps| steps as usize)
+}
+
 impl Curve {
-    /// How far along its segment the value is at `t` of the segment's time, 0 at 0 and 1 at 1.
+    /// How far along its segment the value is at `t` of the segment's time, 0 at 0; the segment
+    /// ends at its keyframe's value whatever it gives at 1.
     fn ease(self, t: f64) -> f64 {
         let ease_in = |t: f64| self.shape.ease_in(t, self.argument);
         match self.mode {
@@ -789,20 +864,27 @@ impl Curve {
             Mode::InOut => 1.0 - ease_in((1.0 - t) * 2.0) / 2.0,
         }
     }
+
+    /// Into how many pieces of equal time its segment falls: a `step` easing's steps, else 1.
+    fn pieces(self) -> usize {
+        match self.shape {
+            Shape::Step => step_count(self.argument),
+            _ => 1,
+        }
+    }
 }
 
-/// React Native's `Easing.bounce`.
-fn bounce(t: f64) -> f64 {
-    let (from, base) = if t < 1.0 / 2.75 {
-        (0.0, 0.0)
-    } else if t < 2.0 / 2.75 {
-        (1.5 / 2.75, 0.75)
-    } else if t < 2.5 / 2.75 {
-        (2.25 / 2.75, 0.9375)
-    } else {
-        (2.625 / 2.75, 0.984375)
-    };
-    7.5625 * (t - from) * (t - from) + base
+/// GeckoLib's adjustable bounce, `n` its bounciness: the least of four parabolas. GeckoLib writes
+/// their fractions as `float` constants, widened to `double`, and so does this.
+fn bounce(t: f64, n: f64) -> f64 {
+    let eleventh = |numerator: f32| f64::from(numerator / 11.0);
+    let parabolas = [
+        f64::from(121.0_f32 / 16.0) * t * t,
+        f64::from(121.0_f32 / 4.0) * n * (t - eleventh(6.0)).powi(2) + 1.0 - n,
+        121.0 * n * n * (t - eleventh(9.0)).powi(2) + 1.0 - n * n,
+        484.0 * n * n * n * (t - eleventh(10.5)).powi(2) + 1.0 - n * n * n,
+    ];
+    parabolas.into_iter().fold(f64::INFINITY, f64::min)
 }
 
 /// A keyframe's `easing`, named in any case, with its `easingArgs`.
@@ -811,21 +893,19 @@ fn easing_of(json: &Value, arguments: Option<&Value>) -> Result<Easing, Problem>
         return Err(reason(format!("easing is {}, not a string", kind_of(json))));
     };
     let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        "linear" => return Ok(Easing::Linear),
-        "step" => return Ok(Easing::Step),
-        _ => {}
-    }
     let modes = [
         ("easeinout", Mode::InOut),
         ("easein", Mode::In),
         ("easeout", Mode::Out),
     ];
-    let Some((mode, shape)) = modes
-        .into_iter()
-        .find_map(|(prefix, mode)| Some((mode, Shape::named(lower.strip_prefix(prefix)?)?)))
-    else {
-        return Err(reason(format!("unknown easing {name:?}")));
+    let (mode, shape) = match lower.as_str() {
+        "linear" | "none" => return Ok(Easing::Linear),
+        "catmullrom" => return Ok(Easing::CatmullRom),
+        "step" => (Mode::In, Shape::Step),
+        _ => modes
+            .into_iter()
+            .find_map(|(prefix, mode)| Some((mode, Shape::named(lower.strip_prefix(prefix)?)?)))
+            .ok_or_else(|| reason(format!("unknown easing {name:?}")))?,
     };
     let argument = match arguments {
         None | Some(Value::Null) => None,
@@ -841,6 +921,13 @@ fn easing_of(json: &Value, arguments: Option<&Value>) -> Result<Easing, Problem>
             )));
         }
     };
+    if let (Shape::Step, Some(steps)) = (shape, argument)
+        && steps < 2.0
+    {
+        return Err(reason(format!(
+            "the step easing needs at least 2 steps, not {steps}"
+        )));
+    }
     Ok(Easing::Curve(Curve {
         shape,
         mode,
