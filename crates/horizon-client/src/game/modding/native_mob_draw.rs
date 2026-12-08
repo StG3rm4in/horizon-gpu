@@ -14,11 +14,12 @@ use super::{Game, native_block_entity_draw::BlockEntityDraw};
 use glam::{DVec3, Mat4};
 use horizon_client::{
     block_entity_render::diffuse_lights,
-    fast_hash::FxHashSet,
+    fast_hash::{FxHashMap, FxHashSet},
+    join_seq::ListStamp,
     mesher::Vertex,
-    mobs::{Mob, Species, anim, render, villager},
+    mobs::{Mob, Species, SwimAnimation, anim, render, villager},
 };
-use mod_api::{EntityRenderState, HiddenParts, HookId, PosedParts};
+use mod_api::{EntityRenderState, HiddenParts, HookId, PosedParts, SwimPose};
 use std::cell::RefCell;
 
 /// What the frame's entity pass decided about the mods' render hooks: whether any mod listens to
@@ -32,6 +33,39 @@ struct EntityFrame {
 thread_local! {
     /// The frame being drawn on this thread.
     static FRAME: RefCell<EntityFrame> = RefCell::default();
+    /// The level's mobs by network id, for `mob_swim_pose`.
+    static LIVE_SLOTS: RefCell<LiveSlots> = RefCell::default();
+}
+
+/// Where each live mob of a list is by network id, for the render hooks' `mob_swim_pose` asked
+/// for every drawn mob: built on the first call after the list last changed (its stamp), so a
+/// frame costs one pass over the list, not one per mob asked.
+#[derive(Default)]
+struct LiveSlots {
+    stamp: Option<ListStamp>,
+    slots: FxHashMap<u32, usize>,
+}
+
+/// The slot in `items` (a list whose stamp is `stamp`) of the first entry `live_id` names `id`,
+/// as `items.iter().position(|m| live_id(m) == Some(id))`: `live_id` is an entry's network id,
+/// none for a removed one.
+fn live_slot<T>(
+    cache: &mut LiveSlots,
+    stamp: ListStamp,
+    items: &[T],
+    live_id: impl Fn(&T) -> Option<u32>,
+    id: u32,
+) -> Option<usize> {
+    if cache.stamp != Some(stamp) {
+        cache.slots.clear();
+        for (i, item) in items.iter().enumerate() {
+            if let Some(live) = live_id(item) {
+                cache.slots.entry(live).or_insert(i);
+            }
+        }
+        cache.stamp = Some(stamp);
+    }
+    cache.slots.get(&id).copied()
 }
 
 /// Starts a frame's entity pass: asks once whether any mod listens to the render hook pair, and
@@ -57,6 +91,21 @@ fn render_id(mob_id: u32, local: bool, own_id: i32) -> u32 {
     match local {
         true => u32::try_from(own_id).unwrap_or(mob_id),
         false => mob_id,
+    }
+}
+
+/// What `mob_swim_pose` answers for a mob whose swim animation is `swim`, at partial tick
+/// `partial` (`LivingEntity.getSwimAmount`), held to 0 to 1: a mod's NaN counts as 0.
+fn swim_pose(swim: &SwimAnimation, partial: f32) -> SwimPose {
+    let partial = if partial.is_nan() {
+        0.0
+    } else {
+        partial.clamp(0.0, 1.0)
+    };
+    SwimPose {
+        swim_amount: swim.amount(partial),
+        in_water: swim.in_water,
+        visually_swimming: swim.visually,
     }
 }
 
@@ -154,6 +203,32 @@ impl Game<'_> {
     /// The mobs of the level a pre hook didn't cancel this frame.
     pub(in crate::game) fn drawn_mobs(&self) -> impl Iterator<Item = &Mob> {
         self.mobs.iter().filter(|m| !self.render_canceled(m.id))
+    }
+    /// How far the mob or player the render hooks tell as `entity` lies in the swimming pose at
+    /// `partial`: this window's own player by the id its frame is told ([`render_id`]), read from
+    /// the model it is drawn from while that model belongs to the live local body, any other by
+    /// its mob's id. None for an id with no mob, and outside the world phase (client setup, a
+    /// resource reload), where no level is drawn.
+    pub(in crate::game) fn mob_swim_pose(&self, entity: u32, partial: f32) -> Option<SwimPose> {
+        let world = mod_api::__private::LoadAccess::WorldOnly;
+        if !mod_api::__private::access_allowed("mob_swim_pose", world) {
+            return None;
+        }
+        let own = self.own_entity_id();
+        let mob = if self.player.is_some() && render_id(0, true, own) == entity {
+            // Not an earlier body's model, nor one a new login hasn't ticked yet.
+            self.player_model
+                .as_ref()
+                .filter(|_| self.player_model_owner == Some(own))
+        } else {
+            let slot = LIVE_SLOTS.with_borrow_mut(|cache| {
+                let live = |m: &Mob| (!m.removed).then_some(m.id);
+                live_slot(cache, self.mobs.stamp(), &self.mobs, live, entity)
+            });
+            slot.and_then(|i| self.mobs.get(i))
+                .filter(|m| m.id == entity && !m.removed)
+        };
+        Some(swim_pose(&mob?.extra.swim, partial))
     }
     /// The mods' pre hooks for `mob`, before any of its model is drawn, lit by `light` (packed as
     /// the entity pass packs it): `render_player_pre` for a player (`who`: its name, and whether
@@ -361,5 +436,53 @@ mod tests {
         let at = DVec3::new(3.0, -1.5, 0.25);
         let pose = mob_pose(at, 37.0);
         assert!(close(pose.transform_point3(Vec3::ZERO), at.as_vec3()));
+    }
+
+    #[test]
+    fn the_swim_pose_is_the_models_mid_turn() {
+        // Three ticks into the swimming pose in water: 0.18 last tick, 0.27 now (0.09 a tick).
+        let mut swim = SwimAnimation::default();
+        for _ in 0..3 {
+            swim.tick(true, true);
+        }
+        let pose = swim_pose(&swim, 0.5);
+        assert!((pose.swim_amount - 0.225).abs() < 1e-6, "{pose:?}");
+        assert!(pose.in_water && pose.visually_swimming, "{pose:?}");
+        // A partial tick past the frame's span is held to it; a NaN reads the last tick.
+        assert!((swim_pose(&swim, 7.0).swim_amount - 0.27).abs() < 1e-6);
+        assert!((swim_pose(&swim, f32::NAN).swim_amount - 0.18).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_mob_with_no_swim_state_stands_upright() {
+        let standing = SwimPose {
+            swim_amount: 0.0,
+            in_water: false,
+            visually_swimming: false,
+        };
+        assert_eq!(swim_pose(&SwimAnimation::default(), 0.5), standing);
+    }
+
+    #[test]
+    fn the_slot_index_answers_as_a_scan_of_the_list_it_was_built_for() {
+        // A list's stamp before and after a write: two lists' stamps differ as those do.
+        let written = || horizon_client::join_seq::JoinList::<Mob>::default().stamp();
+        let (before, after) = (written(), written());
+        // (network id, live): a removed mob keeps its id but is no longer found.
+        let live = |&(id, alive): &(u32, bool)| alive.then_some(id);
+        let scan =
+            |items: &[(u32, bool)], id: u32| items.iter().position(|&(m, alive)| alive && m == id);
+        let mut cache = LiveSlots::default();
+        let first = [(7, true), (3, false), (3, true), (9, true)];
+        for id in 0..12 {
+            let found = live_slot(&mut cache, before, &first, live, id);
+            assert_eq!(found, scan(&first, id), "id {id}");
+        }
+        // The list changed: the index follows it rather than answering from the old one.
+        let second = [(9, true), (7, false), (12, true)];
+        for id in 0..14 {
+            let found = live_slot(&mut cache, after, &second, live, id);
+            assert_eq!(found, scan(&second, id), "id {id}");
+        }
     }
 }

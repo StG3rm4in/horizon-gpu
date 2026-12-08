@@ -3,10 +3,14 @@
 //! canceled pre hook skips the entity's model, its layers, its post hooks and the frame's later
 //! passes; a culled entity is asked neither; the hooks run in the draw queue's order.
 use super::Game;
-use horizon_client::{mesher::Vertex, mobs::Mob};
+use horizon_client::{
+    mesher::Vertex,
+    mobs::{Mob, SwimAnimation},
+};
+use mod_api::__private::{ModPhase, PhaseOwner};
 use mod_api::{
     BlockEntityDrawContext, Hooks, RenderLivingPostEvent, RenderLivingPreEvent,
-    RenderPlayerPostEvent, RenderPlayerPreEvent,
+    RenderPlayerPostEvent, RenderPlayerPreEvent, SwimPose,
 };
 use std::sync::{Arc, Mutex};
 
@@ -281,5 +285,121 @@ fn a_spectator_draws_no_layers_but_gets_its_post_hooks() {
         game.mobs.push(mannequin);
         mob_frame(game);
         assert_eq!(events(&heard), ["living_pre 94", "living_post 94"]);
+    });
+}
+
+/// Runs `check` on a client game with `mods`, in the world phase and with no mobs.
+fn in_world(mods: mod_api::Mods, check: impl FnOnce(&mut Game<'_>)) {
+    mod_platform::testing::with_mods(mods, || {
+        super::native_entity_refs::tests::with_client_game(|game| {
+            game.mod_phase = PhaseOwner::new(ModPhase::World);
+            game.mobs.clear();
+            check(game);
+        });
+    });
+}
+
+/// This window's player as a live body with entity id `id`, its model not ticked for it yet.
+fn log_in(game: &mut Game<'_>, id: i32) {
+    let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+    let mut player = horizon_client::motion::PlayerMotion::new(game.motion, at).unwrap();
+    player.entity_id = id;
+    game.player = Some(player);
+    if let Some(remote) = game.remote.as_mut() {
+        remote.entity_id = id;
+    }
+}
+
+/// Half way down into the crawl on land: 0.375 at partial tick 0.5.
+const CRAWLING: SwimAnimation = SwimAnimation {
+    old: 0.25,
+    amount: 0.5,
+    visually: true,
+    in_water: false,
+};
+
+/// `mob_swim_pose` finds each body by the id its render hooks are told: a mob by its own, this
+/// window's player by its own entity id (drawn from a model with id 0), nothing for another id.
+#[test]
+#[ignore = "daily"]
+fn the_swim_pose_is_read_by_the_id_the_hooks_tell() {
+    in_world(Vec::new().into(), |game| {
+        // A zombie three ticks into the swimming pose in water: 0.18 last tick, 0.27 now.
+        let mut zombie = mob(game, "minecraft:zombie", 91, 0.0);
+        for _ in 0..3 {
+            zombie.extra.swim.tick(true, true);
+        }
+        game.mobs.push(zombie);
+        let pose = game.mob_swim_pose(91, 0.5).unwrap();
+        assert!((pose.swim_amount - 0.225).abs() < 1e-6, "{pose:?}");
+        assert!(pose.in_water && pose.visually_swimming, "{pose:?}");
+        log_in(game, 4321);
+        game.tick_player_model();
+        game.player_model.as_mut().unwrap().extra.swim = CRAWLING;
+        let crawling = SwimPose {
+            swim_amount: 0.375,
+            in_water: false,
+            visually_swimming: true,
+        };
+        assert_eq!(game.mob_swim_pose(4321, 0.5), Some(crawling));
+        assert_eq!(game.mob_swim_pose(92, 0.5), None);
+    });
+}
+
+/// The model of a local body that is gone answers nothing: not after a disconnect (by the id 0
+/// a frame is then told, or the old id), nor for the next login's id before its model is ticked.
+#[test]
+#[ignore = "daily"]
+fn a_removed_local_body_has_no_swim_pose() {
+    in_world(Vec::new().into(), |game| {
+        log_in(game, 4321);
+        game.tick_player_model();
+        game.player_model.as_mut().unwrap().extra.swim = CRAWLING;
+        assert!(game.mob_swim_pose(4321, 0.5).is_some());
+        // Disconnected: the model stays until the next tick, with no body behind it.
+        game.player = None;
+        assert!(game.player_model.is_some());
+        assert_eq!(game.mob_swim_pose(0, 0.5), None);
+        assert_eq!(game.mob_swim_pose(4321, 0.5), None);
+        // The next login's body, before its first tick, and after it.
+        log_in(game, 5000);
+        assert_eq!(game.mob_swim_pose(5000, 0.5), None);
+        game.tick_player_model();
+        assert!(game.mob_swim_pose(5000, 0.5).is_some());
+    });
+}
+
+/// A mod asking `mob_swim_pose` from `client_resources_reloaded` (F3+T), what it heard.
+struct ReloadProbe(Arc<Mutex<Vec<Option<SwimPose>>>>);
+
+#[mod_api::__subscriptions]
+impl Hooks for ReloadProbe {
+    fn client_resources_reloaded(
+        &self,
+        host: &mut dyn mod_api::ClientHost,
+        _: &mut mod_api::ClientResourcesReloadedEvent,
+    ) {
+        self.0.lock().unwrap().push(host.mob_swim_pose(91, 1.0));
+    }
+}
+
+/// Outside the world phase (a reload, here) the swim pose answers None instead of refusing.
+#[test]
+#[ignore = "daily"]
+fn a_reload_reads_no_swim_pose() {
+    let heard: Arc<Mutex<Vec<Option<SwimPose>>>> = Arc::default();
+    let mods = vec![mod_api::ModEntry::new(
+        "swim_reload",
+        Box::new(ReloadProbe(heard.clone())),
+    )]
+    .into();
+    in_world(mods, |game| {
+        game.mobs.push(mob(game, "minecraft:zombie", 91, 0.0));
+        assert!(
+            game.mob_swim_pose(91, 1.0).is_some(),
+            "the world phase reads it"
+        );
+        game.native_client_resources_reloaded();
+        assert_eq!(*heard.lock().unwrap(), [None]);
     });
 }

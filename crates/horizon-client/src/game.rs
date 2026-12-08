@@ -2060,6 +2060,9 @@ struct Game<'a> {
     fangs: fangs::FangState,
     /// The local player as a model (third person, the inventory).
     player_model: Option<Mob>,
+    /// The own entity id `player_model` was last ticked for (`tick_player_model`): a mod's
+    /// `mob_swim_pose` reads the model only while it belongs to the live local body.
+    player_model_owner: Option<i32>,
     block_entity_tick_key: Option<block_entity_tick_items::Key>,
     block_entity_tick_items: Option<Box<block_entity_tick_items::Scope>>,
     wasm_dispatch_failures: std::rc::Rc<std::cell::Cell<u64>>,
@@ -11438,6 +11441,7 @@ impl<'a> Game<'a> {
             requested_camera_type: Default::default(),
             fangs: Default::default(),
             player_model: None,
+            player_model_owner: None,
         };
         game.reset_entity_residency();
         Ok(game)

@@ -238,6 +238,19 @@ Canceling only `render_living_pre` of a player still asks its `render_player_pos
 frame culls gets neither hook. The game asks once a frame whether any mod listens to the four, and
 with none builds nothing for them.
 
+`draw` starts upright, so a mod laying pieces on a swimming or crawling body reads
+`host.mob_swim_pose(entity.id, entity.partial)`: a `SwimPose` with `swim_amount` (0 upright to 1
+lying, eased over about half a second), `in_water` and `visually_swimming`, for every mob and player
+drawn, this window's own included (None outside the world phase). How the model lies is its
+renderer's:
+
+- A player (`AvatarRenderer.setupRotations`) turns about x at the feet by `swim_amount` of -90
+  degrees (less the head's pitch in water), then, while `visually_swimming`, moves by (0, -1, 0.3)
+  in that turned frame.
+- A drowned (`DrownedRenderer.setupRotations`) tips about x through the middle of its box by
+  `swim_amount` of -10 degrees less the head's pitch, and does not move.
+- Other mobs answer a `swim_amount` of 0.
+
 ## A player's or humanoid's parts
 
 `render_living_post` and `render_player_post` get a humanoid's parts as vanilla posed them this frame (`parts`,

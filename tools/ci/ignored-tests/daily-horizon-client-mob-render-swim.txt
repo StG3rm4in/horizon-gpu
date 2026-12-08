@@ -1,0 +1,5 @@
+# The swim pose read by a render hook's id (native_render_pair_tests.rs): #[ignore = "daily"] in its source, run once
+# a day in the daily run, where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted.
+horizon-client game::native_render_pair_tests::a_reload_reads_no_swim_pose lib daily resources
+horizon-client game::native_render_pair_tests::a_removed_local_body_has_no_swim_pose lib daily resources
+horizon-client game::native_render_pair_tests::the_swim_pose_is_read_by_the_id_the_hooks_tell lib daily resources

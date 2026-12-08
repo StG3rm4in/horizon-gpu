@@ -1073,7 +1073,9 @@ more of it draws this frame: model, layers, name tag, shadow, flames, leash, out
 - `entity` (`MobRender`) is the frame's `LivingEntityRenderState`: the id, kind, custom name and `baby`, the partial tick,
   `age` (ticks lived plus the partial tick), `body_yaw`, `head_yaw` (from the body) and `pitch` in degrees, the walk cycle
   (`walk_position`, `walk_speed`: a vanilla quadruped's legs swing `cos(walk_position * 0.6662) * 1.4 * walk_speed` radians), `hurt_time`,
-  `death_time` and `on_ground`.
+  `death_time` and `on_ground`. How far it lies in the swimming or crawling pose is `host.mob_swim_pose(entity.id,
+  entity.partial)` (`SwimPose`: `getSwimAmount`, `isInWater`, `isVisuallySwimming`), kept out of `MobRender` so the hooks'
+  wire layout stays the one wasm mods were built against.
 - `draw` is a block entity's frame (`block_entity_submit`): draw with `native_draw_cube`, `native_draw_quad`,
   `native_draw_block` and `native_draw_item` under its pose stack, which starts at the mob's feet turned with its body: +z
   is the way it faces, +x its left, +y up, in blocks. Turn a head or swing a leg with `rotate_about` and a pivot. It holds

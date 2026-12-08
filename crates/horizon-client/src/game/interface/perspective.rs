@@ -505,6 +505,7 @@ impl Game<'_> {
         );
         let Some(p) = self.player.as_ref() else {
             self.player_model = None;
+            self.player_model_owner = None;
             return;
         };
         if self.player_model.is_none() {
@@ -568,9 +569,12 @@ impl Game<'_> {
         let bed = self.sleeping.map_or(0, |head| self.bed_facing(head));
         let spectator = self.spectator();
         let ridden = self.ridden_body();
+        let owner = self.own_entity_id();
         let Some(m) = self.player_model.as_mut() else {
             return;
         };
+        // The body this model now shows, for `mob_swim_pose`.
+        self.player_model_owner = Some(owner);
         m.extra.ints[1] = bed;
         m.extra.model_scale = scale;
         m.set_nameplate(nameplate);

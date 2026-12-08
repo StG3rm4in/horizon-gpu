@@ -117,4 +117,18 @@ pub trait ClientRenderClientHost {
     /// sprite): ask `native_block_sprites` again then. API 380.
     #[access(PublishedResources)]
     fn block_sprites_version(&self) -> u64;
+    /// Side: client.
+    /// How far mob or player `entity` lies in the swimming or crawling pose at partial tick
+    /// `partial`: its `getSwimAmount(partial)`, `isInWater` and `isVisuallySwimming`, as this
+    /// client draws it (a player's model as `AvatarRenderer.setupRotations` lays it down, a
+    /// drowned's as `DrownedRenderer` tips it). Pass a render hook's [`MobRender`] `id` and
+    /// `partial`: this window's own player, drawn in third person, answers by its own entity id.
+    /// A partial tick outside 0 to 1 is held to that span. A mob the game eases no swim for
+    /// answers 0, false, false. None for an id this client has no mob or player of, and outside
+    /// the world phase (`client_setup`, `client_resources_reloaded`), where no level is drawn.
+    // Not WorldOnly: a call from setup or a reload reaches the game, which answers None there,
+    // on native and wasm alike; `default_on_unavailable` answers None in the other phases.
+    #[access(PublishedResources)]
+    #[default_on_unavailable]
+    fn mob_swim_pose(&self, entity: u32, partial: f32) -> Option<SwimPose>;
 }

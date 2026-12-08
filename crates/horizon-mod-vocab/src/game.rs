@@ -412,7 +412,8 @@ pub struct MapDecoration {
 // no wire: borrowed call-scoped view; transport uses owned snapshots rather than serializing references.
 /// One mob's frame, as `EntityRenderer.extractRenderState` fills a
 /// `LivingEntityRenderState`: what a model reads to pose and animate itself.
-/// Angles are in degrees, interpolated to the frame's partial tick.
+/// Angles are in degrees, interpolated to the frame's partial tick. How far it
+/// lies in the swimming or crawling pose is `mob_swim_pose(id, partial)` ([`SwimPose`]).
 // Native mods read it; nothing in Horizon does.
 #[derive(Clone, Debug)]
 // exhaustive: the game builds it with a literal; mods only read it
@@ -457,6 +458,25 @@ pub struct PlayerRender<'a> {
     pub name: &'a str,
     /// Whether it is the player of this window, drawn in third person.
     pub local: bool,
+}
+/// How far a drawn mob or player lies in the swimming pose (the crawl on land too) at a frame's
+/// partial tick: what `mob_swim_pose` answers for a [`MobRender`]. How the model lies is its
+/// renderer's: a player's turns about x at the feet by `swim_amount` of -90 degrees (less the
+/// head's pitch in water), then, while `visually_swimming`, moves by (0, -1, 0.3) in that turned
+/// frame (`AvatarRenderer.setupRotations`); a drowned's tips about x through the middle of its
+/// box by `swim_amount` of -10 degrees less the head's pitch (`DrownedRenderer`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+// exhaustive: the game builds it with a literal; mods only read it
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct SwimPose {
+    /// `LivingEntity.getSwimAmount(partialTick)`: 0 upright to 1 lying, eased by 0.09 a tick
+    /// either way.
+    pub swim_amount: f32,
+    /// `Entity.isInWater` as this client last saw it.
+    pub in_water: bool,
+    /// `Entity.isVisuallySwimming`: in the swimming or crawling pose (or still in the gliding
+    /// pose after a glide ended).
+    pub visually_swimming: bool,
 }
 // no wire: borrowed call-scoped view; transport uses owned snapshots rather than serializing references.
 /// One face of a `native_draw_cube` box: its sprite (`mymod:entity/cog`,
