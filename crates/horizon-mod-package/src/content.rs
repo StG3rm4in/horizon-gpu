@@ -978,7 +978,7 @@ pub struct Content {
 pub enum FileReader<'a> {
     Dir(&'a Path),
     #[cfg(not(target_arch = "wasm32"))]
-    Zip(Box<zip::ZipArchive<std::fs::File>>),
+    Zip(Box<zip::ZipArchive<std::io::BufReader<std::fs::File>>>),
 }
 impl FileReader<'_> {
     /// One content file's bytes.
@@ -1970,10 +1970,12 @@ fn reader_of(source: &Source) -> Result<FileReader<'_>, String> {
     })
 }
 
+/// Buffered: a native `.hmod` holds tens of thousands of small entries, and the central
+/// directory is parsed with many short reads.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, String> {
+fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::io::BufReader<std::fs::File>>, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    zip::ZipArchive::new(file).map_err(|e| e.to_string())
+    zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())
 }
 
 pub(crate) struct LooseFile {

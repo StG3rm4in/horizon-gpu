@@ -10,7 +10,8 @@ hook factories do not supply identity.
 
 | Rule | Behaviour |
 | --- | --- |
-| Package location | The game reads each compiled mod's package from `<executable directory>/horizon-native-mods/<id>/`, not the working directory or a build record. |
+| Package location | The game reads each compiled mod's package from `<executable directory>/horizon-native-mods/<id>/` or from the same package zipped as `<executable directory>/horizon-native-mods/<id>.hmod`, not the working directory or a build record. Both read alike: manifest, sources, assets and data. If both `<id>/` and `<id>.hmod` exist, startup refuses the mod (`both … exist; remove one`) rather than pick one, so a stale copy left by an update cannot load. Here `.hmod` means an already-compiled package beside the executable, unlike a `.hmod` in the game folder's `horizon-native-mods/`, which is a mod still to be built. |
+| Validation cache | A package's executable-header checks are remembered in `.horizon-cache/package-headers/`: per folder by every file's size and modification time, per `.hmod` by its size, modification time and central directory (each entry's name, sizes, CRC-32 and mode). An unchanged package skips the per-entry header reads on the next launch; any change checks it again. |
 | Identity | The package's id, version and side must match the embedded inventory. |
 | Startup validation | Before installing hooks or starting a world, the game refuses missing, unreadable, content-only or identity-mismatched packages. The error begins `Compiled native mods cannot be loaded:` and lists the affected mods and paths. Restore the packages exported with that executable or rebuild it. |
 | Content-only mods | These use the working directory, player toggles and explicit `--dev-mod` paths. A content package cannot shadow a compiled mod's id. |

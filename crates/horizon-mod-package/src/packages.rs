@@ -17,8 +17,25 @@ pub struct AdjacentManifest {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ReadError {
-    Package { path: PathBuf, reason: String },
-    NotNative { path: PathBuf, id: String },
+    Package {
+        path: PathBuf,
+        reason: String,
+    },
+    NotNative {
+        path: PathBuf,
+        id: String,
+    },
+    /// Neither `<id>/` nor `<id>.hmod` exists.
+    Missing {
+        folder: PathBuf,
+        archive: PathBuf,
+    },
+    /// Both `<id>/` and `<id>.hmod` exist: neither is chosen, so a stale copy left by an update
+    /// cannot silently replace the one shipped with the executable.
+    Ambiguous {
+        folder: PathBuf,
+        archive: PathBuf,
+    },
 }
 
 impl fmt::Display for ReadError {
@@ -26,12 +43,43 @@ impl fmt::Display for ReadError {
         match self {
             Self::Package { path, reason } => write!(f, "{}: {reason}", path.display()),
             Self::NotNative { path, id } => write!(f, "{}: {id} is not a code mod", path.display()),
+            Self::Missing { folder, archive } => write!(
+                f,
+                "no package at {} or {}",
+                folder.display(),
+                archive.display()
+            ),
+            Self::Ambiguous { folder, archive } => write!(
+                f,
+                "both {} and {} exist; remove one",
+                folder.display(),
+                archive.display()
+            ),
         }
     }
 }
 impl std::error::Error for ReadError {}
 
-/// Read data candidates beneath `executable`'s adjacent `horizon-native-mods/` directory.
+/// The package of `id` in the native package directory `root`: the folder `<id>/` or the
+/// archive `<id>.hmod`, which read alike. Both at once is refused ([`ReadError::Ambiguous`]),
+/// neither is [`ReadError::Missing`].
+pub fn locate_native(root: &Path, id: &str) -> Result<PathBuf, ReadError> {
+    let folder = root.join(id);
+    let archive = root.join(format!("{id}.{ARCHIVE}"));
+    let has_folder = std::fs::symlink_metadata(&folder).is_ok();
+    let has_archive = std::fs::symlink_metadata(&archive).is_ok();
+    match (has_folder, has_archive) {
+        (true, false) => Ok(folder),
+        (false, true) => Ok(archive),
+        (true, true) => Err(ReadError::Ambiguous { folder, archive }),
+        (false, false) => Err(ReadError::Missing { folder, archive }),
+    }
+}
+
+const ARCHIVE: &str = "hmod";
+
+/// Read data candidates beneath `executable`'s adjacent `horizon-native-mods/` directory:
+/// folders and `.hmod` archives, under [`locate_native`]'s rule for one ID in both forms.
 /// This does not read the build record or establish compiled membership or identity. An empty
 /// result is not proof of a vanilla program: the engine must validate its own embedded inventory.
 pub fn adjacent_manifests(executable: &Path) -> Result<Vec<AdjacentManifest>, ReadError> {
@@ -43,11 +91,25 @@ pub fn adjacent_manifests_with_receipts(
     executable: &Path,
     receipts: Option<&PayloadReceipts>,
 ) -> Result<Vec<AdjacentManifest>, ReadError> {
-    crate::find(&executable.with_file_name(NATIVE_DIR))
-        .into_iter()
-        .filter(|path| path.is_dir())
-        .map(|path| read_native_with_receipts(&path, receipts))
+    let found = crate::find(&executable.with_file_name(NATIVE_DIR));
+    found
+        .iter()
+        .filter(|path| path.is_dir() || is_archive(path))
+        .map(|path| {
+            let folder = path.with_extension("");
+            if is_archive(path) && found.contains(&folder) && folder.is_dir() {
+                return Err(ReadError::Ambiguous {
+                    folder,
+                    archive: path.clone(),
+                });
+            }
+            read_native_with_receipts(path, receipts)
+        })
         .collect()
+}
+
+fn is_archive(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == ARCHIVE) && path.is_file()
 }
 
 /// The same package boundary for a known canonical path. The caller owns compiled-identity checks.
@@ -156,5 +218,35 @@ mod tests {
         assert!(
             matches!(read_native(&dir), Err(ReadError::NotNative { path, id }) if path == dir && id == "broken")
         );
+    }
+
+    #[test]
+    fn archives_are_candidates_and_one_id_in_both_forms_is_refused() {
+        let home = Scratch::new();
+        let program = home.0.join("horizon-engine");
+        let folder = home.package("packed");
+        let archive = folder.with_extension("hmod");
+        fs::write(&archive, Package::pack_directory(&folder).unwrap()).unwrap();
+        home.package("loose");
+        assert!(matches!(
+            adjacent_manifests(&program),
+            Err(ReadError::Ambiguous { folder: f, archive: a }) if f == folder && a == archive
+        ));
+        let root = home.0.join(NATIVE_DIR);
+        let both = locate_native(&root, "packed");
+        assert!(matches!(both, Err(ReadError::Ambiguous { .. })));
+
+        fs::remove_dir_all(folder).unwrap();
+        let candidates = adjacent_manifests(&program).unwrap();
+        let ids: Vec<_> = candidates.iter().map(|p| &p.manifest.id).collect();
+        assert_eq!(ids, ["loose", "packed"]);
+        let paths: Vec<_> = candidates.iter().map(|p| p.path.clone()).collect();
+        assert_eq!(paths, [root.join("loose"), archive.clone()]);
+        assert_eq!(locate_native(&root, "packed").unwrap(), archive);
+        let absent = locate_native(&root, "absent");
+        assert!(matches!(absent, Err(ReadError::Missing { .. })));
+        // Not a package: a stray file beside them is not a candidate.
+        fs::write(root.join("notes.txt"), "x").unwrap();
+        assert_eq!(adjacent_manifests(&program).unwrap().len(), 2);
     }
 }

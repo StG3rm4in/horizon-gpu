@@ -83,22 +83,23 @@ fn granted_name(
     (caller == Some(id) && declares && !disabled).then(|| name.to_owned())
 }
 
-/// The manifests of the flat native packages beside `executable` (`horizon-native-mods/<id>/`), as the launcher
-/// builds them. A package that does not read is skipped: another mod's broken package must not refuse this one.
+/// The manifests of the flat native packages beside `executable` (`horizon-native-mods/<id>/`
+/// or `<id>.hmod`), as the launcher builds them. A package that does not read is skipped:
+/// another mod's broken package must not refuse this one.
 fn adjacent_manifests(executable: &Path) -> Vec<horizon_mod_package::Manifest> {
     std::fs::read_dir(executable.with_file_name(mod_list::NATIVE_DIR))
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| {
-            match horizon_mod_package::packages::read_native(&entry.path()) {
+        .filter_map(
+            |entry| match horizon_mod_package::packages::read_native(&entry.path()) {
                 Ok(package) => Some(package.manifest),
                 Err(why) => {
                     log::warn!("native package {}: not read: {why}", entry.path().display());
                     None
                 }
-            }
-        })
+            },
+        )
         .collect()
 }
 

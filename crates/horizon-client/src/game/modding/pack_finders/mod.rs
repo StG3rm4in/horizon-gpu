@@ -68,7 +68,13 @@ impl PackFinders for Registry {
             // second open would check and this exact one can list different entries.
             let zip = horizon_assets::zip::Zip::open_exact(package)
                 .map_err(|_| PackFinderError::MissingPackage)?;
-            let validated = horizon_mod_package::Package::read_stream(zip.reader())
+            // The receipt start-up wrote for this archive spares re-reading every entry's
+            // header; it covers the central directory read here, so a file written since
+            // does not match it.
+            let archive =
+                std::fs::metadata(package).map_err(|_| PackFinderError::MissingPackage)?;
+            let reader = zip.reader();
+            let validated = horizon_mod_package::Package::read_opened_cached(reader, &archive)
                 .map_err(|_| PackFinderError::MissingPackage)?;
             // A file put in the package's place must not front another mod's namespace.
             if validated.manifest.id != location.namespace() {

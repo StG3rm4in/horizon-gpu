@@ -42,6 +42,16 @@ impl PayloadReceipts {
             digest: inventory_digest(files, CHECK_VERSION)?,
         })
     }
+
+    /// The receipt of a `.hmod` archive, apart from a folder of the same ID: one may replace
+    /// the other, and each must prove its own checks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_archive(&self, id: &str, digest: ArchiveDigest) -> Option<Receipt> {
+        Some(Receipt {
+            path: self.directory.join(format!("{id}.hmod.sha256")),
+            digest: digest.finish()?,
+        })
+    }
 }
 
 fn inventory_digest(files: &[LooseFile], version: u32) -> Option<[u8; 32]> {
@@ -56,16 +66,55 @@ fn inventory_digest(files: &[LooseFile], version: u32) -> Option<[u8; 32]> {
         hash.update(name);
         hash.update(file.metadata.len().to_le_bytes());
         // Missing timestamps make the whole inventory ineligible for a receipt.
-        let modified = file.metadata.modified().ok()?;
-        let (before_epoch, duration) = match modified.duration_since(UNIX_EPOCH) {
-            Ok(duration) => (false, duration),
-            Err(error) => (true, error.duration()),
-        };
-        hash.update([u8::from(before_epoch)]);
-        hash.update(duration.as_secs().to_le_bytes());
-        hash.update(duration.subsec_nanos().to_le_bytes());
+        hash_modified(&mut hash, &file.metadata)?;
     }
     Some(hash.finalize().into())
+}
+
+fn hash_modified(hash: &mut Sha256, metadata: &fs::Metadata) -> Option<()> {
+    let modified = metadata.modified().ok()?;
+    let (before_epoch, duration) = match modified.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (false, duration),
+        Err(error) => (true, error.duration()),
+    };
+    hash.update([u8::from(before_epoch)]);
+    hash.update(duration.as_secs().to_le_bytes());
+    hash.update(duration.subsec_nanos().to_le_bytes());
+    Some(())
+}
+
+/// What a `.hmod` receipt covers: the archive file's size and modification time, then every
+/// central-directory entry in archive order (name, sizes, CRC-32 and mode). The directory is
+/// already in memory once the archive is open, so the key costs no entry read; any rewrite that
+/// changes an entry's bytes changes its CRC or size.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ArchiveDigest(Option<Sha256>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ArchiveDigest {
+    pub(crate) fn new(archive: &fs::Metadata) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(CHECK_VERSION.to_le_bytes());
+        hash.update(b"hmod");
+        hash.update(archive.len().to_le_bytes());
+        // As for folders: no timestamp, no receipt.
+        Self(hash_modified(&mut hash, archive).map(|()| hash))
+    }
+
+    pub(crate) fn entry(&mut self, name: &str, size: u64, compressed: u64, crc32: u32, mode: u32) {
+        if let Some(hash) = &mut self.0 {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(size.to_le_bytes());
+            hash.update(compressed.to_le_bytes());
+            hash.update(crc32.to_le_bytes());
+            hash.update(mode.to_le_bytes());
+        }
+    }
+
+    fn finish(self) -> Option<[u8; 32]> {
+        self.0.map(|hash| hash.finalize().into())
+    }
 }
 
 pub(crate) struct Receipt {

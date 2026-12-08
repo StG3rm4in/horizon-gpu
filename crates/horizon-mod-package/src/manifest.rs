@@ -950,7 +950,10 @@ impl Package {
             return Err("archive I/O is unavailable on wasm32".into());
             #[cfg(not(target_arch = "wasm32"))]
             {
-                return Self::read_stream(std::fs::File::open(path).map_err(|e| e.to_string())?);
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                // The opened file's, not the pathname's: the receipt describes these bytes.
+                let opened = file.metadata().map_err(|e| e.to_string())?;
+                return Self::read_opened(std::io::BufReader::new(file), &opened, receipts);
             }
         };
         match std::fs::File::open(path.join(crate::layouts::FILE)) {
@@ -987,9 +990,48 @@ impl Package {
         }
     }
 
+    /// [`read_stream`](Self::read_stream) for an archive whose file the caller opened, with
+    /// `archive` its metadata. A receipt in `receipts` for this exact archive (size, mtime and
+    /// central directory) skips re-reading every entry's header, as a folder's receipt does;
+    /// every other check still runs. `None` checks every header.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_opened<R: Read + std::io::Seek>(
+        reader: R,
+        archive: &std::fs::Metadata,
+        receipts: Option<&PayloadReceipts>,
+    ) -> Result<Self, String> {
+        let mut zip =
+            zip::ZipArchive::new(reader).map_err(|e| format!("not a readable zip archive: {e}"))?;
+        Self::read_zip_with(&mut zip, receipts.map(|store| (store, archive)))
+    }
+
+    /// [`read_opened`](Self::read_opened) with this process's receipt store
+    /// ([`PayloadReceipts::configure_process`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_opened_cached<R: Read + std::io::Seek>(
+        reader: R,
+        archive: &std::fs::Metadata,
+    ) -> Result<Self, String> {
+        Self::read_opened(reader, archive, PayloadReceipts::process())
+    }
+
     /// Read and validate an archive, including all selected source and resource entries.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_zip<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Self, String> {
+        Self::read_zip_with(zip, None)
+    }
+
+    /// With `receipt`, entry headers are checked after the manifest names the receipt, and only
+    /// when it does not match; without, each as its entry is read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_zip_with<R: Read + std::io::Seek>(
+        zip: &mut zip::ZipArchive<R>,
+        receipt: Option<(&PayloadReceipts, &std::fs::Metadata)>,
+    ) -> Result<Self, String> {
+        let mut digest =
+            receipt.map(|(_, archive)| crate::payload_receipts::ArchiveDigest::new(archive));
+        // Indexes into `entries` whose header check waits on the receipt.
+        let mut unchecked = Vec::new();
         let mut icon = None;
         let mut has_cargo = false;
         let mut has_source = false;
@@ -1003,6 +1045,15 @@ impl Package {
             let name = entry.name().map_err(|e| e.to_string())?.into_owned();
             let mode = entry.unix_mode().unwrap_or_default();
             entries.push((name.clone(), entry.size(), entry.is_dir()));
+            if let Some(digest) = &mut digest {
+                digest.entry(
+                    &name,
+                    entry.size(),
+                    entry.compressed_size(),
+                    entry.crc32(),
+                    mode,
+                );
+            }
             // Every entry, a content-only package's too: a reader that takes `\` for `/` (the
             // resource loader does) must see the same names the checks below saw.
             if let Some(why) = path_problem(name.strip_suffix('/').unwrap_or(&name)) {
@@ -1043,7 +1094,12 @@ impl Package {
                 uses = true;
                 continue;
             }
-            check_file(&name, mode, || Ok(&mut entry)).map_err(|e| e.to_string())?;
+            if digest.is_some() {
+                check_file_metadata(&name, mode).map_err(|e| e.to_string())?;
+                unchecked.push(i);
+            } else {
+                check_file(&name, mode, || Ok(&mut entry)).map_err(|e| e.to_string())?;
+            }
             if name == "icon.png" {
                 if icon.is_some() {
                     return Err("duplicate icon.png".into());
@@ -1062,15 +1118,39 @@ impl Package {
             }
         }
         let mut toml = String::new();
-        zip.by_name(MANIFEST)
-            .map_err(|e| format!("{MANIFEST}: {e}"))?
-            .take(MAX_MANIFEST + 1)
-            .read_to_string(&mut toml)
-            .map_err(|e| format!("{MANIFEST}: {e}"))?;
-        if toml.len() as u64 > MAX_MANIFEST {
-            return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+        let package = zip
+            .by_name(MANIFEST)
+            .map_err(|e| format!("{MANIFEST}: {e}"))
+            .and_then(|entry| {
+                entry
+                    .take(MAX_MANIFEST + 1)
+                    .read_to_string(&mut toml)
+                    .map_err(|e| format!("{MANIFEST}: {e}"))
+            })
+            .and_then(|_| {
+                if toml.len() as u64 > MAX_MANIFEST {
+                    return Err(format!("{MANIFEST}: over {} MiB", MAX_MANIFEST >> 20));
+                }
+                Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)
+            });
+        // Use the validated ID to locate the receipt. Report payload errors first, as on an
+        // uncached read.
+        let mut pending_receipt = None;
+        if let (Some((store, _)), Some(digest)) = (receipt, digest) {
+            let receipt = package
+                .as_ref()
+                .ok()
+                .and_then(|package| store.for_archive(&package.manifest.id, digest));
+            if !receipt.as_ref().is_some_and(|receipt| receipt.matches()) {
+                for i in unchecked {
+                    let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+                    check_file_header(&entries[i].0, || Ok(&mut entry))
+                        .map_err(|e| e.to_string())?;
+                }
+                pending_receipt = receipt;
+            }
         }
-        let mut package = Self::from_parts(&toml, icon, has_cargo, has_source, has_wasm)?;
+        let mut package = package?;
         if uses && package.manifest.native.is_none() && package.manifest.wasm.is_none() {
             return Err(format!("a content mod has no code, so no {USES_FILE}"));
         }
@@ -1137,6 +1217,9 @@ impl Package {
             {
                 return Err("content exceeds its entry or size limit".into());
             }
+        }
+        if let Some(receipt) = pending_receipt {
+            receipt.record();
         }
         Ok(package)
     }

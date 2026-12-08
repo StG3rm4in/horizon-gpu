@@ -24,13 +24,16 @@ impl Runtime {
         &self.packages
     }
 
+    /// Read each compiled mod's package beside `executable`: `horizon-native-mods/<id>/` or
+    /// `horizon-native-mods/<id>.hmod`, never both ([`packages::locate_native`]).
     pub fn load(executable: &Path, built: &'static [BuiltMod]) -> Result<Self, RuntimeError> {
         let root = executable.with_file_name(NATIVE_DIR);
         let mut packages = Vec::with_capacity(built.len());
         let mut refused = Vec::new();
         for expected in built {
-            let path = root.join(expected.id);
-            match packages::read_native(&path) {
+            match packages::locate_native(&root, expected.id)
+                .and_then(|path| packages::read_native(&path))
+            {
                 Ok(package) => {
                     let m = &package.manifest;
                     if m.id != expected.id
@@ -39,7 +42,7 @@ impl Runtime {
                     {
                         refused.push(PackageError::Identity {
                             expected: *expected,
-                            path,
+                            path: package.path,
                             found: Box::new(package.manifest),
                         });
                     } else {
@@ -175,6 +178,32 @@ mod tests {
         fn load(&self) -> Result<Runtime, RuntimeError> {
             Runtime::load(&self.0.join("horizon-engine"), BUILT)
         }
+        /// A native package with one texture, as a folder.
+        fn package_with_asset(&self, expected: BuiltMod) -> PathBuf {
+            let path = self.package(expected, true);
+            let asset = path.join(format!("assets/{}/textures/block/gear.png", expected.id));
+            std::fs::create_dir_all(asset.parent().unwrap()).unwrap();
+            std::fs::write(asset, format!("{} texture", expected.id)).unwrap();
+            path
+        }
+        /// `folder` packed by the engine's packer as `<id>.hmod` beside it.
+        fn pack(folder: &Path) -> PathBuf {
+            let archive = folder.with_extension("hmod");
+            std::fs::write(&archive, crate::Package::pack_directory(folder).unwrap()).unwrap();
+            archive
+        }
+    }
+
+    /// Every content file of `package`, with its bytes.
+    fn contents(package: &AdjacentManifest) -> Vec<(String, Vec<u8>)> {
+        let content =
+            crate::Content::read_declaring(&package.path, &package.manifest, &[]).unwrap();
+        let mut reader = content.reader().unwrap();
+        let mut files = Vec::new();
+        for name in &content.files {
+            files.push((name.clone(), reader.read(name).unwrap()));
+        }
+        files
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -269,5 +298,76 @@ mod tests {
             &f.load().unwrap_err().refused[..],
             [PackageError::Read { .. }]
         ));
+    }
+
+    #[test]
+    fn an_archive_loads_as_its_folder_does() {
+        let folders = Fixture::new("form-folder");
+        let archives = Fixture::new("form-archive");
+        for expected in BUILT {
+            folders.package_with_asset(*expected);
+            let folder = archives.package_with_asset(*expected);
+            Fixture::pack(&folder);
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+        let from_folders = folders.load().unwrap();
+        let from_archives = archives.load().unwrap();
+        assert_eq!(from_archives.packages().len(), BUILT.len());
+        let archived = from_archives.packages();
+        for (folder, archive) in from_folders.packages().iter().zip(archived) {
+            assert!(folder.path.is_dir(), "{}", folder.path.display());
+            let id = &folder.manifest.id;
+            assert_eq!(
+                archive.path,
+                archives.0.join(NATIVE_DIR).join(format!("{id}.hmod"))
+            );
+            assert_eq!(archive.manifest, folder.manifest);
+            assert_eq!(archive.has_icon, folder.has_icon);
+            let files = contents(folder);
+            assert_eq!(files.len(), 1, "{files:?}");
+            assert_eq!(contents(archive), files);
+        }
+    }
+
+    #[test]
+    fn a_folder_and_an_archive_of_one_mod_are_refused_by_name() {
+        let f = Fixture::new("both-forms");
+        let folder = f.package(BUILT[0], true);
+        let archive = Fixture::pack(&folder);
+        f.package(BUILT[1], true);
+        let error = f.load().unwrap_err();
+        assert!(matches!(
+            &error.refused[..],
+            [PackageError::Read { source: ReadError::Ambiguous { folder: a, archive: b }, .. }]
+                if *a == folder && *b == archive
+        ));
+        let message = error.to_string();
+        assert!(message.contains("remove one"), "{message}");
+        // Either form alone loads.
+        std::fs::remove_dir_all(folder).unwrap();
+        assert!(f.load().is_ok());
+    }
+
+    #[test]
+    fn a_corrupt_archive_is_refused_with_its_path() {
+        let f = Fixture::new("corrupt-archive");
+        let folder = f.package(BUILT[0], true);
+        let archive = Fixture::pack(&folder);
+        std::fs::remove_dir_all(folder).unwrap();
+        f.package(BUILT[1], true);
+        let whole = std::fs::read(&archive).unwrap();
+        let truncated = whole[..whole.len() / 2].to_vec();
+        for broken in [b"not a zip".to_vec(), truncated] {
+            std::fs::write(&archive, broken).unwrap();
+            let error = f.load().unwrap_err();
+            assert!(matches!(
+                &error.refused[..],
+                [PackageError::Read { source: ReadError::Package { path, .. }, .. }]
+                    if *path == archive
+            ));
+            let message = error.to_string();
+            assert!(message.contains("not a readable zip archive"), "{message}");
+            assert!(message.contains("machines.hmod"), "{message}");
+        }
     }
 }

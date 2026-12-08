@@ -2150,6 +2150,18 @@ mod tests {
                 .unwrap();
             Runtime::load(&dir.join("horizon-engine"), BUILT).unwrap()
         }
+        /// [`Self::runtime`] from the package as shipped: `machine_sample.hmod`, not extracted.
+        fn runtime_archive(&self) -> Runtime {
+            let dir = self.0.join("compiled");
+            let native = dir.join(mod_list::NATIVE_DIR);
+            std::fs::create_dir_all(&native).unwrap();
+            std::fs::copy(
+                self.0.join("machine_sample.hmod"),
+                native.join("machine_sample.hmod"),
+            )
+            .unwrap();
+            Runtime::load(&dir.join("horizon-engine"), BUILT).unwrap()
+        }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -3059,7 +3071,8 @@ mod tests {
         let mode = std::env::var(MODE).ok();
         if mode.is_none() {
             // Inventory and content registries are process-wide, as in a real startup.
-            for mode in ["compiled", "vanilla"] {
+            // `archive`: the compiled mod's package shipped as `<id>.hmod`, not a folder.
+            for mode in ["compiled", "archive", "vanilla"] {
                 let status = std::process::Command::new(std::env::current_exe().unwrap())
                     .current_dir(std::env::temp_dir())
                     .args(["--include-ignored", "--exact", "game::mods::tests::native_content_follows_the_build_and_misplaced_content_follows_its_selection", "--nocapture"])
@@ -3070,10 +3083,10 @@ mod tests {
         }
         let f = Fixture::new(mode.as_deref().unwrap());
         hmod(&f.0, "machine_sample");
-        let native = if mode.as_deref() == Some("compiled") {
-            f.runtime()
-        } else {
-            Runtime::default()
+        let native = match mode.as_deref() {
+            Some("compiled") => f.runtime(),
+            Some("archive") => f.runtime_archive(),
+            _ => Runtime::default(),
         };
         let here = f.0.join("unrelated-game");
         let misplaced = here.join(mod_list::NATIVE_DIR);
@@ -3110,7 +3123,7 @@ mod tests {
         );
         let local = horizon_protocol::mod_list::local();
         let ids: Vec<_> = local.iter().map(|m| m.id.as_str()).collect();
-        if mode.as_deref() == Some("compiled") {
+        if mode.as_deref() != Some("vanilla") {
             assert_eq!(ids, ["machine_sample", "plain"]);
             assert_eq!(local[0].version, "0.3.0");
         } else {
