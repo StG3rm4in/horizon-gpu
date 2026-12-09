@@ -1,6 +1,7 @@
 mod bundle_sound_tests;
 mod cave_air_tests;
 mod chunk_ready_tests;
+mod clock_rate_tests;
 mod collision_exclusion_tests;
 mod effect_meta_tests;
 #[path = "far_tests.rs"]

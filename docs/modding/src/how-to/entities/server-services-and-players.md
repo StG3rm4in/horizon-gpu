@@ -319,6 +319,48 @@ time. `level.set_game_rule(host, "keep_inventory", GameRuleValue::Bool(true))`
 does what `/gamerule` does and fires `game_rule_changed` with no actor. Both
 return `false` for a stale handle, a client, or a value the rule refuses.
 
+### Clock rate
+
+`level.set_clock_rate(host, rate)` changes how fast the level's own clock runs,
+as `/time rate` does there: `rate` clock ticks per server tick, the fraction
+carried, so 0.5 makes a day last 48000 ticks, 1.25 makes it last 19200, and 0
+stops the clock. `level.clock_rate(host)` reads it back (`None` for a level
+without a clock of its own, a stale handle and a client). Use it to stretch days
+or nights smoothly instead of nudging the time with `set_clock_time`:
+
+```rust
+use mod_api::{ClockRateError, LevelRef, ServerHost};
+
+/// Long winter nights: from dusk the clock runs at 4/5, so the night lasts 15000 ticks.
+fn start_long_night(host: &mut dyn ServerHost, level: LevelRef) -> Result<(), ClockRateError> {
+    level.set_clock_rate(host, 0.8)
+}
+```
+
+- **The time does not move.** No `time_skip` fires; the clock simply runs at
+  the new rate from the next tick.
+- **Players see it smoothly.** The rate goes to the level's players with the next
+  time sync, and their sun, moon and stars advance at it between syncs. A player
+  who joins later gets it in the full time sync.
+- **Refusals** are `Err(ClockRateError)`: `OutOfRange` for NaN, an infinite or
+  negative rate and one above `MAX_CLOCK_RATE` (1000, `/time rate`'s own bound),
+  `NoClock` for a level whose dimension type has no `default_clock` (the
+  Nether), `Stale` and `Unavailable` (a client). `ClockRateError::check(rate)`
+  tests a rate without a host. Setting the rate the clock already has is `Ok`.
+- **`advance_time` (doDaylightCycle) and `/time pause`** still stop the clock and
+  players' sky (they are sent a rate of 0), and keep the rate for when they end.
+- **`/time set`, `/time add` and sleeping through the night** move the time as
+  before (each fires `time_skip`, with cause `command` or `sleep`;
+  `sleep_finished_time` is unchanged) and keep the rate: a mod that sets a rate
+  per part of the day should look at the time again after a `time_skip`.
+- **`/time rate`** replaces a mod's rate; the mod's next call replaces it again.
+- **Not saved.** A mod's rate lasts until the world closes. The world saves the
+  rate `/time rate` last gave (1.0 if none), so after a restart the clock runs at
+  that until the mod sets its rate again, typically in `server_started` or its
+  first `level_tick_post`. This keeps a world whose mod was removed from running
+  at a rate nothing sets any more. Set the rate back to 1.0 yourself when your
+  feature turns off.
+
 On a server, `host.tick_times()` returns the last 100 tick durations in
 nanoseconds (the tick numbered `n` at index `n % 100`; `tick_stats()` has the
 average). `host.server_view_distance()` and `host.server_simulation_distance()`

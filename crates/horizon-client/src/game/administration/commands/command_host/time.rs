@@ -26,8 +26,12 @@ impl TimeHost for Game<'_> {
     fn clock_rate(&mut self, clock: &str) -> f32 {
         self.command_clock_state(clock).rate
     }
+    /// `/time rate`: the rate the clock runs at and the one the world saves (a mod's rate, which
+    /// is not saved, gives way to it).
     fn set_clock_rate(&mut self, clock: &str, rate: f32) {
-        self.command_clock_state(clock).rate = rate;
+        let state = self.command_clock_state(clock);
+        state.rate = rate;
+        state.saved_rate = rate;
     }
     fn reset_clock_partial(&mut self, clock: &str) {
         self.command_clock_state(clock).partial = 0.0;

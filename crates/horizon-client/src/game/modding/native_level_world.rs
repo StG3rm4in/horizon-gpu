@@ -357,6 +357,38 @@ impl Game<'_> {
         self.command_clock_state(&clock).partial = 0.0;
         true
     }
+    /// The rate of the level's own clock, as `/time rate` and `level_set_clock_rate` set it.
+    pub(super) fn level_clock_rate(&self, level: LevelRef) -> Option<f32> {
+        self.native_level_world(level)?;
+        let dim = Dim::from_id(level.dimension_id());
+        self.dimension_type_of(dim).default_clock.as_ref()?;
+        Some(self.command_clock_rate(&self.level_clock_name(dim)))
+    }
+    /// `/time rate <rate>` in the level a handle names, 0 allowed, without saving it: the time
+    /// stays and no `time_skip` fires. The hub sends a new rate with its next tick's time sync
+    /// (`Hub::sync_world`), and a joining player has it in the full sync (`Hub::time_packet`).
+    pub(super) fn level_set_clock_rate(
+        &mut self,
+        level: LevelRef,
+        rate: f32,
+    ) -> Result<(), mod_api::ClockRateError> {
+        use mod_api::{ClockRateError, LevelReadError};
+        if let Err(error) = self.native_level_world_result(level) {
+            return Err(match error {
+                LevelReadError::Stale => ClockRateError::Stale,
+                _ => ClockRateError::Unavailable,
+            });
+        }
+        let rate = ClockRateError::check(rate)?;
+        let dim = Dim::from_id(level.dimension_id());
+        if self.dimension_type_of(dim).default_clock.is_none() {
+            return Err(ClockRateError::NoClock);
+        }
+        let clock = self.level_clock_name(dim);
+        self.command_clock_state(&clock).rate = rate;
+        self.sync_hub_clocks();
+        Ok(())
+    }
     /// Every game rule the world has (`GameRules`) with its current value, by `minecraft:` id
     /// (`max_minecart_speed` only with minecart improvements): None for a stale handle and on
     /// a client.
@@ -656,8 +688,11 @@ mod tests {
     #[ignore = "daily"]
     fn freeze_listener_vetoes_ice_and_skips_snow_dispatch() {
         let protected = [4, 64, 8];
-        let mods: mod_api::Mods =
-            vec![ModEntry::new("protect_water", Box::new(ProtectWater(protected)))].into();
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "protect_water",
+            Box::new(ProtectWater(protected)),
+        )]
+        .into();
         with_mods(mods, || {
             with_game(|game| {
                 game.install_live_features();
@@ -1226,6 +1261,175 @@ mod tests {
                     [(game.dim.id().to_owned(), start, 13_000, "mod".to_owned())]
                 );
             });
+        });
+    }
+
+    /// A clock advances `rate` ticks per server tick and carries the fraction: N ticks at a rate
+    /// is N times the rate, whole, and 0 stands still.
+    #[test]
+    fn a_clock_advances_at_its_rate_over_many_ticks() {
+        use super::super::chat::WorldClock;
+        for (rate, ticks, expected) in [
+            (1.0, 24_000, 24_000),
+            (0.5, 24_000, 12_000),
+            (0.75, 16_000, 12_000),
+            (1.25, 9_600, 12_000),
+            (2.0, 100, 200),
+            (0.0, 1_000, 0),
+            (1000.0, 24, 24_000),
+        ] {
+            let mut clock = WorldClock {
+                rate,
+                ..WorldClock::default()
+            };
+            let moved: i64 = (0..ticks).map(|_| clock.advance()).sum();
+            assert_eq!(moved, expected, "{ticks} ticks at {rate}");
+            assert!((0.0..1.0).contains(&clock.partial));
+        }
+    }
+
+    /// `level_set_clock_rate` changes how fast the level's clock runs and nothing else: the time
+    /// stays, no `time_skip` fires, the players' sync rate follows it (0 while `advance_time` is
+    /// off), `/time set`, `/time add` and the sleep skip keep it, and refusals change nothing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_sets_the_rate_of_the_level_clock() {
+        use super::super::Dim;
+        use mod_api::{ClockRateError, MAX_CLOCK_RATE, WorldEpoch};
+        let told = Arc::new(Told::default());
+        let mods: mod_api::Mods = vec![ModEntry::new(
+            "teller",
+            Box::new(Teller(told.clone(), false)),
+        )]
+        .into();
+        with_mods(mods, || {
+            with_game(|game| {
+                let level = game.level(game.dim.id()).unwrap();
+                let clock = game.level_clock_name(game.dim);
+                game.set_command_clock_time(&clock, 1_000);
+                assert_eq!(level.clock_rate(game), Some(1.0));
+                assert_eq!(game.network_clock_rate(), 1.0);
+
+                // Half speed: 100 ticks move the clock 50, and the time did not jump.
+                assert_eq!(level.set_clock_rate(game, 0.5), Ok(()));
+                assert_eq!(game.level_clock_time(level), Some(1_000));
+                assert_eq!(game.level_clock_rate(level), Some(0.5));
+                assert_eq!(game.network_clock_rate(), 0.5);
+                for _ in 0..100 {
+                    game.advance_clock();
+                }
+                assert_eq!(game.level_clock_time(level), Some(1_050));
+                // The same rate again is fine and changes nothing.
+                assert_eq!(game.level_set_clock_rate(level, 0.5), Ok(()));
+
+                // `advance_time` off stops the clock and the players' sun, and keeps the rate.
+                assert!(
+                    game.ui
+                        .rules
+                        .set("advance_time", gamerules::Value::Bool(false))
+                );
+                game.advance_clock();
+                assert_eq!(game.level_clock_time(level), Some(1_050));
+                assert_eq!(game.network_clock_rate(), 0.0);
+                assert_eq!(game.level_clock_rate(level), Some(0.5));
+                assert!(
+                    game.ui
+                        .rules
+                        .set("advance_time", gamerules::Value::Bool(true))
+                );
+                assert_eq!(game.network_clock_rate(), 0.5);
+
+                // Rate 0 stops it; the bound is accepted; the rest is refused and changes nothing.
+                assert_eq!(game.level_set_clock_rate(level, 0.0), Ok(()));
+                for _ in 0..20 {
+                    game.advance_clock();
+                }
+                assert_eq!(game.level_clock_time(level), Some(1_050));
+                assert_eq!(game.network_clock_rate(), 0.0);
+                assert_eq!(game.level_set_clock_rate(level, MAX_CLOCK_RATE), Ok(()));
+                assert_eq!(game.level_set_clock_rate(level, 0.5), Ok(()));
+                for refused in [f32::NAN, f32::INFINITY, -1.0, MAX_CLOCK_RATE * 2.0] {
+                    assert_eq!(
+                        game.level_set_clock_rate(level, refused),
+                        Err(ClockRateError::OutOfRange)
+                    );
+                }
+                assert_eq!(game.level_clock_rate(level), Some(0.5));
+                assert!(told.skips.lock().unwrap().is_empty(), "a rate is no jump");
+
+                // `/time set` and `/time add` jump as before and keep the rate.
+                game.set_allow_commands(true);
+                assert!(game.run_command("time set 2000"));
+                assert!(game.run_command("time add 100"));
+                assert_eq!(game.level_clock_time(level), Some(2_100));
+                assert_eq!(game.level_clock_rate(level), Some(0.5));
+                let dim = game.dim.id().to_owned();
+                assert_eq!(
+                    *told.skips.lock().unwrap(),
+                    [
+                        (dim.clone(), 1_050, 2_000, "command".to_owned()),
+                        (dim, 2_000, 2_100, "command".to_owned()),
+                    ]
+                );
+
+                // The sleep skip moves the time to the morning as before, then the clock runs on
+                // at the rate.
+                let (slept, current, morning) = game.sleep_finished_move().unwrap();
+                assert_eq!((slept.as_str(), current), (clock.as_str(), 2_100));
+                game.set_command_clock_time(&slept, morning);
+                game.advance_clock();
+                game.advance_clock();
+                assert_eq!(game.level_clock_time(level), Some(morning + 1));
+                assert_eq!(game.level_clock_rate(level), Some(0.5));
+
+                let stale = mod_api::LevelRef::new(
+                    WorldEpoch::new(level.epoch().get() + 1),
+                    level.dimension(),
+                );
+                assert_eq!(
+                    game.level_set_clock_rate(stale, 1.0),
+                    Err(ClockRateError::Stale)
+                );
+                assert_eq!(game.level_clock_rate(stale), None);
+                // The Nether has no clock of its own.
+                game.enter_level(Dim::Nether).unwrap();
+                let nether = game.level(game.dim.id()).unwrap();
+                assert_eq!(
+                    game.level_set_clock_rate(nether, 1.0),
+                    Err(ClockRateError::NoClock)
+                );
+                assert_eq!(game.level_clock_rate(nether), None);
+            });
+        });
+    }
+
+    /// A mod's rate is not saved: the world opens again at the rate `/time rate` last gave it
+    /// (1.0 when none did), and a `/time rate` after the mod's is saved again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_clock_rate_is_not_saved() {
+        with_game(|game| {
+            let saves = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(saves.path().join("data/minecraft")).unwrap();
+            game.world_root = saves.path().to_owned();
+            game.set_allow_commands(true);
+            let level = game.level(game.dim.id()).unwrap();
+            let reopen = |game: &mut super::super::Game<'_>| {
+                game.save_world_state();
+                game.load_world_state().unwrap();
+                let level = game.level(game.dim.id()).unwrap();
+                game.level_clock_rate(level)
+            };
+            assert_eq!(game.level_set_clock_rate(level, 0.5), Ok(()));
+            assert_eq!(reopen(game), Some(1.0));
+            assert!(game.run_command("time rate 2"));
+            let level = game.level(game.dim.id()).unwrap();
+            assert_eq!(game.level_set_clock_rate(level, 0.5), Ok(()));
+            assert_eq!(reopen(game), Some(2.0));
+            let level = game.level(game.dim.id()).unwrap();
+            assert_eq!(game.level_set_clock_rate(level, 0.5), Ok(()));
+            assert!(game.run_command("time rate 3"));
+            assert_eq!(reopen(game), Some(3.0));
         });
     }
 

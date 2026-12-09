@@ -208,7 +208,11 @@ pub(in crate::game) const OVERWORLD_CLOCK: &str = "minecraft:overworld";
 #[derive(Clone, Copy, Debug)]
 pub struct WorldClock {
     pub partial: f32,
+    /// The ticks the clock advances per server tick.
     pub rate: f32,
+    /// The rate the world saves: the one `/time rate` or the save last gave. A mod's rate
+    /// (`level_set_clock_rate`) changes `rate` only, so it lasts until the world closes.
+    pub saved_rate: f32,
     pub paused: bool,
 }
 impl Default for WorldClock {
@@ -216,8 +220,19 @@ impl Default for WorldClock {
         Self {
             partial: 0.0,
             rate: 1.0,
+            saved_rate: 1.0,
             paused: false,
         }
+    }
+}
+impl WorldClock {
+    /// `ServerClockInstance.tick`'s advance, with the clock running: `rate` more partial ticks,
+    /// and the whole ticks that makes, its fraction carried to the next tick.
+    pub fn advance(&mut self) -> i64 {
+        self.partial += self.rate;
+        let whole = self.partial.floor();
+        self.partial -= whole;
+        whole as i64
     }
 }
 /// A clock time marker from the timelines (ClockTimeMarker); `resolve` is None past `i64::MAX`.
@@ -1924,10 +1939,8 @@ impl Game<'_> {
             if state.paused {
                 continue;
             }
-            state.partial += state.rate;
-            let whole = state.partial.floor();
-            state.partial -= whole;
-            let total = self.command_clock_time(&name) + whole as i64;
+            let whole = state.advance();
+            let total = self.command_clock_time(&name) + whole;
             self.set_command_clock_time(&name, total);
         }
         self.sync_hub_clocks();
@@ -1978,6 +1991,19 @@ impl Game<'_> {
                 .entry(clock.to_owned())
                 .or_default()
                 .1
+        }
+    }
+    /// The rate of `clock` without making it known: 1.0 for a clock the world has not met.
+    pub(in crate::game) fn command_clock_rate(&self, clock: &str) -> f32 {
+        if clock == OVERWORLD_CLOCK {
+            self.ui.clock.rate
+        } else if clock == "minecraft:the_end" {
+            self.ui.end_clock.rate
+        } else {
+            self.ui
+                .command_clocks
+                .get(clock)
+                .map_or(WorldClock::default().rate, |c| c.1.rate)
         }
     }
     /// The clock the day time of `dim`'s level follows: its dimension type's default clock, else
@@ -2134,6 +2160,7 @@ impl Game<'_> {
                 let mut state = WorldClock::default();
                 if let Some(Tag::Float(r)) = c.get("rate") {
                     state.rate = f32::from_bits(*r);
+                    state.saved_rate = state.rate;
                 }
                 if let Some(Tag::Float(p)) = c.get("partial_tick") {
                     state.partial = f32::from_bits(*p);
@@ -2176,7 +2203,7 @@ impl Game<'_> {
         use horizon_core::nbt::Tag;
         // Every clock the world has met is saved; the fields of a clock Horizon does not model
         // stay as saved, and (like vanilla's codec) rate, partial tick and pause are omitted
-        // while they have their defaults.
+        // while they have their defaults. A mod's rate is not saved (`WorldClock::saved_rate`).
         let path = self.world_root.join("data/minecraft/world_clocks.dat");
         let existing = horizon_client::save::read_dat(&path);
         let mut data = match existing.as_ref().and_then(|r| r.get("data")) {
@@ -2211,7 +2238,11 @@ impl Game<'_> {
                         Tag::Float(c.partial.to_bits()),
                         c.partial == 0.0,
                     ),
-                    ("rate", Tag::Float(c.rate.to_bits()), c.rate == 1.0),
+                    (
+                        "rate",
+                        Tag::Float(c.saved_rate.to_bits()),
+                        c.saved_rate == 1.0,
+                    ),
                     ("paused", Tag::Byte(i8::from(c.paused)), !c.paused),
                 ] {
                     if default {

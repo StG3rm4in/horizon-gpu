@@ -673,6 +673,13 @@ fn clock_marker_time_takes_a_host(
     level.clock_marker_time(host, marker)
 }
 
+/// Compile-only: a mod reads and sets the rate of a level's own clock from a handle.
+#[allow(dead_code)]
+fn clock_rate_takes_a_host(read: &dyn Host, server: &mut dyn ServerHost, level: LevelRef) {
+    let _: Option<f32> = level.clock_rate(read);
+    let _: Result<(), crate::ClockRateError> = level.set_clock_rate(server, 0.5);
+}
+
 /// Compile-only: a mod reads a level's sea level from a handle on a shared host.
 #[allow(dead_code)]
 fn sea_level_takes_a_host(host: &dyn Host, level: LevelRef) -> Option<i32> {

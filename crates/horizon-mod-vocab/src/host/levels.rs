@@ -456,6 +456,14 @@ pub trait LevelsBackend {
     #[access(WorldOnly)]
     fn level_clock_time(&self, level: LevelRef) -> Option<i64>;
     /// Side: server.
+    /// The rate of the level's own clock (the one [`level_clock_time`](Self::level_clock_time)
+    /// reads): the ticks it advances per server tick, 1.0 as vanilla, as `/time rate` or
+    /// [`level_set_clock_rate`](Self::level_set_clock_rate) last set it. It is the clock's own
+    /// rate: a paused clock (`/time pause`) or `advance_time` off still stops it. None for a
+    /// level without a default clock, a stale handle and a client.
+    #[access(WorldOnly)]
+    fn level_clock_rate(&self, level: LevelRef) -> Option<f32>;
+    /// Side: server.
     /// The next clock time after [`level_clock_time`](Self::level_clock_time) at which the
     /// level's own clock reaches `marker`, a time marker of its timelines (as `/time set <marker>`
     /// moves to it). Today only the Overworld's clock defines markers, so a level following any
@@ -890,7 +898,8 @@ pub trait LevelsBackendMut {
     /// spawn pass on, as `set_spawn_limits` does for all of them, with the same keeping and
     /// refusals. `MobCategory::Misc` has no limit: false, with nothing set.
     #[access(WorldOnly)]
-    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32) -> bool;
+    fn level_set_spawn_limit(&mut self, level: LevelRef, category: MobCategory, limit: u32)
+    -> bool;
     /// Sets how many ticks pass between one category's natural spawn passes (Paper's
     /// `World#setTicksPerSpawns`), from the next pass on: 1 is every tick, as monsters have it,
     /// and vanilla gives creatures 400. Kept and refused as `set_spawn_limits`. False, with
@@ -1069,6 +1078,24 @@ pub trait LevelsBackendMut {
     /// without a default clock, a stale handle, a client, and when a mod kept the old time.
     #[access(WorldOnly)]
     fn level_set_clock_time(&mut self, level: LevelRef, time: i64) -> bool;
+    /// Side: server.
+    /// Sets the rate of the level's own clock (the one `level_clock_time` reads), as
+    /// `/time rate <rate>` run in that level does, 0 allowed: from the next tick it advances
+    /// `rate` ticks per server tick, carrying the fraction (1.0 is vanilla, 0 stops it, 0.5
+    /// makes a day last two).
+    /// The time does not move and `time_skip` does not fire; the clock's players get the rate at
+    /// once through the time sync, so their sun and moon move smoothly at it, and a player who
+    /// joins later gets it with the full sync. `advance_time` off or `/time pause` still stop the
+    /// clock and keep the rate for when they end; `/time set`, `/time add` and a sleep skip move
+    /// the time and keep the rate; `/time rate` replaces it. A mod's rate is not saved: the
+    /// world saves the rate the command or the save last gave, so after a restart the clock
+    /// runs at that (1.0 unless a command set another) until the mod sets it again.
+    /// `Err(OutOfRange)` for NaN, an infinite or negative rate and one above
+    /// [`MAX_CLOCK_RATE`](crate::MAX_CLOCK_RATE); `NoClock` for a level without a default clock,
+    /// `Stale` and `Unavailable` (a client) as for the other writes. The rate the clock already
+    /// has is `Ok` and changes nothing.
+    #[access(WorldOnly)]
+    fn level_set_clock_rate(&mut self, level: LevelRef, rate: f32) -> Result<(), ClockRateError>;
     /// Side: server.
     /// Sets game rule `rule` (`minecraft:keep_inventory` or `keep_inventory`) to `value`, as
     /// `/gamerule <rule> <value>` does (`GameRules.set` and `MinecraftServer.onGameRuleChanged`):
