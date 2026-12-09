@@ -1057,7 +1057,8 @@ impl Hub {
     }
 
     /// What the client predicted for click `p` is what the server has, for a
-    /// menu of `total` slots read through `view`.
+    /// menu of `total` slots read through `view`. Never while a mod listens to
+    /// the stack hooks (`lots_listened`): the whole menu is sent back.
     pub fn click_agreed(
         &mut self,
         i: usize,
@@ -1066,6 +1067,9 @@ impl Hub {
         view: &dyn Fn(usize) -> Option<ItemStack>,
         changed: &[usize],
     ) -> bool {
+        if lots_listened() {
+            return false;
+        }
         let carried = self.guests[i].carried.clone();
         if !self.hashed_matches(&p.carried, &carried) {
             return false;
@@ -1121,11 +1125,15 @@ impl Hub {
         } else {
             46
         };
+        // The claim is compared by item and count: a slot whose components a stack hook
+        // rewrote would pass and never be sent, so with a listener every slot the click
+        // touched, and the cursor, are sent back.
+        let lots = lots_listened();
         let mut resend: Vec<usize> = Vec::new();
         for slot in 0..total {
             let mine = self.view_slot(i, world, slot);
             let agreed = match claimed.get(&slot) {
-                Some(c) => self.hashed_matches(c, &mine),
+                Some(c) => !lots && self.hashed_matches(c, &mine),
                 None => !changed.contains(&slot),
             };
             if !agreed {
@@ -1154,7 +1162,7 @@ impl Hub {
             });
         }
         let carried = self.guests[i].carried.clone();
-        if !self.hashed_matches(&p.carried, &carried) {
+        if lots || !self.hashed_matches(&p.carried, &carried) {
             let net = self.stack(&carried);
             self.guests[i].send(&C::SetCursorItem(play::SetCursorItem { item: net }));
         }
@@ -1291,6 +1299,14 @@ impl Hub {
             self.sync_container_data(i, world);
         }
     }
+}
+
+/// Whether a mod listens to `item_stack_merge` or `item_stack_split`. A guest's click may then
+/// have changed the components of what it touched, which the click's claim, compared by item
+/// and count, does not show: the server sends those slots and the cursor back with its answer,
+/// in the same tick.
+fn lots_listened() -> bool {
+    crate::native_stack_hooks::merge_listened() || crate::native_stack_hooks::split_listened()
 }
 
 fn player_item(guest: &super::guest::Guest, index: usize) -> Option<&ItemStack> {

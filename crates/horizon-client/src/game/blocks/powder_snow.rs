@@ -158,6 +158,7 @@ impl cauldron::Player for HeldSlot<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::inventory_add;
     use horizon_client::items::ItemStack;
 
     /// An inventory with room for 3 more arrows: one stack of 61 and stone everywhere else.
@@ -172,8 +173,7 @@ mod tests {
         for creative in [false, true] {
             let (mut inventory, mut offhand) = (room_for_three(), None);
             let mut arrows = ItemStack::new("minecraft:arrow", 5);
-            let left =
-                super::super::inventory_add(&mut inventory, &mut offhand, 0, 64, &mut arrows);
+            let left = inventory_add(&mut inventory, &mut offhand, 0, 64, &mut arrows, None);
             let rest = left.then(|| arrows.clone());
             assert_eq!(inventory[0].as_ref().map(|s| s.count), Some(64));
             let added = super::added(&mut arrows, rest, creative);

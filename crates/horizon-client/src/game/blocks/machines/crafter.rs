@@ -136,7 +136,10 @@ impl Game<'_> {
             self.crafter_eject(key, facing, rest, &recipe);
         }
         // One of each input used, from the slots that held one: a part in front may have handed
-        // the output on into an empty slot of this grid.
+        // the output on into an empty slot of this grid. Using up an item cuts its stack:
+        // `item_stack_split` is told, the used item leaving.
+        let tell = self.tells_stack_splits();
+        let items = world_items!(self);
         if let Some(BlockEntity::Crafter(c)) = self.world.block_entities.get_mut(&key) {
             for (slot, _) in c
                 .items
@@ -145,7 +148,11 @@ impl Game<'_> {
                 .filter(|(_, used)| used.is_some())
             {
                 if let Some(s) = slot {
-                    s.count -= 1;
+                    if tell {
+                        crate::native_stack_hooks::cut(items, s, 1, true);
+                    } else {
+                        s.count -= 1;
+                    }
                     if s.count == 0 {
                         *slot = None;
                     }

@@ -16,6 +16,8 @@ pub(in crate::game) mod native_fluids;
 pub(in crate::game) mod native_items;
 mod screen;
 #[cfg(test)]
+mod stack_lots_tests;
+#[cfg(test)]
 mod tank_reopen_tests;
 use horizon_client::{
     Result,
@@ -983,6 +985,15 @@ impl Game<'_> {
         } else {
             None
         };
+        // `item_stack_merge` for a slot of the same item whose components differ, asked before
+        // the slot is borrowed (not for a decorated pot's saved slot).
+        let mut joined = None;
+        if pot.is_none()
+            && self.tells_stack_merges()
+            && let Some(current) = self.containers().get(view, slot).cloned()
+        {
+            joined = crate::native_stack_hooks::merge(world_items!(self), &current, &stack, max);
+        }
         let target = if let Some((_, item)) = &mut pot {
             item
         } else {
@@ -1017,7 +1028,16 @@ impl Game<'_> {
                 current.count += count;
                 success = count > 0;
             }
-            Some(_) => {}
+            Some(current) => {
+                if let Some((merged, rest)) = joined {
+                    *current = merged;
+                    match rest {
+                        Some(rest) => stack = rest,
+                        None => stack.count = 0,
+                    }
+                    success = true;
+                }
+            }
         }
         if success && let Some((mut tag, item)) = pot {
             let pos = view.parts[0].0;
@@ -1144,6 +1164,50 @@ impl Game<'_> {
                 Some(current) => current.count += one.count,
                 None => *target = Some(one),
             }
+        }
+    }
+    /// `take_one` for a hopper's own transfer, telling `item_stack_split` of the cut when
+    /// `tell` (not for a decorated pot's saved slot): the item, and the slot's stack before the
+    /// cut when the hook was told, which `undo_take_one` puts back whole.
+    fn take_one_told(
+        &mut self,
+        view: &View,
+        slot: usize,
+        tell: bool,
+    ) -> Option<(ItemStack, Option<ItemStack>)> {
+        let before = if tell && view.kind != Kind::Pot {
+            let current = self.containers().get(view, slot).cloned();
+            current.filter(|stack| stack.count > 1)
+        } else {
+            None
+        };
+        let mut one = self.take_one(view, slot)?;
+        let Some(before) = before else {
+            return Some((one, None));
+        };
+        let mut remaining = before.clone();
+        remaining.count -= 1;
+        crate::native_stack_hooks::split(world_items!(self), &mut one, &mut remaining);
+        if let Some(target) = self.slot_mut_at(view, slot) {
+            *target = Some(remaining);
+        }
+        Some((one, Some(before)))
+    }
+    /// Undo `take_one_told` after a failed move: the slot's stack before the cut, whole, when the
+    /// hook was told (its parts may have changed), else `put_back`.
+    fn undo_take_one(
+        &mut self,
+        view: &View,
+        slot: usize,
+        rest: ItemStack,
+        before: Option<ItemStack>,
+    ) {
+        let Some(before) = before else {
+            self.put_back(view, slot, rest);
+            return;
+        };
+        if let Some(target) = self.slot_mut_at(view, slot) {
+            *target = Some(before);
         }
     }
     /// `HopperBlockEntity.pushItemsTick` of the hopper at `pos`, if its block
@@ -1566,11 +1630,13 @@ impl Game<'_> {
         if self.inventory_is_full(target, face) {
             return false;
         }
+        // Taking one item cuts the hopper's stack: `item_stack_split` is told.
+        let tell = self.tells_stack_splits();
         for slot in 0..hopper.len() {
             if self.hopper_move_canceled(hopper, slot, hopper, target) {
                 continue;
             }
-            let Some(one) = self.take_one(hopper, slot) else {
+            let Some((one, before)) = self.take_one_told(hopper, slot, tell) else {
                 continue;
             };
             match self.add_item(Some(pos), target, one, Some(face)) {
@@ -1578,7 +1644,7 @@ impl Game<'_> {
                     self.view_changed(target);
                     return true;
                 }
-                Some(rest) => self.put_back(hopper, slot, rest),
+                Some(rest) => self.undo_take_one(hopper, slot, rest, before),
             }
         }
         false
@@ -1710,7 +1776,9 @@ impl Game<'_> {
             if self.hopper_move_canceled(source, slot, source, hopper) {
                 continue;
             }
-            let Some(one) = self.take_one(source, slot) else {
+            // Taking one item cuts the source's stack: `item_stack_split` is told.
+            let tell = self.tells_stack_splits();
+            let Some((one, before)) = self.take_one_told(source, slot, tell) else {
                 continue;
             };
             match self.add_item(source_hopper, hopper, one, None) {
@@ -1725,7 +1793,7 @@ impl Game<'_> {
                     return true;
                 }
                 Some(rest) => {
-                    self.put_back(source, slot, rest);
+                    self.undo_take_one(source, slot, rest, before);
                 }
             }
         }

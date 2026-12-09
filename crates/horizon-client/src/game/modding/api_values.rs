@@ -394,6 +394,10 @@ pub(in crate::game) use horizon_gameplay::api_values::content_declarations::push
 #[path = "api_values/stack_count.rs"]
 mod stack_count;
 
+#[cfg(test)]
+#[path = "api_values/stack_lots_tests.rs"]
+pub(in crate::game) mod stack_lots_tests;
+
 /// Execute a native write and preserve its answer, including unit and original errors.
 pub(in crate::game) fn call_write<W: IntoWriteResult>(
     call: impl FnOnce() -> W,
@@ -474,6 +478,98 @@ pub(crate) fn install_stack_hooks() {
             }
         },
     });
+    crate::native_stack_hooks::install_lots(crate::native_stack_hooks::StackLotHooks {
+        merge_listened: || mod_api::__private::listened(mod_api::HookId::ItemStackMerge),
+        merge: stack_merge,
+        split_listened: || mod_api::__private::listened(mod_api::HookId::ItemStackSplit),
+        split: stack_split,
+    });
+}
+
+/// `item_stack_merge` across the boundary: `target` and `incoming` as API snapshots, the
+/// listeners' answer back as engine stacks. A stack the API cannot name is not asked about.
+fn stack_merge(
+    items: &Items,
+    target: &EngineStack,
+    incoming: &EngineStack,
+    limit: u32,
+) -> crate::native_stack_hooks::LotAnswer<crate::native_stack_hooks::MergeAnswer> {
+    let (Ok(target), Ok(incoming)) = (target.try_into_api(), incoming.try_into_api()) else {
+        return Ok(None);
+    };
+    let (mut merged, mut rest) = (None, None);
+    mod_api::item::stack_merge::native_item_stack_merge(
+        &target,
+        &incoming,
+        limit,
+        &mut merged,
+        &mut rest,
+    );
+    let Some(merged) = merged else {
+        return Ok(None);
+    };
+    let merged = merged
+        .try_into_engine(items)
+        .map_err(|error| format!("its merged stack: {error:?}"))?;
+    let rest = rest
+        .map(|rest| rest.try_into_engine(items))
+        .transpose()
+        .map_err(|error| format!("its rest: {error:?}"))?;
+    Ok(Some((merged, rest)))
+}
+
+/// `item_stack_split` across the boundary: the three stacks as API snapshots, the parts a
+/// listener changed back as engine stacks; a part left alone stays the engine's own.
+fn stack_split(
+    items: &Items,
+    original: &EngineStack,
+    taken: &EngineStack,
+    remaining: &EngineStack,
+) -> crate::native_stack_hooks::LotAnswer<crate::native_stack_hooks::SplitAnswer> {
+    let (Ok(original), Ok(api_taken), Ok(api_remaining)) = (
+        original.try_into_api(),
+        taken.try_into_api(),
+        remaining.try_into_api(),
+    ) else {
+        return Ok(None);
+    };
+    let (mut left, mut kept) = (api_taken.clone(), api_remaining.clone());
+    mod_api::item::stack_merge::native_item_stack_split(&original, &mut left, &mut kept);
+    if left == api_taken && kept == api_remaining {
+        return Ok(None);
+    }
+    let left = if left == api_taken {
+        taken.clone()
+    } else {
+        engine_part(items, &left, "taken")?
+    };
+    let kept = if kept == api_remaining {
+        remaining.clone()
+    } else {
+        engine_part(items, &kept, "remaining")?
+    };
+    Ok(Some((left, kept)))
+}
+
+/// A part of a cut a listener rewrote, as an engine stack; the reason it cannot be one.
+fn engine_part(items: &Items, part: &ApiStack, which: &str) -> Result<EngineStack, String> {
+    part.try_into_engine(items)
+        .map_err(|error| format!("its {which} part: {error:?}"))
+}
+
+impl super::Game<'_> {
+    /// Whether this game asks `item_stack_merge`: the authoritative side (a client of a server
+    /// leaves it to the server), a mod listening.
+    pub(in crate::game) fn tells_stack_merges(&self) -> bool {
+        self.loop_context.side() == horizon_world::native_load_context::LoopSide::Server
+            && crate::native_stack_hooks::merge_listened()
+    }
+    /// Whether this game tells `item_stack_split` of its cuts: the authoritative side, a mod
+    /// listening.
+    pub(in crate::game) fn tells_stack_splits(&self) -> bool {
+        self.loop_context.side() == horizon_world::native_load_context::LoopSide::Server
+            && crate::native_stack_hooks::split_listened()
+    }
 }
 
 struct ApiSlot<'a> {

@@ -14,7 +14,7 @@ use crate::{
     mobs::equip::equippable_in_slot,
     world::World,
 };
-use horizon_world::native_load_context::LoopContext;
+use horizon_world::native_load_context::{LoopContext, LoopSide};
 
 /// The equipment slots of the inventory menu's armour slots 5 to 8, in menu order.
 const ARMOR_SLOTS: [&str; 4] = ["head", "chest", "legs", "feet"];
@@ -570,6 +570,15 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
+    /// Whether this click asks `item_stack_merge`: the authoritative side, a mod listening.
+    fn tells_merges(&self) -> bool {
+        self.loop_context.side() == LoopSide::Server && crate::native_stack_hooks::merge_listened()
+    }
+    /// Whether this click tells `item_stack_split` of its cuts: the authoritative side, a mod
+    /// listening.
+    fn tells_splits(&self) -> bool {
+        self.loop_context.side() == LoopSide::Server && crate::native_stack_hooks::split_listened()
+    }
     pub fn len(&self) -> usize {
         match &self.container {
             Some(c) => c.len() + 36,
@@ -846,6 +855,8 @@ fn move_to(
     } else {
         range.collect()
     };
+    // A slot of the same item whose components differ is offered to `item_stack_merge`.
+    let lots = view.tells_merges();
     for &i in &order {
         if stack.count == 0 {
             break;
@@ -853,38 +864,52 @@ fn move_to(
         if !view.enabled(i) {
             continue;
         }
-        if let Some(mut existing) = view.get(i)
-            && existing.same_item_same_components(&stack)
+        let Some(mut existing) = view.get(i) else {
+            continue;
+        };
+        let same = existing.same_item_same_components(&stack);
+        if !same && !(lots && existing.item == stack.item) {
+            continue;
+        }
+        if let Some(menu) = view
+            .guest
+            .menu
+            .as_ref()
+            .filter(|_| view.container.is_some())
         {
-            if let Some(menu) = view
-                .guest
-                .menu
-                .as_ref()
-                .filter(|_| view.container.is_some())
+            let (index, context) = view.slot_context(i);
+            if !crate::menu::apply_menu_slot_rules(
+                rules.slot_rules(),
+                &menu.registry_id,
+                index,
+                &stack,
+                context,
+                true,
+                u32::MAX,
+                rules.max_stack_of(&stack),
+            )
+            .0
             {
-                let (index, context) = view.slot_context(i);
-                if !crate::menu::apply_menu_slot_rules(
-                    rules.slot_rules(),
-                    &menu.registry_id,
-                    index,
-                    &stack,
-                    context,
-                    true,
-                    u32::MAX,
-                    rules.max_stack_of(&stack),
-                )
-                .0
-                {
-                    continue;
+                continue;
+            }
+        }
+        let max = view.slot_max(i, &existing, rules);
+        if !same {
+            let joined = crate::native_stack_hooks::merge(rules.items(), &existing, &stack, max);
+            if let Some((merged, rest)) = joined {
+                view.set(i, Some(merged));
+                match rest {
+                    Some(rest) => stack = rest,
+                    None => stack.count = 0,
                 }
             }
-            let max = view.slot_max(i, &existing, rules);
-            if existing.count < max {
-                let moved = (max - existing.count).min(stack.count);
-                existing.count += moved;
-                stack.count -= moved;
-                view.set(i, Some(existing));
-            }
+            continue;
+        }
+        if existing.count < max {
+            let moved = (max - existing.count).min(stack.count);
+            existing.count += moved;
+            stack.count -= moved;
+            view.set(i, Some(existing));
         }
     }
     for &i in &order {
@@ -1020,9 +1045,8 @@ pub fn click(
                     && let Some(mut carried) = view.guest.carried.take()
                 {
                     if button == 1 && carried.count > 1 {
-                        let mut one = carried.clone();
-                        one.count = 1;
-                        carried.count -= 1;
+                        let (items, tell) = (rules.items(), view.tells_splits());
+                        let one = crate::native_stack_hooks::cut(items, &mut carried, 1, tell);
                         view.guest.carried = Some(carried);
                         drops.push(one);
                     } else {
@@ -1076,9 +1100,9 @@ pub fn click(
                         drops.push(stack);
                         view.set(i, None);
                     } else {
-                        let mut one = stack.clone();
-                        one.count = amount;
-                        stack.count -= amount;
+                        // Throwing one item cuts the stack: `item_stack_split` is told.
+                        let (items, tell) = (rules.items(), view.tells_splits());
+                        let one = crate::native_stack_hooks::cut(items, &mut stack, amount, tell);
                         view.set(i, Some(stack));
                         drops.push(one);
                     }
@@ -1183,11 +1207,9 @@ fn pickup(view: &mut View, slot: i32, button: i32, rules: &dyn Rules) {
                 return;
             }
             let take = if right { s.count.div_ceil(2) } else { s.count };
-            let taken = ItemStack {
-                count: take,
-                ..s.clone()
-            };
-            s.count -= take;
+            // Taking half cuts the stack: `item_stack_split` is told.
+            let tell = right && view.tells_splits();
+            let taken = crate::native_stack_hooks::cut(rules.items(), &mut s, take, tell);
             view.set(i, (s.count > 0).then_some(s));
             view.guest.carried = Some(taken);
         }
@@ -1358,9 +1380,9 @@ fn swap(view: &mut View, slot: i32, button: i32, rules: &dyn Rules, drops: &mut 
             && source.count > view.slot_max(i, &source, rules)
         {
             let max = view.slot_max(i, &source, rules);
-            let mut part = source.clone();
-            part.count = max;
-            source.count -= max;
+            // A slot too small for the stack cuts it: `item_stack_split` is told.
+            let (items, tell) = (rules.items(), view.tells_splits());
+            let part = crate::native_stack_hooks::cut(items, &mut source, max, tell);
             view.set(i, Some(part));
             view.guest.offhand = Some(source);
             if let Some(taken) = clicked {
@@ -1396,9 +1418,9 @@ fn swap(view: &mut View, slot: i32, button: i32, rules: &dyn Rules, drops: &mut 
         && source.count > view.slot_max(i, &source, rules)
     {
         let max = view.slot_max(i, &source, rules);
-        let mut part = source.clone();
-        part.count = max;
-        source.count -= max;
+        // A slot too small for the stack cuts it: `item_stack_split` is told.
+        let (items, tell) = (rules.items(), view.tells_splits());
+        let part = crate::native_stack_hooks::cut(items, &mut source, max, tell);
         view.set(i, Some(part));
         view.set(other, Some(source));
         if let Some(taken) = a {
@@ -1425,6 +1447,7 @@ fn add_to_inventory(
         view.guest.creative(),
         rules.items(),
         &mut stack,
+        view.tells_merges(),
     );
     view.guest.offhand = inventory[40].take();
     inventory.truncate(36);
@@ -1547,6 +1570,10 @@ fn quick_craft(
             let mut remaining = i64::from(carried.count);
             let item_max = rules.max_stack_of(&carried);
             let count = slots.len();
+            // What the hand still holds, each share cut from it and told to `item_stack_split`;
+            // none without a listener or for a clone drag, which cuts nothing.
+            let cuts = kind != 2 && view.tells_splits();
+            let mut held = cuts.then(|| carried.clone());
             for i in slots {
                 if !view.enabled(i)
                     || !view.may_place(i, &carried, rules)
@@ -1568,15 +1595,23 @@ fn quick_craft(
                     item_max,
                 );
                 remaining -= i64::from(new_count) - i64::from(existing);
-                view.set(
-                    i,
-                    Some(ItemStack {
-                        count: new_count,
-                        ..carried.clone()
-                    }),
-                );
+                let mut placed = ItemStack {
+                    count: new_count,
+                    ..carried.clone()
+                };
+                if let Some(rest) = held.as_mut() {
+                    let slot = view.get(i);
+                    placed = crate::native_stack_hooks::drag_share(
+                        rules.items(),
+                        slot.as_ref(),
+                        rest,
+                        placed,
+                    );
+                }
+                view.set(i, Some(placed));
             }
-            let mut carried = carried;
+            // The hand keeps vanilla's count, with what the cuts left it.
+            let mut carried = held.unwrap_or(carried);
             carried.count = remaining.max(0) as u32;
             view.guest.carried = (carried.count > 0).then_some(carried);
         }
@@ -1648,6 +1683,9 @@ pub(crate) mod tests {
             Items::load(&root, &registry, &facts, &PackOverlay::NONE, &defaults).unwrap(),
         ))
     }
+
+    #[path = "stack_lots_tests.rs"]
+    mod stack_lots;
 
     fn contents(stack: &Option<ItemStack>) -> Vec<(String, u32)> {
         let inside = stack.as_ref().and_then(|s| s.data());

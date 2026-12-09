@@ -91,6 +91,10 @@ edits retain those captured engine values. Consuming mutable events such as `bon
 `item_after_vertical_collision` lend `Option<ItemStack>` so a listener can consume the value by
 setting `None`.
 
+Per-item data kept in a stack's components (one date per food item, for instance) follows the
+stack through joins and cuts with `item_stack_merge` and `item_stack_split`: see
+[per-item data across stack joins and cuts](stack-merge-and-split.md).
+
 The `item_stacked_on_other` bridge commits its clicked slot, cursor and cancellation flags as
 one unit, including the menu's slot-operation queues and map-id reservations. The block-entity
 tick, menu-button and menu-quick-move bridges validate their captured snapshot outputs together

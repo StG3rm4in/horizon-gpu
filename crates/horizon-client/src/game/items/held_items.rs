@@ -107,7 +107,19 @@ impl Game<'_> {
     }
 
     /// Inventory.add: returns the stack that did not fit.
-    pub(super) fn add_stack_to_inventory(&mut self, mut stack: ItemStack) -> Option<ItemStack> {
+    pub(super) fn add_stack_to_inventory(&mut self, stack: ItemStack) -> Option<ItemStack> {
+        self.add_to_inventory(stack, false)
+    }
+
+    /// Inventory.add of a stack picked up from the ground (`ItemEntity.playerTouch`): as
+    /// `add_stack_to_inventory`, except that a slot holding the item with other components is
+    /// offered to `item_stack_merge` before an empty slot, on the authoritative side.
+    pub(super) fn add_picked_up_to_inventory(&mut self, stack: ItemStack) -> Option<ItemStack> {
+        self.add_to_inventory(stack, true)
+    }
+
+    /// Inventory.add, asking `item_stack_merge` when `join`: returns the stack that did not fit.
+    fn add_to_inventory(&mut self, mut stack: ItemStack, join: bool) -> Option<ItemStack> {
         let tutorial_item = matches!(
             self.tutorial.step,
             tutorial::Step::FindTree | tutorial::Step::PunchTree | tutorial::Step::CraftPlanks
@@ -119,12 +131,16 @@ impl Game<'_> {
             .get(&stack.item)
             .map_or(64, |i| i.max_stack);
         let before = stack.count;
+        // `item_stack_merge` is asked on the authoritative side, a mod listening.
+        let lots = join && self.tells_stack_merges();
+        let items = world_items!(self);
         let left = inventory_add(
             &mut self.inventory,
             &mut self.offhand,
             self.selected,
             max,
             &mut stack,
+            lots.then_some(items),
         );
         if stack.count < before {
             self.tutorial_get_item(tutorial_item.as_ref());

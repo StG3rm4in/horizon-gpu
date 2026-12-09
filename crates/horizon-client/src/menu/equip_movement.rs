@@ -5,6 +5,11 @@ use std::ops::Deref;
 trait MoveSource: Deref<Target = ItemStack> {
     fn count_mut(&mut self) -> &mut u32;
     fn take_portion(&mut self, count: u32) -> ItemStack;
+    /// The moving stack itself, for an `item_stack_merge` answer that rewrites what stays of
+    /// it; none for an equipment input, whose decision owns the stack.
+    fn plain(&mut self) -> Option<&mut ItemStack> {
+        None
+    }
 }
 struct Plain<'a>(&'a mut ItemStack);
 impl Deref for Plain<'_> {
@@ -19,6 +24,9 @@ impl MoveSource for Plain<'_> {
     }
     fn take_portion(&mut self, count: u32) -> ItemStack {
         split(self.0, count)
+    }
+    fn plain(&mut self) -> Option<&mut ItemStack> {
+        Some(self.0)
     }
 }
 impl MoveSource for EquipDecision<'_> {
@@ -78,6 +86,8 @@ impl Menu {
             }
         };
         if Self::stackable(env, stack) {
+            // `item_stack_merge` is asked for a slot of the same item whose components differ.
+            let lots = env.tells_stack_hooks() && crate::native_stack_hooks::merge_listened();
             for dest in order(()) {
                 if stack.count == 0 {
                     break;
@@ -105,6 +115,26 @@ impl Menu {
                 let max = match self.slot(dest) {
                     Some(target) if !refuses && target.same_item_same_components(stack) => {
                         self.slot_max(env, dest, target)
+                    }
+                    Some(target) if !refuses && lots && same_item(target, stack) => {
+                        let limit = self.slot_max(env, dest, target);
+                        let Some(source) = stack.plain() else {
+                            continue;
+                        };
+                        let Some((merged, rest)) =
+                            crate::native_stack_hooks::merge(env.items, target, source, limit)
+                        else {
+                            continue;
+                        };
+                        match rest {
+                            Some(rest) => *source = rest,
+                            None => source.count = 0,
+                        }
+                        let slot = self.state.slots[dest];
+                        self.state.containers[slot.container][slot.index] = Some(merged);
+                        changed = true;
+                        self.slot_changed(env, dest);
+                        continue;
                     }
                     _ => continue,
                 };

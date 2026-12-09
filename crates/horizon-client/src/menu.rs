@@ -132,6 +132,21 @@ pub struct Env<'a> {
     pub slot_rules: Option<&'a dyn SlotRules>,
 }
 
+impl Env<'_> {
+    /// Whether this menu is the authoritative one, which asks `item_stack_merge` and tells
+    /// `item_stack_split`: a client's predicted menu never does, and the server's slots reach
+    /// it with the slot sync.
+    fn tells_stack_hooks(&self) -> bool {
+        self.loop_context.side() == LoopSide::Server
+    }
+
+    /// Whether this menu's cuts are told to `item_stack_split`: the authoritative menu, with a
+    /// mod listening.
+    fn tells_splits(&self) -> bool {
+        self.tells_stack_hooks() && crate::native_stack_hooks::split_listened()
+    }
+}
+
 /// The maps of the level a menu is in.
 pub trait Maps {
     /// Stage derived maps and id reservations with a menu edit.
@@ -2022,6 +2037,12 @@ impl Menu {
 
     /// `Slot.remove`: the container's `removeItem`.
     fn remove(&mut self, env: &Env, s: usize, amount: u32) -> Option<ItemStack> {
+        self.remove_told(env, s, amount, false)
+    }
+
+    /// `Slot.remove`, telling `item_stack_split` when `tell` and the slot's stack is cut, before
+    /// a crafting grid's result is made again from it.
+    fn remove_told(&mut self, env: &Env, s: usize, amount: u32, tell: bool) -> Option<ItemStack> {
         self.touch();
         let slot = self.state.slots[s];
         if slot.role == Role::MerchantResult {
@@ -2038,7 +2059,7 @@ impl Menu {
         let out = cell
             .as_mut()
             .filter(|c| c.count > 0)
-            .map(|c| split(c, amount));
+            .map(|c| crate::native_stack_hooks::cut(env.items, c, amount, tell));
         tidy(cell);
         // FurnaceResultSlot.remove counts what it gave.
         if slot.role == Role::Output {
@@ -2200,6 +2221,18 @@ impl Menu {
         amount: u32,
         max_amount: u32,
     ) -> Option<ItemStack> {
+        self.try_remove_told(env, s, amount, max_amount, false)
+    }
+
+    /// `Slot.tryRemove`, telling `item_stack_split` when `tell` and the slot's stack is cut.
+    fn try_remove_told(
+        &mut self,
+        env: &Env,
+        s: usize,
+        amount: u32,
+        max_amount: u32,
+        tell: bool,
+    ) -> Option<ItemStack> {
         self.touch();
         if !self.may_pickup(env, s) {
             return None;
@@ -2207,7 +2240,7 @@ impl Menu {
         if !self.allow_modification(env, s) && max_amount < self.slot(s).map_or(0, |c| c.count) {
             return None;
         }
-        let result = self.remove(env, s, amount.min(max_amount))?;
+        let result = self.remove_told(env, s, amount.min(max_amount), tell)?;
         if self.slot(s).is_none() {
             self.set_by_player_from(env, s, None, Some(&result));
         }
@@ -2229,8 +2262,20 @@ impl Menu {
         amount: u32,
         max_amount: u32,
     ) -> Option<ItemStack> {
+        self.safe_take_told(env, s, amount, max_amount, false)
+    }
+
+    /// `Slot.safeTake`, telling `item_stack_split` when `tell` and the slot's stack is cut.
+    fn safe_take_told(
+        &mut self,
+        env: &Env,
+        s: usize,
+        amount: u32,
+        max_amount: u32,
+        tell: bool,
+    ) -> Option<ItemStack> {
         self.touch();
-        let mut result = self.try_remove(env, s, amount, max_amount)?;
+        let mut result = self.try_remove_told(env, s, amount, max_amount, tell)?;
         self.on_take(env, s, &mut result);
         if self.state.slots[s].role == Role::CartoResult {
             Self::map_crafted(env.maps, &mut result);
@@ -2258,12 +2303,14 @@ impl Menu {
     /// `Inventory.add(stack)`: the leftover stays in `stack`.
     fn inventory_add(&mut self, env: &Env, stack: &mut ItemStack) -> bool {
         self.touch();
+        let lots = env.tells_stack_hooks() && crate::native_stack_hooks::merge_listened();
         inventory_add(
             &mut self.state.containers[PLAYER],
             self.state.selected,
             self.state.creative,
             env.items,
             stack,
+            lots,
         )
     }
 }
@@ -2305,13 +2352,16 @@ fn slot_with_space(
     })
 }
 
-/// `Inventory.add`; leaves any remainder in `stack`.
+/// `Inventory.add`; leaves any remainder in `stack`. With `lots` (the authoritative side, a mod
+/// listening), a stack that finds no slot of the same components with room is offered to
+/// `item_stack_merge` for the slots of its item, before an empty slot (`join_like`).
 pub(crate) fn inventory_add(
     inventory: &mut [Option<ItemStack>],
     selected: usize,
     creative: bool,
     items: &Items,
     stack: &mut ItemStack,
+    lots: bool,
 ) -> bool {
     if stack.count == 0 || &*stack.item == "minecraft:air" {
         return false;
@@ -2328,10 +2378,18 @@ pub(crate) fn inventory_add(
         }
         return false;
     }
+    // The slots `item_stack_merge` was asked about during this add, a bit each.
+    let mut asked = 0u64;
     loop {
         let last = stack.count;
-        let slot = slot_with_space(inventory, selected, items, stack)
-            .or_else(|| inventory[..36].iter().position(Option::is_none));
+        let like = slot_with_space(inventory, selected, items, stack);
+        if like.is_none() && lots && join_like(inventory, selected, items, stack, &mut asked) {
+            if stack.count == 0 {
+                return true;
+            }
+            continue;
+        }
+        let slot = like.or_else(|| inventory[..36].iter().position(Option::is_none));
         if let Some(slot) = slot {
             let cell = inventory[slot].get_or_insert_with(|| {
                 let mut empty = stack.clone();
@@ -2352,6 +2410,42 @@ pub(crate) fn inventory_add(
             return stack.count < last;
         }
     }
+}
+
+/// `item_stack_merge` for `Inventory.add`: offer `stack` to each slot that holds its item with
+/// other components and has room, in `getSlotWithRemainingSpace`'s order (the selected slot,
+/// the off hand, then the rest), until a listener joins it; true when one did. Each slot is
+/// asked once an add (`asked`, a bit each).
+fn join_like(
+    inventory: &mut [Option<ItemStack>],
+    selected: usize,
+    items: &Items,
+    stack: &mut ItemStack,
+    asked: &mut u64,
+) -> bool {
+    for i in [selected, OFFHAND].into_iter().chain(0..36) {
+        if i >= 64 || *asked & (1 << i) != 0 {
+            continue;
+        }
+        let Some(have) = inventory.get(i).and_then(Option::as_ref) else {
+            continue;
+        };
+        let limit = item_max_stack(items, have);
+        if have.item != stack.item || have.count >= limit || !stackable(items, have) {
+            continue;
+        }
+        *asked |= 1 << i;
+        let joined = crate::native_stack_hooks::merge(items, have, stack, limit);
+        if let Some((merged, rest)) = joined {
+            inventory[i] = Some(merged);
+            match rest {
+                Some(rest) => *stack = rest,
+                None => stack.count = 0,
+            }
+            return true;
+        }
+    }
+    false
 }
 
 /// `EquipmentSlot` of an item as the inventory menu's quick move sees it.
@@ -3319,7 +3413,8 @@ pub(crate) mod tests {
                 0,
                 false,
                 &items,
-                &mut stack
+                &mut stack,
+                false
             ));
             assert!(inventory.iter().all(Option::is_none));
             assert_eq!(stack.count, count);
@@ -3618,6 +3713,9 @@ pub(crate) mod tests {
 
     #[path = "remainder_tests.rs"]
     mod remainder;
+
+    #[path = "stack_lots_tests.rs"]
+    mod stack_lots;
 
     /// A test `Env` with no vanilla data: the anvil's and grindstone's own
     /// results don't matter where the mods answer.

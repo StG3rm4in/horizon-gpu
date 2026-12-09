@@ -208,10 +208,17 @@ impl Menu {
                 .map(|cell| cell.as_ref().and_then(|s| env.remainder(s)))
                 .collect(),
         };
+        // Using up one item of each ingredient cuts its stack: `item_stack_split` is told, the
+        // used item leaving.
+        let tell = env.tells_splits();
         for cell in 0..n * n {
             let mut here = self.state.containers[GRID][cell].take();
             if let Some(stack) = here.as_mut() {
-                stack.count -= 1;
+                if tell {
+                    crate::native_stack_hooks::cut(env.items, stack, 1, true);
+                } else {
+                    stack.count -= 1;
+                }
             }
             tidy(&mut here);
             self.state.containers[GRID][cell] = here;

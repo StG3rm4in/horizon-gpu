@@ -38,6 +38,9 @@ pub mod recipe_book;
 pub(crate) mod recipe_rule;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
+pub mod stack_merge;
+// hidden: a module of game-side types; mods use their re-exports
+#[doc(hidden)]
 pub mod stations;
 pub(crate) mod storage;
 pub(crate) mod tooltip_appender;

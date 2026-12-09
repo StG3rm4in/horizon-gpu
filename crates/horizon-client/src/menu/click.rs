@@ -77,7 +77,7 @@ impl Menu {
                         self.reset_quick_craft();
                         return self.click(env, s, ty, Input::Pickup);
                     }
-                    let mut source = self.state.carried.clone().expect("checked");
+                    let source = self.state.carried.clone().expect("checked");
                     let mut remaining = source.count as i64;
                     let observed = env.player_entity_id.is_some()
                         && env.can_equip.is_some_and(|parts| parts.listens(&source))
@@ -101,6 +101,11 @@ impl Menu {
                         self.reset_quick_craft();
                         return Ok(());
                     }
+                    // What the hand still holds, each share cut from it and told to
+                    // `item_stack_split`; none without a listener, for a clone drag (which cuts
+                    // nothing) or while an equipment decision owns the stack.
+                    let cuts = !observed && self.state.quick_type != 2 && env.tells_splits();
+                    let mut held = cuts.then(|| source.clone());
                     for s in self.state.quick_slots.clone() {
                         let proof = self.equip_placement(env, s, carried);
                         if self.quick_replace(s, carried, env)
@@ -125,6 +130,12 @@ impl Menu {
                             remaining -= i64::from(new_count) - i64::from(have);
                             let mut placed = source.clone();
                             placed.count = new_count;
+                            if let Some(rest) = held.as_mut() {
+                                let slot = self.slot(s);
+                                placed = crate::native_stack_hooks::drag_share(
+                                    env.items, slot, rest, placed,
+                                );
+                            }
                             self.set_by_player(env, s, Some(placed));
                         }
                     }
@@ -133,8 +144,10 @@ impl Menu {
                             remaining.max(0) as u32;
                         barrier.remove()
                     } else {
-                        source.count = remaining.max(0) as u32;
-                        Some(source)
+                        // The hand keeps vanilla's count, with what the cuts left it.
+                        let mut kept = held.unwrap_or(source);
+                        kept.count = remaining.max(0) as u32;
+                        Some(kept)
                     };
                     tidy(&mut self.state.carried);
                 }
@@ -160,7 +173,8 @@ impl Menu {
                         let dropped = self.state.carried.take().expect("some");
                         self.drop_stack(&dropped);
                     } else {
-                        let one = split(carried, 1);
+                        let tell = env.tells_splits();
+                        let one = crate::native_stack_hooks::cut(env.items, carried, 1, tell);
                         self.drop_stack(&one);
                         tidy(&mut self.state.carried);
                     }
@@ -224,7 +238,8 @@ impl Menu {
             } else {
                 self.slot(s).map_or(0, |c| c.count)
             };
-            let mut taken = self.safe_take(env, s, amount, u32::MAX);
+            // Throwing one item cuts the stack: `item_stack_split` is told.
+            let mut taken = self.safe_take_told(env, s, amount, u32::MAX, env.tells_splits());
             if let Some(t) = &taken {
                 self.drop_stack(t);
             }
@@ -316,7 +331,9 @@ impl Menu {
                     } else {
                         clicked.count.div_ceil(2)
                     };
-                    if let Some(mut taken) = self.try_remove(env, s, amount, u32::MAX) {
+                    // Taking half cuts the stack: `item_stack_split` is told.
+                    let tell = !primary && env.tells_splits();
+                    if let Some(mut taken) = self.try_remove_told(env, s, amount, u32::MAX, tell) {
                         self.state.carried = Some(taken.clone());
                         self.on_take(env, s, &mut taken);
                         if self.state.slots[s].role == Role::CartoResult {
@@ -406,7 +423,9 @@ impl Menu {
                 if self.may_place(env, target, &source) {
                     let max = self.slot_max(env, target, &source);
                     if source.count > max {
-                        let part = split(&mut source, max);
+                        let tell = env.tells_splits();
+                        let part =
+                            crate::native_stack_hooks::cut(env.items, &mut source, max, tell);
                         self.state.containers[PLAYER][inv_slot] = Some(source);
                         self.set_by_player(env, target, Some(part));
                     } else {
@@ -419,7 +438,9 @@ impl Menu {
                 if self.may_pickup(env, target) && self.may_place(env, target, &source) {
                     let max = self.slot_max(env, target, &source);
                     if source.count > max {
-                        let part = split(&mut source, max);
+                        let tell = env.tells_splits();
+                        let part =
+                            crate::native_stack_hooks::cut(env.items, &mut source, max, tell);
                         self.state.containers[PLAYER][inv_slot] = Some(source);
                         self.set_by_player(env, target, Some(part));
                         self.on_take(env, target, &mut taken);

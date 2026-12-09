@@ -898,9 +898,17 @@ impl Game<'_> {
                     }
                 }
                 let remainders = self.craft_grid_remainders(&recipe);
+                // Using up one item of each ingredient cuts its stack: `item_stack_split` is
+                // told, the used item leaving.
+                let tell = self.tells_stack_splits();
+                let items = world_items!(self);
                 for cell in self.craft_grid.iter_mut() {
                     if let Some(s) = cell {
-                        s.count -= 1;
+                        if tell {
+                            crate::native_stack_hooks::cut(items, s, 1, true);
+                        } else {
+                            s.count -= 1;
+                        }
                         if s.count == 0 {
                             *cell = None;
                         }
@@ -948,15 +956,13 @@ impl Game<'_> {
         }
         let carried = self.carried.take();
         let current = self.slot_mut(slot).take();
+        let tell = self.tells_stack_splits();
         let items = self.items();
         let (new_slot, new_carried) = match (carried, current) {
             (None, Some(mut s)) if right => {
+                // Taking half cuts the stack: `item_stack_split` is told.
                 let half = s.count.div_ceil(2);
-                s.count -= half;
-                let taken = ItemStack {
-                    count: half,
-                    ..s.clone()
-                };
+                let taken = crate::native_stack_hooks::cut(items, &mut s, half, tell);
                 ((s.count > 0).then_some(s), Some(taken))
             }
             (None, s) => (None, s),

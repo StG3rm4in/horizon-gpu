@@ -75,8 +75,10 @@ impl Game<'_> {
 
     /// `Inventory.add` of the ground `stack` the acting player picks up: what
     /// did not fit. A player with infinite materials (creative) takes all of it.
+    /// A slot of the same item whose components differ is offered to
+    /// `item_stack_merge`, on the authoritative side.
     pub(in crate::game) fn native_pickup_insert(&mut self, stack: &ItemStack) -> Option<ItemStack> {
-        let rest = self.add_stack_to_inventory(stack.clone());
+        let rest = self.add_picked_up_to_inventory(stack.clone());
         rest.filter(|_| !self.creative)
     }
 

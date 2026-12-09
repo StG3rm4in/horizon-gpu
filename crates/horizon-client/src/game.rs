@@ -2073,21 +2073,27 @@ use horizon_gameplay::dim::Dim;
 /// (`getSlotWithRemainingSpace`: the selected slot, the off hand, then the
 /// hotbar and the main inventory), then into empty slots of the inventory
 /// (`getFreeSlot`, never the off hand). What does not fit stays in `stack`;
-/// true when some of it is left.
+/// true when some of it is left. With `lots` (the authoritative side, a mod
+/// listening, and the world's items), the slots holding the item with other
+/// components are offered to `item_stack_merge` in the same order, before an
+/// empty slot.
 fn inventory_add(
     inventory: &mut [Option<ItemStack>],
     offhand: &mut Option<ItemStack>,
     selected: usize,
     max: u32,
     stack: &mut ItemStack,
+    lots: Option<&horizon_client::items::Items>,
 ) -> bool {
     if stack.count == 0 || &*stack.item == "minecraft:air" {
         return false;
     }
-    let order = std::iter::once(selected)
-        .chain(std::iter::once(shield::OFFHAND_SLOT))
-        .chain((0..36).filter(|&i| i != selected));
-    for i in order {
+    let order = || {
+        std::iter::once(selected)
+            .chain(std::iter::once(shield::OFFHAND_SLOT))
+            .chain((0..36).filter(move |&i| i != selected))
+    };
+    for i in order() {
         let slot = if i == shield::OFFHAND_SLOT {
             &mut *offhand
         } else {
@@ -2102,6 +2108,30 @@ fn inventory_add(
             stack.count -= moved;
             if stack.count == 0 {
                 return false;
+            }
+        }
+    }
+    if let Some(items) = lots {
+        for i in order() {
+            let slot = if i == shield::OFFHAND_SLOT {
+                &mut *offhand
+            } else {
+                &mut inventory[i]
+            };
+            let Some(have) = slot.as_ref() else {
+                continue;
+            };
+            let Some((merged, rest)) = crate::native_stack_hooks::merge(items, have, stack, max)
+            else {
+                continue;
+            };
+            *slot = Some(merged);
+            match rest {
+                Some(rest) => *stack = rest,
+                None => {
+                    stack.count = 0;
+                    return false;
+                }
             }
         }
     }
@@ -2139,7 +2169,8 @@ mod inventory_add_tests {
                 &mut offhand,
                 0,
                 64,
-                &mut stack
+                &mut stack,
+                None
             ));
             assert!(inventory.iter().all(Option::is_none));
             assert!(offhand.is_none());
