@@ -1,14 +1,36 @@
 //! A saved player file (`players/data/<uuid>.dat`) read and written whole for native server mods,
-//! for a player who is not online: the vanilla player compound `PlayerDataStorage` keeps.
-use super::Game;
+//! for a player who is not online: the vanilla player compound `PlayerDataStorage` keeps. An
+//! online player's is read as the save would write it now, for a mod that archives it.
+use super::{Game, native_server::PlayerRead};
 use horizon_client::{
     lan::playerdata,
     save::{read_dat, write_dat},
 };
 use horizon_core::nbt::{Compound, Tag};
-use mod_api::OfflinePlayerDataRefusal;
+use mod_api::{OfflinePlayerDataRefusal, PlayerRef};
 
 impl Game<'_> {
+    /// The compound a save would write to the player's file now: `playerdata::player_tag`, what
+    /// the autosave and the logout save write, from the player's record in the hub. Writes
+    /// nothing. None on a client or a remote world, for a stale handle, a player who is not
+    /// online or a fake one, and for the acting player (a guest in their turn, the LAN host's
+    /// own player), whose state is the game's, not a record's.
+    pub(super) fn player_saved_data(&self, player: PlayerRef) -> Option<Compound> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let PlayerRead::Guest(guest) = self.player_handle_read(player)? else {
+            return None;
+        };
+        if !guest.participates_online() {
+            return None;
+        }
+        match playerdata::player_tag(guest) {
+            Tag::Compound(data) => Some(data),
+            _ => None,
+        }
+    }
+
     /// Whether the player `uuid` is connected here: the host's own player or a guest.
     fn offline_player_online(&self, uuid: u128) -> bool {
         // The owner is not in the hub's guests, and `player` skips them while a guest is acting.
@@ -62,7 +84,12 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::native_entity_refs::tests::with_game;
+    use super::super::native_guest_turn_tests::with_guests;
     use super::*;
+    use horizon_client::items::ItemStack;
+    use horizon_mod_runtime::attachments::{
+        ATTACHMENTS_KEY, AttachmentCodec, AttachmentError, AttachmentType, Holder,
+    };
 
     /// A file that is not there reads None; a refused write leaves no file behind, and a file
     /// written as the save does reads back whole, with its values as they were.
@@ -124,6 +151,132 @@ mod tests {
             game.set_offline_player_data(42, score(2)).unwrap();
             let read = game.offline_player_data(42).unwrap();
             assert_eq!(read.get(&"Score".into()), Some(&Tag::Int(2)));
+        });
+    }
+
+    /// The codec of the test's attachments: an int in a compound.
+    const CODEC: AttachmentCodec<i32> = AttachmentCodec {
+        encode: |n| Ok(Compound::from([("n".into(), Tag::Int(*n))])),
+        decode: |data| match data.get(&"n".into()) {
+            Some(Tag::Int(n)) => Ok(*n),
+            _ => Err(AttachmentError::Decode),
+        },
+    };
+    /// An attachment a death respawn carries over.
+    const KEPT: AttachmentType<i32> = AttachmentType {
+        namespace: "saved_data",
+        name: "kept",
+        default: || 0,
+        codec: Some(CODEC),
+        copy_on_death: true,
+        sync: false,
+    };
+    /// An attachment a death respawn loses.
+    const LOST: AttachmentType<i32> = AttachmentType {
+        namespace: "saved_data",
+        name: "lost",
+        default: || 0,
+        codec: Some(CODEC),
+        copy_on_death: false,
+        sync: false,
+    };
+
+    /// Guest 12 of `with_guests` with a stack and both attachments, in a world at `dir`.
+    fn equipped_guest(game: &mut Game<'_>, dir: &std::path::Path) {
+        game.world_root = dir.into();
+        let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+        guests.update(0, |g| {
+            g.inventory[0] = Some(ItemStack::new("minecraft:diamond", 3));
+        });
+        let store = guests.attachments_mut(12).unwrap();
+        KEPT.set(store, Holder::Level, 31).unwrap();
+        LOST.set(store, Holder::Level, 17).unwrap();
+    }
+
+    /// The item and count in a guest's first inventory slot.
+    fn first_slot(guest: &horizon_client::lan::guest::Guest) -> Option<(String, u32)> {
+        guest.inventory[0]
+            .as_ref()
+            .map(|s| (s.item.to_string(), s.count))
+    }
+
+    /// An online player's saved data is the compound the save path writes to their file, both
+    /// attachments in it (kept across death or not), and reading it writes no file.
+    #[test]
+    #[ignore = "daily"]
+    fn saved_data_is_what_a_save_writes_with_every_attachment() {
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            equipped_guest(game, dir.path());
+            let player = game.player(12).unwrap();
+            let data = game.player_saved_data(player).unwrap();
+            assert!(
+                !playerdata::path(dir.path(), 12).exists(),
+                "a read writes nothing"
+            );
+            let guests = &game.lan.as_ref().unwrap().hub.guests;
+            assert!(playerdata::save(&guests[0], dir.path()));
+            assert_eq!(game.offline_player_data(12), Some(data.clone()));
+            let Some(Tag::Compound(attachments)) = data.get(&ATTACHMENTS_KEY.into()) else {
+                panic!("no attachments in {data:?}")
+            };
+            let Some(Tag::Compound(ours)) = attachments.get(&"saved_data".into()) else {
+                panic!("no saved_data namespace in {attachments:?}")
+            };
+            assert!(ours.contains_key(&"kept".into()), "copy_on_death");
+            assert!(ours.contains_key(&"lost".into()), "not copy_on_death");
+            assert!(data.contains_key(&"Inventory".into()));
+        });
+    }
+
+    /// A player who is not online has no saved data to read: the handle of a player who left
+    /// reads None, as no handle is given for a UUID nobody plays.
+    #[test]
+    #[ignore = "daily"]
+    fn saved_data_is_none_for_a_player_who_is_not_online() {
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            equipped_guest(game, dir.path());
+            let player = game.player(12).unwrap();
+            assert!(game.player_saved_data(player).is_some());
+            assert!(game.player(42).is_none());
+            let _gone = game.lan.as_mut().unwrap().hub.guests.remove(0);
+            assert_eq!(game.player_saved_data(player), None, "left");
+        });
+    }
+
+    /// The archived compound goes back whole through `set_offline_player_data` once the player
+    /// has left, over the file their logout saved since, and a rejoin loads it: the stack and
+    /// both attachments come back.
+    #[test]
+    #[ignore = "daily"]
+    fn saved_data_is_restored_whole_through_the_offline_write() {
+        with_guests(|game| {
+            let dir = tempfile::tempdir().unwrap();
+            equipped_guest(game, dir.path());
+            let player = game.player(12).unwrap();
+            let archived = game.player_saved_data(player).unwrap();
+            assert!(
+                game.set_offline_player_data(12, archived.clone()).is_err(),
+                "refused while online"
+            );
+            // The player loses the stack and their attachments, then leaves: their logout
+            // save is the newer file.
+            let mut gone = game.lan.as_mut().unwrap().hub.guests.remove(0);
+            gone.inventory[0] = None;
+            gone.attachments.replace_contents(Default::default());
+            assert!(playerdata::save(&gone, dir.path()));
+            assert_ne!(game.offline_player_data(12), Some(archived.clone()));
+            game.set_offline_player_data(12, archived.clone()).unwrap();
+            assert_eq!(game.offline_player_data(12), Some(archived.clone()));
+            // A rejoin reads the restored file.
+            assert!(playerdata::load(&mut gone, dir.path()));
+            assert_eq!(first_slot(&gone), Some(("minecraft:diamond".into(), 3)));
+            let rejoined = playerdata::player_tag(&gone);
+            assert_eq!(
+                rejoined.get(ATTACHMENTS_KEY),
+                archived.get(&ATTACHMENTS_KEY.into())
+            );
         });
     }
 }

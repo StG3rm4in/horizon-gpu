@@ -107,15 +107,16 @@ pub trait PlayersServerHost {
     /// The whole saved player file of the player with this UUID (`players/data/<uuid>.dat`), as the
     /// vanilla player compound `PlayerDataStorage` loads, so a mod can copy or restore a player who
     /// is not online. None for no file, a file that does not read, a client, or a remote world. An
-    /// online player reads as of their last save; their live state is `player_ender_chest` and the
-    /// other player reads. Reads only.
+    /// online player reads as of their last save; their whole state as a save would write it now
+    /// is `player_saved_data`. Reads only.
     #[access(WorldOnly)]
     fn offline_player_data(&self, uuid: u128) -> Option<Compound>;
     /// Side: server.
     /// Writes `data` as the saved player file of the player with this UUID, replacing it whole, as
     /// `write_dat` writes a save. Refuses with nothing written: `NoServer` on a client or a remote
     /// world, `Online` while the player is connected (write them with the player writes instead),
-    /// `Write` when the file cannot be written. Call it outside a transaction.
+    /// `Write` when the file cannot be written. Call it outside a transaction. It takes what
+    /// `player_saved_data` read, to restore a player archived while online.
     #[access(WorldOnly)]
     fn set_offline_player_data(
         &mut self,
@@ -500,6 +501,24 @@ pub trait PlayersBackend {
     /// is none. None for a stale or unavailable player and on a client.
     #[access(WorldOnly)]
     fn player_persistent_data(&self, player: PlayerRef) -> Option<Compound>;
+    /// Side: server.
+    /// The whole compound the server would write to the player's `players/data/<uuid>.dat` if it
+    /// saved now, built by the code the autosave and the logout save use: inventory, armour and
+    /// hands, ender chest, effects, experience, position and dimension, `NeoForgeData`, every
+    /// attachment whether `copy_on_death` or not, and the keys of their file the game keeps as
+    /// they were. It writes nothing and changes nothing. Safe in `living_death`: it reads the
+    /// dying player before their drops and before the respawn keeps only what crosses death.
+    /// The compound is what `ServerHost::set_offline_player_data` takes, so a mod can archive it
+    /// and restore it later: disconnect the player (`player_disconnect`), write it with
+    /// `set_offline_player_data` once they are gone, and they rejoin with it. Not in it: a
+    /// ridden vehicle (`RootVehicle`, which only the logout save adds, as it takes the vehicle
+    /// out of the world), and the advancements and statistics, which have their own files
+    /// (`player_advancements`, `player_statistics`). None on a client, for a stale handle or a
+    /// player who is not online, for a fake player, for the LAN host's own player (whose file
+    /// is written with the world), and during the player's own turn (a hook their own action
+    /// runs, their state swapped in): read them from a hook outside it.
+    #[access(WorldOnly)]
+    fn player_saved_data(&self, player: PlayerRef) -> Option<Compound>;
     /// Side: both.
     /// `ServerPlayerGameMode.getGameModeForPlayer`; Paper `HumanEntity#getGameMode`.
     /// None for stale, offline or unavailable players (including displaced outer players).

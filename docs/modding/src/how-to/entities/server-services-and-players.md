@@ -500,3 +500,24 @@ reads. `host.set_offline_player_data(uuid, data)` replaces that file whole, the 
 `OfflinePlayerDataRefusal::Online` while the player is connected: change a connected player through the player writes
 (their inventory, ender chest and hands), since their file is written again when they leave. A client or a remote world
 gets `NoServer`, and a file that cannot be written gets `Write`; nothing is changed by a refusal.
+
+### Archiving an online player
+
+`player.saved_data(host)` returns the compound the server would write to an online player's file if it saved now, built
+by the code the autosave and the logout save use: inventory, armour and hands, ender chest, effects, experience, position
+and dimension, `NeoForgeData`, every attachment (with `copy_on_death` or not) and the keys of their file the game keeps as
+they were. It writes nothing and changes nothing. It leaves out a ridden vehicle (`RootVehicle`, which only the logout
+save adds) and the advancements and statistics, which are their own files (`player.advancements(host)`,
+`player.statistics(host)`). It is `None` on a client, for a stale handle or a player who is not online, for a fake
+player, for the LAN host's own player, and inside the player's own turn (a hook their own action runs, with their state
+swapped in); read them from a hook outside it.
+
+It is safe in `living_death`: a player's death is heard with their record as it was, before their drops and before the
+respawn keeps only what crosses death, so a mod can archive the character there. Keep the compound (in the mod's own
+saved data, say) and restore it later, after a bug, in three steps:
+
+1. Kick the player: `player.disconnect(host, reason)`. Their logout save writes their file when the connection closes,
+   at the server's next poll, and `player_logged_out` is heard after it.
+2. From `player_logged_out` on, `host.set_offline_player_data(uuid, archived)` replaces their file with the archived
+   compound. Before, it refuses with `Online` and writes nothing.
+3. They rejoin and load the archived state, attachments included.

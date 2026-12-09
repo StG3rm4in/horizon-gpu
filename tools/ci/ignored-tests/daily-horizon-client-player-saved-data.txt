@@ -1,0 +1,4 @@
+# player_saved_data: an online player's file as a save would write it; these tests read the prepared 26.3 data.
+horizon-client game::native_offline_player_data::tests::saved_data_is_what_a_save_writes_with_every_attachment lib daily resources
+horizon-client game::native_offline_player_data::tests::saved_data_is_none_for_a_player_who_is_not_online lib daily resources
+horizon-client game::native_offline_player_data::tests::saved_data_is_restored_whole_through_the_offline_write lib daily resources
