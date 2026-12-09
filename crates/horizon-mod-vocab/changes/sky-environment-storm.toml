@@ -1,0 +1,3 @@
+ids = ["type:SkyEnvironmentEvent.density", "type:SkyEnvironmentEvent.wind"]
+why = "Adds the precipitation density (1.0 vanilla's heaviest, up to 4.0: more layers of streaks and flakes a weather column) and the wind ([x, z] where it blows to, length 0 to 1: the fall leans and falls faster) a client mod may set in sky_environment, for a thick, slanted blizzard. Client-side and picture-only: nothing is sent, and rain splashes and sounds keep vanilla's."
+migrate = "Nothing to change: additive. A listener that leaves them draws vanilla's rain and snow exactly; a mod that builds a SkyEnvironmentEvent itself gives the two new fields 1.0 and [0.0, 0.0]."

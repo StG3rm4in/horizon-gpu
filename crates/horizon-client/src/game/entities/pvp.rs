@@ -197,12 +197,26 @@ impl Game<'_> {
     /// client mod's (`sky_environment`), else PvP & HUD's weather, else the world's. Gameplay
     /// (riptide, mobs, crops) keeps the world's.
     pub(in crate::game) fn view_weather(&self, partial: f32) -> (f32, f32) {
-        let (_, rain, thunder) = self.view_sky(partial);
+        let (_, rain, thunder, _) = self.view_sky(partial);
         (rain, thunder)
     }
-    /// The day time and the rain and thunder levels the frame draws, `partial` ticks past the last
-    /// tick: PvP & HUD's or the world's, then what a client mod asks for (`sky_environment`).
-    fn view_sky(&self, partial: f32) -> (i64, f32, f32) {
+    /// The rain level and the storm the weather renderer draws the falling rain and snow with:
+    /// [`view_weather`](Self::view_weather)'s rain, and a client mod's precipitation density and
+    /// wind (`sky_environment`), else vanilla's ([`Storm::VANILLA`]).
+    ///
+    /// [`Storm::VANILLA`]: horizon_client::weather::Storm::VANILLA
+    pub(in crate::game) fn view_precipitation(
+        &self,
+        partial: f32,
+    ) -> (f32, horizon_client::weather::Storm) {
+        let (_, rain, _, storm) = self.view_sky(partial);
+        (rain, storm)
+    }
+    /// The day time, the rain and thunder levels and the storm the frame draws, `partial` ticks
+    /// past the last tick: PvP & HUD's or the world's, then what a client mod asks for
+    /// (`sky_environment`).
+    fn view_sky(&self, partial: f32) -> (i64, f32, f32, horizon_client::weather::Storm) {
+        use horizon_client::weather::Storm;
         let tweaks = self.settings.extras.pvp.tweaks;
         let day_time = horizon_client::pvp::view_day_time(
             self.world.day_time,
@@ -213,12 +227,26 @@ impl Game<'_> {
             _ => self.weather_levels(partial),
         };
         if self.remote.is_none() {
-            return (day_time, weather.0, weather.1);
+            return (day_time, weather.0, weather.1, Storm::VANILLA);
         }
         let (mut asked_time, mut rain, mut thunder) = (day_time, weather.0, weather.1);
-        self.native_sky_environment(partial, &mut asked_time, &mut rain, &mut thunder);
-        let (rain, thunder) = asked_weather(weather, (rain, thunder), self.can_have_weather());
-        (asked_time, rain, thunder)
+        let (mut density, mut wind) = (Storm::VANILLA.density, Storm::VANILLA.wind);
+        self.native_sky_environment(
+            partial,
+            &mut asked_time,
+            &mut rain,
+            &mut thunder,
+            &mut density,
+            &mut wind,
+        );
+        let has_weather = self.can_have_weather();
+        let (rain, thunder) = asked_weather(weather, (rain, thunder), has_weather);
+        (
+            asked_time,
+            rain,
+            thunder,
+            asked_storm(density, wind, has_weather),
+        )
     }
     // What the engine reads from PvP & HUD. Every engine use goes through these, so each becomes
     // one engine knob or hook (vanilla's value when nothing is registered) when PvP & HUD leaves
@@ -861,9 +889,40 @@ fn asked_weather(before: (f32, f32), asked: (f32, f32), has_weather: bool) -> (f
     (level(asked.0, before.0), level(asked.1, before.1))
 }
 
+/// The storm a client mod asked for (`sky_environment`'s `density` and `wind`): vanilla's where
+/// the level has no weather, else bounded as [`Storm::new`] bounds it (density 1..=4, a wind at
+/// most 1 long, what isn't finite vanilla's).
+///
+/// [`Storm::new`]: horizon_client::weather::Storm::new
+fn asked_storm(density: f32, wind: [f32; 2], has_weather: bool) -> horizon_client::weather::Storm {
+    use horizon_client::weather::Storm;
+    if !has_weather {
+        return Storm::VANILLA;
+    }
+    Storm::new(density, wind)
+}
+
 #[cfg(test)]
 mod sky_environment_tests {
-    use super::asked_weather;
+    use super::{asked_storm, asked_weather};
+    use horizon_client::weather::{MAX_DENSITY, Storm};
+
+    /// The hook's starting density and wind are vanilla's, a mod's storm is bounded, and a level
+    /// without weather draws vanilla's whatever is asked.
+    #[test]
+    fn a_mods_storm_starts_as_vanillas_and_is_bounded() {
+        let (density, wind) = (Storm::VANILLA.density, Storm::VANILLA.wind);
+        assert_eq!((density, wind), (1.0, [0.0, 0.0]));
+        assert_eq!(asked_storm(density, wind, true), Storm::VANILLA);
+        let blizzard = asked_storm(3.5, [0.0, 0.9], true);
+        assert_eq!((blizzard.density, blizzard.wind), (3.5, [0.0, 0.9]));
+        let wild = asked_storm(40.0, [-8.0, 6.0], true);
+        assert_eq!(wild.density, MAX_DENSITY);
+        assert!((wild.strength() - 1.0).abs() < 1e-6);
+        assert_eq!(asked_storm(f32::NAN, [f32::NAN, 0.0], true), Storm::VANILLA);
+        assert_eq!(asked_storm(0.0, [0.0; 2], true), Storm::VANILLA);
+        assert_eq!(asked_storm(4.0, [1.0, 0.0], false), Storm::VANILLA);
+    }
 
     /// A mod's weather shows where the level has weather, clamped, and a value that isn't finite
     /// keeps the level's.

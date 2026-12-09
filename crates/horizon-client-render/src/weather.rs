@@ -6,6 +6,10 @@
 //! The live renderer repeats UVs inside the atlas sprite in its shader, using
 //! cached coordinate-only [`Parameters`]. The reference [`tile`] path splits
 //! at whole repeats and remains available for CPU callers and parity probes.
+//!
+//! A client mod's [`Storm`] (`sky_environment`'s `density` and `wind`) draws more layers of
+//! quads a column and leans and speeds them up, all on the CPU ([`storm_vertices`]): the shader
+//! is vanilla's, and [`Storm::VANILLA`] emits vanilla's quads.
 use horizon_core::random::{LegacyRandom, RandomSource};
 
 /// `WeatherEffectRenderer.ColumnInstance`.
@@ -216,6 +220,207 @@ pub fn vertices(
         light,
         snow: u32::from(snow),
     })
+}
+
+/// The densest fall a client mod may ask for (`sky_environment`'s `density`): four times
+/// vanilla's heaviest, so at most four quads a column.
+pub const MAX_DENSITY: f32 = 4.0;
+/// The most layers of quads a column draws: one for each whole step of [`MAX_DENSITY`].
+pub const MAX_LAYERS: usize = 4;
+/// How far rain leans at full wind: blocks sideways for each block of fall.
+const RAIN_SLANT: f32 = 0.4;
+/// How far snow leans at full wind: lighter, it is carried further than rain.
+const SNOW_SLANT: f32 = 1.0;
+/// How much faster rain's streaks run at full wind: 1.5 times vanilla's.
+const RAIN_SPEEDUP: f32 = 0.5;
+/// How much faster snow falls at full wind, in vanilla's falls (1/512 of the texture a tick):
+/// four times vanilla's.
+const SNOW_SPEEDUP: f32 = 3.0;
+/// A layer fainter than this would round to no alpha at all and is not drawn.
+const MIN_LAYER_WEIGHT: f32 = 1.0 / 255.0;
+/// Where each layer's quads stand from the column's centre, in blocks (x, z). Layer 0 is
+/// vanilla's; the others stay within the half block [`column_bounds`] pads for.
+const LAYER_OFFSETS: [[f32; 2]; MAX_LAYERS] =
+    [[0.0, 0.0], [0.375, -0.25], [-0.25, 0.375], [-0.375, -0.375]];
+
+/// A client mod's storm for one frame (`sky_environment`'s `density` and `wind`), as the
+/// weather renderer draws it. [`Storm::VANILLA`] draws vanilla's quads bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Storm {
+    /// How many times vanilla's heaviest fall: 1 to [`MAX_DENSITY`]. Each whole step past 1
+    /// draws another layer of quads in every column, the last one as faint as the fraction.
+    pub density: f32,
+    /// Where the wind blows to, east (+x) and south (+z); its length is the strength, 0 (still
+    /// air) to 1 (a gale). Rain and snow lean into it and fall faster.
+    pub wind: [f32; 2],
+}
+impl Default for Storm {
+    fn default() -> Self {
+        Self::VANILLA
+    }
+}
+impl Storm {
+    /// Vanilla's weather: one layer, no wind.
+    pub const VANILLA: Self = Self {
+        density: 1.0,
+        wind: [0.0, 0.0],
+    };
+
+    /// A storm from what a mod asked for: a density that isn't finite draws 1, others are
+    /// clamped to 1..=[`MAX_DENSITY`]; a wind with a part that isn't finite is still air, and
+    /// one longer than 1 is shortened to 1 in the same direction.
+    pub fn new(density: f32, wind: [f32; 2]) -> Self {
+        let density = if density.is_finite() {
+            density.clamp(1.0, MAX_DENSITY)
+        } else {
+            1.0
+        };
+        let wind = if wind.iter().all(|w| w.is_finite()) {
+            let length = wind[0].hypot(wind[1]);
+            if length > 1.0 {
+                wind.map(|w| w / length)
+            } else {
+                wind
+            }
+        } else {
+            [0.0; 2]
+        };
+        Self { density, wind }
+    }
+
+    /// The wind's strength, 0 to 1.
+    pub fn strength(self) -> f32 {
+        self.wind[0].hypot(self.wind[1]).min(1.0)
+    }
+
+    /// How many layers of quads each column draws: 1 for vanilla's, up to [`MAX_LAYERS`].
+    pub fn layers(self) -> usize {
+        (self.density.ceil() as usize).clamp(1, MAX_LAYERS)
+    }
+
+    /// How opaque layer `layer` is, times the rain level: 1 for every whole step of the density,
+    /// the fraction for the last, 0 past it. Layer 0 is always 1.
+    pub fn layer_weight(self, layer: usize) -> f32 {
+        if layer == 0 {
+            return 1.0;
+        }
+        (self.density - layer as f32).clamp(0.0, 1.0)
+    }
+
+    /// How far a streak leans, in blocks (x, z) sideways for each block above the camera: into
+    /// the wind above it and with the wind below it, so that the fall around the camera's eyes
+    /// stays where vanilla draws it. Zero without wind.
+    pub fn slant(self, snow: bool) -> [f32; 2] {
+        let lean = if snow { SNOW_SLANT } else { RAIN_SLANT };
+        self.wind.map(|w| -w * lean)
+    }
+
+    /// `parameters` falling as fast as this wind blows them: at full strength rain's streaks run
+    /// 1.5 times as fast and snow falls 4 times as fast (its downward drift grows; the sideways
+    /// one stays). Unchanged without wind.
+    pub fn faster(self, parameters: Parameters, snow: bool) -> Parameters {
+        let strength = self.strength();
+        if strength == 0.0 {
+            return parameters;
+        }
+        let mut faster = parameters;
+        if snow {
+            // The shader adds `time * drift * 0.001` to v, and vanilla's fall is 1/512 a tick
+            // downward (v decreasing): this much more drift adds SNOW_SPEEDUP falls.
+            faster.snow_drift[1] -= SNOW_SPEEDUP * strength / 512.0 / 0.001;
+        } else {
+            faster.rain_speed *= 1.0 + RAIN_SPEEDUP * strength;
+        }
+        faster
+    }
+
+    /// The camera-relative box [`column_bounds`] made for a column, widened to hold its quads
+    /// leant by the wind (snow's lean, the larger, so that it holds rain too).
+    pub fn bounds(self, (lo, hi): ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
+        let slant = self.slant(true);
+        if slant == [0.0; 2] {
+            return (lo, hi);
+        }
+        let (mut lo, mut hi) = (lo, hi);
+        for (axis, lean) in [(0, slant[0]), (2, slant[1])] {
+            let (a, b) = (lean * lo[1], lean * hi[1]);
+            lo[axis] += a.min(b).min(0.0);
+            hi[axis] += a.max(b).max(0.0);
+        }
+        (lo, hi)
+    }
+}
+
+impl Parameters {
+    /// The parameters of a column's extra layer `layer` (1 and up): the column's own, moved
+    /// along by a fixed step for each layer so that its streaks and flakes don't line up with
+    /// the layer before. Rain's speed stays in vanilla's 3..4 and snow's bases in 0..1.
+    pub fn layer(self, layer: usize) -> Self {
+        let k = layer as f32;
+        let shift = |base: f64, step: f64| (base + step * layer as f64).fract();
+        Self {
+            rain_speed: 3.0 + (self.rain_speed - 3.0 + 0.618_034 * k).fract(),
+            rain_tick_offset: (self.rain_tick_offset + 97.0 * k) % 256.0,
+            snow_base: [
+                shift(self.snow_base[0], 0.381_966_011_250_105),
+                shift(self.snow_base[1], 0.618_033_988_749_895),
+            ],
+            snow_drift: if layer % 2 == 1 {
+                self.snow_drift.map(|d| -d)
+            } else {
+                self.snow_drift
+            },
+        }
+    }
+}
+
+/// [`vertices`] for a column in `storm`: one quad for each of the storm's layers, handed to
+/// `emit` in order. Layer 0 is the column's own quad, the others stand a little aside with
+/// their own [`Parameters::layer`] and an alpha times their [`Storm::layer_weight`]; with wind
+/// every quad leans ([`Storm::slant`]) and falls faster ([`Storm::faster`]).
+/// [`Storm::VANILLA`] emits exactly [`vertices`].
+#[allow(clippy::too_many_arguments)]
+pub fn storm_vertices(
+    column: &Column,
+    parameters: Parameters,
+    snow: bool,
+    camera: [f64; 3],
+    radius: i32,
+    intensity: f32,
+    rect: [f32; 4],
+    storm: Storm,
+    mut emit: impl FnMut([Vertex; 4]),
+) {
+    let slant = storm.slant(snow);
+    let leans = slant != [0.0; 2];
+    for (layer, offset) in LAYER_OFFSETS.iter().enumerate().take(storm.layers()) {
+        let weight = storm.layer_weight(layer);
+        if weight < MIN_LAYER_WEIGHT {
+            continue;
+        }
+        let (parameters, intensity) = if layer == 0 {
+            (parameters, intensity)
+        } else {
+            (parameters.layer(layer), intensity * weight)
+        };
+        let mut quad = vertices(
+            column,
+            storm.faster(parameters, snow),
+            snow,
+            camera,
+            radius,
+            intensity,
+            rect,
+        );
+        if layer != 0 || leans {
+            for vertex in &mut quad {
+                let height = vertex.pos[1];
+                vertex.pos[0] += offset[0] + slant[0] * height;
+                vertex.pos[2] += offset[1] + slant[1] * height;
+            }
+        }
+        emit(quad);
+    }
 }
 
 /// `createRainColumnInstance`.
@@ -509,6 +714,228 @@ mod tests {
                 assert_eq!(a.light, if light_coords == 0 { 0 } else { 0xf0f0 });
             }
         }
+    }
+
+    /// A column off the camera's, and the camera, for the storm tests.
+    fn storm_column() -> (Column, [f64; 3]) {
+        let column = Column {
+            x: 4,
+            z: -3,
+            bottom_y: 60,
+            top_y: 90,
+            u_offset: 0.0,
+            v_offset: 0.0,
+            light_coords: 0xf000f0,
+        };
+        (column, [0.25, 72.5, 0.75])
+    }
+
+    /// Every quad `storm` emits for the storm column.
+    fn storm_quads(storm: Storm, snow: bool) -> Vec<[Vertex; 4]> {
+        let (column, camera) = storm_column();
+        let parameters = Parameters::new(column.x, column.z);
+        let mut quads = Vec::new();
+        let rect = [0.25, 0.5, 0.015625, 0.03125];
+        storm_vertices(
+            &column,
+            parameters,
+            snow,
+            camera,
+            10,
+            1.0,
+            rect,
+            storm,
+            |q| quads.push(q),
+        );
+        quads
+    }
+
+    #[test]
+    fn a_vanilla_storm_emits_vanillas_vertices_bit_for_bit() {
+        let (column, camera) = storm_column();
+        let parameters = Parameters::new(column.x, column.z);
+        for snow in [false, true] {
+            for intensity in [0.3, 1.0] {
+                let rect = [0.1, 0.2, 0.03, 0.04];
+                let expected = vertices(&column, parameters, snow, camera, 10, intensity, rect);
+                for storm in [
+                    Storm::VANILLA,
+                    Storm::default(),
+                    Storm::new(1.0, [-0.0, 0.0]),
+                    Storm::new(f32::NAN, [f32::NAN, 1.0]),
+                ] {
+                    let mut quads = Vec::new();
+                    storm_vertices(
+                        &column,
+                        parameters,
+                        snow,
+                        camera,
+                        10,
+                        intensity,
+                        rect,
+                        storm,
+                        |q| quads.push(q),
+                    );
+                    assert_eq!(quads.len(), 1, "{storm:?}");
+                    assert_eq!(
+                        bytemuck::cast_slice::<Vertex, u8>(&quads[0]),
+                        bytemuck::cast_slice::<Vertex, u8>(&expected),
+                        "{storm:?}, snow {snow}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_storm_is_clamped_to_its_bounds() {
+        assert_eq!(Storm::new(1.0, [0.0, 0.0]), Storm::VANILLA);
+        assert_eq!(Storm::new(f32::NAN, [0.0; 2]).density, 1.0);
+        assert_eq!(Storm::new(f32::INFINITY, [0.0; 2]).density, 1.0);
+        assert_eq!(
+            Storm::new(0.25, [0.0; 2]).density,
+            1.0,
+            "thinner is the rain level's"
+        );
+        assert_eq!(Storm::new(2.5, [0.0; 2]).density, 2.5);
+        assert_eq!(Storm::new(9.0, [0.0; 2]).density, MAX_DENSITY);
+        assert_eq!(Storm::new(1.0, [0.3, -0.4]).wind, [0.3, -0.4]);
+        let gale = Storm::new(1.0, [3.0, 4.0]);
+        assert!((gale.wind[0] - 0.6).abs() < 1e-6 && (gale.wind[1] - 0.8).abs() < 1e-6);
+        assert!((gale.strength() - 1.0).abs() < 1e-6);
+        assert_eq!(Storm::new(1.0, [f32::NAN, 0.5]).wind, [0.0; 2]);
+        assert_eq!(Storm::new(1.0, [0.5, f32::NEG_INFINITY]).wind, [0.0; 2]);
+    }
+
+    #[test]
+    fn density_draws_layers_the_last_one_as_faint_as_its_fraction() {
+        let layers = |density: f32| Storm::new(density, [0.0; 2]).layers();
+        assert_eq!(layers(1.0), 1);
+        assert_eq!(layers(1.5), 2);
+        assert_eq!(layers(2.0), 2);
+        assert_eq!(layers(2.5), 3);
+        assert_eq!(layers(MAX_DENSITY), MAX_LAYERS);
+        let storm = Storm::new(2.5, [0.0; 2]);
+        let weights: Vec<_> = (0..4).map(|l| storm.layer_weight(l)).collect();
+        assert_eq!(weights, [1.0, 1.0, 0.5, 0.0]);
+        // At most four quads a column, whatever is asked; the extra ones stand aside.
+        for snow in [false, true] {
+            let quads = storm_quads(Storm::new(100.0, [0.0; 2]), snow);
+            assert_eq!(quads.len(), MAX_LAYERS);
+            for (layer, quad) in quads.iter().enumerate().skip(1) {
+                assert_ne!(quad[0].pos, quads[0][0].pos, "layer {layer}");
+                assert_eq!(
+                    quad[0].color, quads[0][0].color,
+                    "a whole layer is as opaque"
+                );
+            }
+            let half = storm_quads(Storm::new(2.5, [0.0; 2]), snow);
+            assert_eq!(half.len(), 3);
+            assert!(
+                half[2][0].color >> 24 < half[0][0].color >> 24,
+                "the fraction is fainter"
+            );
+        }
+    }
+
+    #[test]
+    fn layer_parameters_stay_in_vanillas_ranges() {
+        for i in 0..512i32 {
+            let p = Parameters::new(i.wrapping_mul(45_238_971), i.wrapping_mul(-13_761));
+            for layer in 1..MAX_LAYERS {
+                let l = p.layer(layer);
+                // As vanilla's `3 + nextFloat()`, which may round up to 4 in a float.
+                assert!((3.0..=4.0).contains(&l.rain_speed), "{l:?}");
+                assert!((0.0..256.0).contains(&l.rain_tick_offset), "{l:?}");
+                for base in l.snow_base {
+                    // The shader's double helper wants zero or at least 2^-53.
+                    assert!(
+                        base == 0.0 || (2.0f64.powi(-53)..1.0).contains(&base),
+                        "{l:?}"
+                    );
+                }
+                assert_eq!(l.snow_drift.map(f32::abs), p.snow_drift.map(f32::abs));
+            }
+        }
+    }
+
+    #[test]
+    fn wind_leans_the_fall_around_the_camera_and_speeds_it_up() {
+        let east = Storm::new(1.0, [1.0, 0.0]);
+        assert_eq!(east.slant(false), [-RAIN_SLANT, -0.0]);
+        assert_eq!(east.slant(true), [-SNOW_SLANT, -0.0]);
+        for snow in [false, true] {
+            let still = storm_quads(Storm::VANILLA, snow);
+            let windy = storm_quads(east, snow);
+            assert_eq!(windy.len(), 1);
+            for (a, b) in windy[0].iter().zip(&still[0]) {
+                let lean = east.slant(snow)[0] * b.pos[1];
+                assert!((a.pos[0] - (b.pos[0] + lean)).abs() < 1e-5, "{a:?} {b:?}");
+                assert_eq!((a.pos[1], a.pos[2]), (b.pos[1], b.pos[2]));
+                assert_eq!((a.uv, a.color, a.light), (b.uv, b.color, b.light));
+            }
+            // Above the camera the fall comes from upwind (west of its column).
+            let top = windy[0].iter().find(|v| v.pos[1] > 0.0).map(|v| v.pos[0]);
+            let still_top = still[0].iter().find(|v| v.pos[1] > 0.0).map(|v| v.pos[0]);
+            assert!(top < still_top);
+        }
+        let p = Parameters::new(7, 9);
+        let half = Storm::new(1.0, [0.0, 0.5]);
+        assert_eq!(Storm::VANILLA.faster(p, true).snow_drift, p.snow_drift);
+        assert_eq!(Storm::VANILLA.faster(p, false).rain_speed, p.rain_speed);
+        let rain = east.faster(p, false);
+        assert!((rain.rain_speed - p.rain_speed * (1.0 + RAIN_SPEEDUP)).abs() < 1e-5);
+        assert!((half.faster(p, false).rain_speed / p.rain_speed - 1.25).abs() < 1e-5);
+        let snow = east.faster(p, true);
+        assert_eq!(
+            snow.snow_drift[0], p.snow_drift[0],
+            "the sideways drift stays"
+        );
+        // The v drift the shader adds each tick: SNOW_SPEEDUP more of vanilla's 1/512 falls.
+        let extra = (snow.snow_drift[1] - p.snow_drift[1]) * 0.001;
+        assert!((extra + SNOW_SPEEDUP / 512.0).abs() < 1e-6, "{extra}");
+    }
+
+    #[test]
+    fn storm_bounds_hold_leaning_layered_quads() {
+        let camera = [10.25, 72.5, -15.75];
+        let (cx, cz) = (10, -16);
+        for storm in [
+            Storm::new(MAX_DENSITY, [1.0, 0.0]),
+            Storm::new(MAX_DENSITY, [-0.6, 0.8]),
+            Storm::new(3.0, [0.0, -0.3]),
+        ] {
+            for snow in [false, true] {
+                for (dx, dz) in [(-15, -15), (-3, 7), (1, 0), (12, -9), (15, 15)] {
+                    let (x, z) = (cx + dx, cz + dz);
+                    let column = Column {
+                        x,
+                        z,
+                        bottom_y: 58,
+                        top_y: 88,
+                        u_offset: 0.0,
+                        v_offset: 0.0,
+                        light_coords: 0,
+                    };
+                    let (lo, hi) = storm.bounds(column_bounds(x, 58, 88, z, camera));
+                    let p = Parameters::new(x, z);
+                    let rect = [0.0; 4];
+                    let check = |quad: [Vertex; 4]| {
+                        for v in quad {
+                            for axis in 0..3 {
+                                assert!(
+                                    v.pos[axis] >= lo[axis] && v.pos[axis] <= hi[axis],
+                                    "{storm:?} ({dx}, {dz}) {v:?}"
+                                );
+                            }
+                        }
+                    };
+                    storm_vertices(&column, p, snow, camera, 15, 1.0, rect, storm, check);
+                }
+            }
+        }
+        let still = column_bounds(3, 58, 88, 4, camera);
+        assert_eq!(Storm::new(MAX_DENSITY, [0.0; 2]).bounds(still), still);
     }
 
     #[test]

@@ -103,6 +103,8 @@ frame reads the sky, with the frame's `partial` tick and the values the frame wo
 | `day_time` | The level's time of day (or PvP & HUD's view time); write it to show another |
 | `rain` | The rain level from 0 to 1; write it to show more or less rain |
 | `thunder` | The thunder level from 0 to 1; write it to show more or less thunder |
+| `density` | How thick the rain or snow falls: 1.0 (vanilla's heaviest) to 4.0; write it to show a thicker fall |
+| `wind` | `[x, z]`: where the wind blows to (east, south), its length the strength from 0 to 1; write it to slant the fall |
 
 Only the picture follows: the sun, moon and stars, the sky's and fog's colour, the sky's light, clouds, and
 falling rain or snow. The level's own clock and weather, gameplay (crops, mobs, beds) and the server keep
@@ -110,3 +112,37 @@ theirs, and nothing is sent. Rain and thunder count only in a dimension with wea
 keeps the level's value, and the others are clamped to 0..=1. The hook may run more than once a frame, so
 give the same answer each time. Only a client of a world (single player's included) asks it, never the game
 that ticks the world. NeoForge has no counterpart; Java mods change `ClientLevel` with a mixin.
+
+### Blizzards: precipitation density and wind
+
+`density` and `wind` come in as vanilla's (1.0 and `[0.0, 0.0]`), and left so the rain and snow are drawn
+exactly as vanilla draws them. A seasons mod turns a winter thunderstorm into a blizzard from the weather its
+client already receives (the rain and thunder levels) and its own payload saying it is winter:
+
+```rust,ignore
+fn sky_environment(&self, _host: &dyn ClientHost, event: &mut SkyEnvironmentEvent) {
+    if !self.winter.load(Ordering::Relaxed) || event.thunder <= 0.0 {
+        return;
+    }
+    // Up to 3.5 times the snow, in a strong wind from the mod's heading (radians).
+    let storm = event.thunder;
+    event.density = 1.0 + 2.5 * storm;
+    let heading = f32::from_bits(self.heading_bits.load(Ordering::Relaxed));
+    event.wind = [heading.cos() * 0.8 * storm, heading.sin() * 0.8 * storm];
+}
+```
+
+- **Density** draws another layer of streaks or flakes in every weather column for each whole step past 1,
+  the last one as faint as the fraction: 2.5 is two layers and a half-faint third. It still scales with
+  `rain`. Below 1 draws 1 (lower `rain` for a lighter fall), above 4.0 draws 4.0.
+- **Wind** leans the fall into the wind: level with the camera's eyes it falls where vanilla's does, and the
+  higher above or further below, the further it leans (at strength 1, rain 0.4 blocks sideways a block, snow
+  1.0). It also falls faster: at strength 1, rain 1.5 times and snow 4 times as fast. A wind longer than 1 is
+  shortened to 1 in the same direction.
+- A value that is not finite keeps vanilla's, and neither counts in a dimension without weather.
+- Rain splashes and the rain sound keep vanilla's; fog is what shortens the view, so pair a blizzard with
+  `render_fog` or the fog the weather already brings.
+
+Each layer is another quad in every column, so 4.0 costs four times vanilla's weather quads: at the largest
+weather radius (15) at most 3,844 quads, about 1.2 MB of vertices a frame, and four times the blended
+overdraw. Shader packs draw the same quads.

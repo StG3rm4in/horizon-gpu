@@ -493,14 +493,16 @@ impl Game<'_> {
         }
         (out, runs)
     }
-    /// WeatherEffectRenderer: rain and snow columns within the weather radius.
+    /// WeatherEffectRenderer: rain and snow columns within the weather radius, as many layers
+    /// a column and as windswept as a client mod's storm asks (`sky_environment`'s `density` and
+    /// `wind`; vanilla's one upright quad otherwise).
     pub(super) fn weather_geometry(
         &mut self,
         camera: glam::DVec3,
         alpha: f64,
     ) -> Vec<horizon_client::weather::Vertex> {
         use horizon_client::weather;
-        let (intensity, _) = self.view_weather(alpha as f32);
+        let (intensity, storm) = self.view_precipitation(alpha as f32);
         if intensity <= 0.0 {
             return Vec::new();
         }
@@ -535,7 +537,7 @@ impl Game<'_> {
                     continue;
                 }
                 if let Some(view) = view {
-                    let (lo, hi) = weather::column_bounds(x, y0, y1, z, eye);
+                    let (lo, hi) = storm.bounds(weather::column_bounds(x, y0, y1, z, eye));
                     if !view.intersects(glam::Vec3::from_array(lo), glam::Vec3::from_array(hi)) {
                         continue;
                     }
@@ -563,7 +565,8 @@ impl Game<'_> {
                     light_coords: lc,
                 };
                 let r = if snow { snow_tex } else { rain_tex };
-                let vertices = weather::vertices(
+                let out = if snow { &mut snow_vertices } else { &mut rain };
+                weather::storm_vertices(
                     &column,
                     parameters,
                     snow,
@@ -571,12 +574,9 @@ impl Game<'_> {
                     radius,
                     intensity,
                     [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0],
+                    storm,
+                    |quad| out.extend(quad),
                 );
-                if snow {
-                    snow_vertices.extend(vertices);
-                } else {
-                    rain.extend(vertices);
-                }
             }
         }
         // Vanilla draws every rain column before the snow ones.
