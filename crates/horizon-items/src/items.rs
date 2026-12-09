@@ -550,8 +550,21 @@ pub struct Items {
     /// (`EnchantWithLevelsFunction`, `EnchantRandomlyFunction`), and the
     /// station menus share this copy.
     pub enchantments: Arc<crate::enchant::Enchantments>,
+    /// The root's and packs' hidden-item lists (`data/<ns>/hidden_items/`).
+    hidden_lists: Arc<crate::hidden_items::HiddenLists>,
+    /// What those lists hide over this table's items and item tags, worked
+    /// out on the first ask; a change of tags asks again.
+    hidden: std::sync::OnceLock<Arc<HashSet<String>>>,
 }
 impl Items {
+    /// The items the creative tabs and a recipe viewer's item panel leave
+    /// out now: those of the hidden-item lists whose conditions hold against
+    /// this table's items and item tags (on a client, its server's tags).
+    /// The same set for the same table, so a reader can compare by pointer.
+    pub fn hidden_items(&self) -> Arc<HashSet<String>> {
+        let lists = &self.hidden_lists;
+        Arc::clone(self.hidden.get_or_init(|| Arc::new(lists.hidden(self))))
+    }
     /// This table with a server's block and item tags in place of its own
     /// (`ClientboundUpdateTagsPacket`): each tag's members in the order sent,
     /// which is `TagLoader`'s. `None` keeps this table's tags of that kind.
@@ -561,6 +574,8 @@ impl Items {
         item_tags: Option<HashMap<String, Vec<String>>>,
     ) -> Self {
         let mut items = self.clone();
+        // The hidden items read the item tags: asked again over the server's.
+        items.hidden = Default::default();
         if let Some(tags) = block_tags {
             items.block_tag_order = tags.clone();
             items.block_tags = tags
@@ -708,7 +723,10 @@ pub enum TagRegistry {
     Fluid,
 }
 /// Every tag's contents in `TagLoader.tryBuildTag` order (a `LinkedHashSet`).
-/// `overlay` adds a world's data packs over the game's own tag files.
+/// `overlay` adds a world's data packs over the game's own tag files. The
+/// files' `neoforge:conditions` are not evaluated, so the tags are whole before
+/// any condition reads them (`horizon:tag_empty`); a tag file guarded by that
+/// condition is refused rather than silently loaded.
 pub(crate) fn load_tag_lists(
     root: &Path,
     kind: &str,
@@ -720,10 +738,9 @@ pub(crate) fn load_tag_lists(
     fn walk(dir: &Path, namespace: &str, raw: &mut HashMap<String, TagLayers>) -> Result<()> {
         for file in &horizon_world::json_folder::read(dir)?.files {
             let v: Value = serde_json::from_slice(file.bytes()?)?;
-            raw.insert(
-                format!("{namespace}:{}", file.name),
-                TagLayers::from_file(&v),
-            );
+            let id = format!("{namespace}:{}", file.name);
+            horizon_world::conditions::check_tag_file(&v, &id)?;
+            raw.insert(id, TagLayers::from_file(&v));
         }
         Ok(())
     }
@@ -745,6 +762,7 @@ pub(crate) fn load_tag_lists(
             let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
                 continue;
             };
+            horizon_world::conditions::check_tag_file(&v, &id)?;
             raw.entry(id.to_owned()).or_default().push(&v);
         }
     }
@@ -1186,6 +1204,8 @@ impl Items {
             songs: load_songs(root, overlay),
             instruments: load_instruments(root, overlay),
             enchantments,
+            hidden_lists: Arc::new(crate::hidden_items::HiddenLists::load(root, overlay)),
+            hidden: Default::default(),
         })
     }
     /// Use the server's loaded loot-table snapshot for item and block drops.
@@ -1252,6 +1272,8 @@ impl Items {
             songs: HashMap::new(),
             instruments: HashMap::new(),
             enchantments: Arc::new(crate::enchant::Enchantments::default()),
+            hidden_lists: Default::default(),
+            hidden: Default::default(),
         }
     }
     /// An item table with only tags, for unit tests of item rules.
@@ -1273,6 +1295,7 @@ impl Items {
             TagRegistry::Item => (&mut self.item_tags, &mut self.item_tag_order),
             TagRegistry::Fluid => (&mut self.fluid_tags, &mut self.fluid_tag_order),
         };
+        self.hidden = Default::default();
         *sets = tags
             .iter()
             .map(|(tag, members)| (tag.clone(), members.iter().cloned().collect()))

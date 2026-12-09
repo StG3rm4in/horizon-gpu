@@ -23,7 +23,7 @@ lifetime and are not conditional data files.
 server-mod IDs, including active code-only native and WebAssembly mods, plus
 `minecraft` always. Client-only, disabled and refused packages are absent;
 resource namespaces are not mod IDs. Other supported forms are `neoforge:true`,
-`neoforge:not` (`value`), and `neoforge:and` / `neoforge:or` (`values`). A namespace
+`neoforge:false`, `neoforge:not` (`value`), and `neoforge:and` / `neoforge:or` (`values`). A namespace
 is owned only when a loaded mod registered at least one condition in it. Unknown
 names there refuse reload, naming the file, condition and mod, at any depth in
 these trees.
@@ -38,3 +38,52 @@ changed enabled IDs together with the data generation, including command predica
 and item modifiers; retained readers keep
 their old snapshot. Callback errors also refuse publication and keep the previous
 usable generation. Native and wasm registrations use the same route.
+
+## Conditions on items and item tags
+
+Recipes and [hidden-item lists](../content-mods.md) also answer three conditions
+on the load's items and item tags:
+
+- `neoforge:item_exists` (`item`): the item is registered.
+- `neoforge:tag_empty` (`tag`): the item tag holds no item.
+- `horizon:tag_empty` (`tag`, optional `except`): the item tag holds no item
+  other than those `except` lists. It is NeoForge's `tag_empty` with exceptions,
+  for a mod whose own item is in the tag it asks about.
+
+A tag counts only the items that are there: an optional entry
+(`{"id": "magic:salt", "required": false}`) for a mod that isn't loaded doesn't
+make it non-empty. A tag nobody defines is empty. Bare ids are vanilla's, and a
+`#` before the tag is allowed. A shared function such as salt is one convention
+tag, `#c:dusts/salt`, that every salt joins; nutrition loads its own salt recipe
+only while no other salt is there:
+
+```json
+{
+  "type": "minecraft:crafting_shapeless",
+  "ingredients": ["minecraft:water_bucket", "#minecraft:coals"],
+  "result": {"id": "nutrition:salt", "count": 2},
+  "neoforge:conditions": [
+    {"type": "horizon:tag_empty", "tag": "c:dusts/salt", "except": ["nutrition:salt"]}
+  ]
+}
+```
+
+Its [hidden-item list](../content-mods.md) carries the opposite condition, so the
+salt also leaves the creative tabs and the recipe viewer's item list while
+another salt is there.
+
+The tags these conditions read are the same load's: the root's tag files
+(vanilla's and the content mods', merged when the mods' root is built) with the
+world's data packs' over them, so a pack that adds an item to `#c:dusts/salt`
+leaves the recipe out at that `/reload`. Item tags are complete before any
+condition reads them, because an item tag file's own `neoforge:conditions` are
+not evaluated. So a tag can't hang on a tag: a tag file guarded by
+`horizon:tag_empty` is refused, naming it, when the mods' root is built or the
+item tags load.
+
+Anywhere else that has no items to ask (a loot table, an advancement, a tag of
+another registry), `horizon:tag_empty` is an error naming the file: the file is
+left out, and a reload that collects condition errors (recipes do) is refused.
+A `tag` that isn't a string or an `except` that isn't a list of ids is the same
+error. `neoforge:item_exists` and `neoforge:tag_empty` there stay unknown, as
+before, and leave the file out.

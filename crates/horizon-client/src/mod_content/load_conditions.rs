@@ -264,6 +264,12 @@ pub fn build_with_conditions(
                     let Some(J::Arr(values)) = doc.get("values") else {
                         return Err(format!("{}: {file}: no values", m.id).into());
                     };
+                    // The merge drops a mod tag's conditions; one on tags can't hold here.
+                    if doc.get("neoforge:conditions").is_some() {
+                        let value = serde_json::to_value(&doc)?;
+                        let path = format!("mod {}: {file}", m.id);
+                        horizon_world::conditions::check_tag_file(&value, &path)?;
+                    }
                     let replace = doc.get("replace") == Some(&J::Bool(true));
                     let ns = file.split('/').nth(1).unwrap_or_default();
                     let shared = !m.content.namespaces.iter().any(|n| n == ns);

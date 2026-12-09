@@ -15,6 +15,7 @@ use horizon_client::{
     ui::EditBox,
 };
 use mod_api::{PanelStyle, Stack as BrowserStack};
+use std::{collections::HashSet, sync::Arc};
 
 /// One slot of the panel, in GUI pixels.
 const SLOT: f32 = 18.0;
@@ -71,8 +72,11 @@ pub(super) struct Panel {
     versions: u64,
     /// The items' owner and version they were made from.
     of: Option<(Owner, u64)>,
-    /// The mod's items as stacks; `None` for an item the game doesn't have.
-    stacks: Vec<Option<ItemStack>>,
+    /// The mod's items as stacks, each with its index in the mod's list;
+    /// `None` for an item the game doesn't have. Hidden items are left out.
+    stacks: Vec<(usize, Option<ItemStack>)>,
+    /// The hidden items (`Items::hidden_items`) `stacks` were made with.
+    hidden: Arc<HashSet<String>>,
     page: usize,
     pub(super) search: Option<EditBox>,
     /// The search text the mod last heard.
@@ -364,15 +368,13 @@ impl Game<'_> {
         if self.screen == Screen::Creative && of.0.native_id() != "recipes" {
             return None;
         }
-        if self.panel.of.as_ref() != Some(&of) {
-            let items = world_items!(self);
-            let stacks = shown
-                .items
-                .iter()
-                .map(|s| browser_stack(items, s))
-                .collect();
+        let items = world_items!(self);
+        let hidden = items.hidden_items();
+        if self.panel.of.as_ref() != Some(&of) || !Arc::ptr_eq(&self.panel.hidden, &hidden) {
+            let stacks = panel_stacks(items, &shown.items, &hidden);
             let shown = shown.recipes.clone();
             self.panel.stacks = stacks;
+            self.panel.hidden = hidden;
             // The same title again (the mod updating its buttons) keeps the page.
             let old = self.panel.recipes.take();
             self.panel.recipes = shown
@@ -492,7 +494,7 @@ impl Game<'_> {
         let items = &self.panel_shown()?.items;
         Some((items.get(index)?.clone(), stack))
     }
-    /// The panel's item under the pointer: its index and stack.
+    /// The panel's item under the pointer: its index in the mod's list and its stack.
     fn browser_hovered(&self, layout: &Layout) -> Option<(usize, ItemStack)> {
         if self.panel.recipes.is_some() {
             return None;
@@ -503,8 +505,8 @@ impl Game<'_> {
             if !inside(self.cursor, [x, y, SLOT, SLOT]) {
                 return None;
             }
-            let stack = self.panel.stacks.get(first + n)?.clone()?;
-            Some((first + n, stack))
+            let (index, stack) = self.panel.stacks.get(first + n)?;
+            Some((*index, stack.clone()?))
         })
     }
     fn browser_search(&mut self, layout: &Layout) -> &mut EditBox {
@@ -621,7 +623,7 @@ impl Game<'_> {
         }
         let first = page * layout.per_page();
         for n in 0..layout.per_page() {
-            let Some(stack) = self.panel.stacks.get(first + n) else {
+            let Some((_, stack)) = self.panel.stacks.get(first + n) else {
                 break;
             };
             let Some(stack) = stack.clone() else {
@@ -961,6 +963,25 @@ impl Game<'_> {
     }
 }
 
+/// A mod's panel items as stacks, each with its index in the mod's list, so
+/// a click still names the item the mod sent. The data's hidden-item lists
+/// (`Items::hidden_items`) keep theirs off the panel, as off the creative tabs.
+fn panel_stacks(
+    items: &horizon_client::items::Items,
+    sent: &[BrowserStack],
+    hidden: &HashSet<String>,
+) -> Vec<(usize, Option<ItemStack>)> {
+    let mut stacks = Vec::with_capacity(sent.len());
+    for (index, s) in sent.iter().enumerate() {
+        let id = mod_api::__private::item_key_id(s.item);
+        if id.is_some_and(|id| hidden.contains(id)) {
+            continue;
+        }
+        stacks.push((index, browser_stack(items, s)));
+    }
+    stacks
+}
+
 /// A mod's item as a stack: an item the game has, its components read as
 /// `/give` reads them (ones it can't read are left out).
 pub(super) fn browser_stack(
@@ -1034,6 +1055,28 @@ mod tests {
             note: String::new(),
             action: Some(true),
         }
+    }
+
+    /// A hidden item is off a viewer's panel and back once it isn't hidden;
+    /// the others keep the index the mod sent them at, which clicks report.
+    #[test]
+    fn hidden_items_are_off_the_panel_and_clicks_keep_the_mods_index() {
+        keys();
+        let items = horizon_client::items::Items::empty();
+        let sent = [
+            stack("minecraft:stone"),
+            stack("minecraft:dirt"),
+            stack("minecraft:oak_log"),
+        ];
+        let indices = |hidden: &[&str]| -> Vec<usize> {
+            let hidden: std::collections::HashSet<String> =
+                hidden.iter().map(|id| (*id).to_owned()).collect();
+            let stacks = super::panel_stacks(&items, &sent, &hidden);
+            stacks.into_iter().map(|(index, _)| index).collect()
+        };
+        assert_eq!(indices(&["minecraft:dirt"]), [0, 2]);
+        assert_eq!(indices(&["minecraft:stone", "minecraft:oak_log"]), [1]);
+        assert_eq!(indices(&[]), [0, 1, 2]);
     }
 
     #[test]

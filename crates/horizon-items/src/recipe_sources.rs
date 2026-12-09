@@ -9,8 +9,11 @@ use std::{
 };
 
 /// The items and item tags of the root a recipe load reads, for the
-/// `neoforge:item_exists` and `neoforge:tag_empty` conditions. Read on the
-/// first condition that asks, so a load without them never reads them.
+/// `neoforge:item_exists`, `neoforge:tag_empty` and `horizon:tag_empty`
+/// conditions. Read on the first condition that asks, so a load without them
+/// never reads them. The tags are this load's own (`root` and the world's
+/// packs in `overlay`), complete before any recipe condition reads them:
+/// item tag files evaluate no conditions (`items::load_tag_lists`).
 struct RootItems<'a> {
     root: &'a Path,
     overlay: PackOverlay<'a>,
@@ -44,6 +47,14 @@ impl horizon_world::conditions::ItemFacts for RootItems<'_> {
 
     fn item_tag_empty(&self, tag: &str) -> Option<bool> {
         Some(self.facts()?.1.get(tag).is_none_or(HashSet::is_empty))
+    }
+
+    fn item_tag_empty_except(&self, tag: &str, except: &[&str]) -> Option<bool> {
+        // A tag nobody defines is empty.
+        let Some(members) = self.facts()?.1.get(tag) else {
+            return Some(true);
+        };
+        Some(members.iter().all(|id| except.contains(&id.as_str())))
     }
 }
 
@@ -233,6 +244,60 @@ mod tests {
                 "gem:tin_fallback"
             ]
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `horizon:tag_empty` reads the item tags of the same load, the world's
+    /// packs' over the root's: nutrition's salt recipe loads while
+    /// `#c:dusts/salt` holds only its own salt (Magic's optional entry names an
+    /// item that isn't there), and is left out once another salt is in the tag.
+    #[test]
+    fn horizon_tag_empty_reads_the_same_loads_tags() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-recipe-tag-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |path: &str, v: &Value| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, serde_json::to_vec(v).unwrap()).unwrap();
+        };
+        let enabled = horizon_mod_package::enabled::EnabledMods::new([(
+            "nutrition".to_owned(),
+            horizon_mod_package::manifest::Side::Both,
+        )]);
+        write(
+            horizon_mod_package::enabled::MARKER,
+            &serde_json::to_value(&enabled).unwrap(),
+        );
+        write(crate::content_namespaces::MARKER, &json!(["nutrition"]));
+        let items = json!({"minecraft:water_bucket": {}, "minecraft:sugar": {},
+            "nutrition:salt": {}});
+        write("items.json", &items);
+        let tag = json!({"values": ["nutrition:salt", {"id": "magic:salt", "required": false}]});
+        write("data/c/tags/item/dusts/salt.json", &tag);
+        fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let recipe = json!({"type": "minecraft:crafting_shapeless",
+            "ingredients": ["minecraft:water_bucket"], "result": {"id": "nutrition:salt"},
+            "neoforge:conditions": [{"type": "horizon:tag_empty", "tag": "c:dusts/salt",
+                "except": ["nutrition:salt"]}]});
+        write("data/nutrition/recipe/salt.json", &recipe);
+        let loaded = |overlay: &PackOverlay| -> Vec<String> {
+            let sources = sources(&root, overlay).unwrap();
+            sources.into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(loaded(&PackOverlay::NONE), ["nutrition:salt"]);
+        // A world pack puts another item in the tag: the same load sees it.
+        let pack = json!({"values": ["minecraft:sugar"]});
+        let files = vec![(
+            "tags/c:item/dusts/salt".to_owned(),
+            vec![serde_json::to_vec(&pack).unwrap()],
+        )];
+        assert!(loaded(&PackOverlay::new(&files)).is_empty());
+        // Magic's salt is there: its optional entry now counts.
+        let items = json!({"minecraft:water_bucket": {}, "nutrition:salt": {},
+            "magic:salt": {}});
+        write("items.json", &items);
+        assert!(loaded(&PackOverlay::NONE).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }

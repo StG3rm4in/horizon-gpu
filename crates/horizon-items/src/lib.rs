@@ -17,6 +17,7 @@ pub mod enchant;
 pub mod equipment;
 pub mod firework;
 pub mod flowers;
+pub mod hidden_items;
 pub mod item_abilities;
 pub mod item_data;
 pub mod item_nbt;

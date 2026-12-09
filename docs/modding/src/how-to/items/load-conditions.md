@@ -44,6 +44,10 @@ reevaluates the entry. Handlers must not mutate live data. A native handler
 panic becomes a named reload error ("handler panicked"), keeping the previous
 usable data. A wasm trap follows the runtime's normal failure policy.
 
+A handler sees only its JSON, not the load's items or tags. To ask whether a tag
+holds another mod's item, use the built-in `horizon:tag_empty` (`tag`, `except`)
+in a recipe or a hidden-item list ([conditional data](conditional-data.md)).
+
 `true` loads the entry; `false` omits it, without exposing a lower pack's
 version. A callback error refuses the reload and names the file. The previous
 usable recipe and resource generation stays installed.

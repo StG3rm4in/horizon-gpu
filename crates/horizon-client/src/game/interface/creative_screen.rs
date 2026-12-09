@@ -7,11 +7,15 @@ impl Game<'_> {
     /// and the Operator Items Tab option) given to `tryRefreshInvalidatedTabs`,
     /// as the screen's constructor and `containerTick` do. When the tabs need
     /// building, each item tab asks the mods for their stacks
-    /// (`BuildCreativeModeTabContentsEvent`) before the build takes them.
+    /// (`BuildCreativeModeTabContentsEvent`) before the build takes them. The
+    /// items the data's hidden-item lists hide now, over the world's item tags
+    /// (a server's, on a client), are left out of every tab.
     pub(super) fn refresh_creative_tabs(&mut self) {
         let permissions = self.can_use_game_master_blocks() && self.settings.operator_items_tab;
         let enchantments = Arc::clone(self.item_enchantments());
         self.creative_screen.set_enchantments(enchantments);
+        let hidden = world_items!(self).hidden_items();
+        self.creative_screen.set_hidden(hidden);
         let Some(tabs) = self.creative_screen.tabs_to_build(permissions) else {
             return;
         };

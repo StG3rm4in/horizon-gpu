@@ -4,7 +4,10 @@
 //! for cross-mod recipes — a recipe for another mod's material only makes
 //! sense to load when that mod's data is in the root.
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// Enabled package IDs captured by the engine for one owning data load.
 /// Readers share this immutable view; they never recover IDs from namespaces.
@@ -138,7 +141,7 @@ impl LoadConditions {
     }
 
     /// [`Self::allows_id`] for a load that knows its items and item tags, so
-    /// `neoforge:item_exists` and `neoforge:tag_empty` are answered.
+    /// `neoforge:item_exists`, `neoforge:tag_empty` and [`TAG_EMPTY`] are answered.
     pub fn allows_id_with_items(
         &self,
         file: &Value,
@@ -185,15 +188,22 @@ impl LoadConditions {
             // The ordinary path uses only borrowed nodes and a boolean. No path,
             // argument copy, name set, cache key or diagnostics lock is needed.
             let mut unknown = false;
-            let answer = evaluate(
+            let answer = match evaluate(
                 file,
                 &loaded,
                 items,
                 &|_, _| None,
                 &BTreeMap::new(),
                 &mut |_| unknown = true,
-            )
-            .expect("empty lookup cannot fail");
+            ) {
+                Ok(answer) => answer,
+                // Only a built-in's misuse fails here (`horizon:tag_empty`
+                // without the load's items, or bad arguments): the file is out.
+                Err(error) => {
+                    self.report_error(&context(), &error);
+                    return false;
+                }
+            };
             if !unknown {
                 return answer;
             }
@@ -263,6 +273,24 @@ impl LoadConditions {
             .or_default()
             .clone();
         *cell.get_or_init(answer)
+    }
+
+    /// A file's condition failed outside a registered candidate: a load with
+    /// diagnostics refuses at its `check_errors`, the vanilla view logs it.
+    fn report_error(&self, path: &str, error: &str) {
+        let error = format!("{path}: {error}");
+        match &self.diagnostics.0 {
+            Some(state) => {
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !state.errors.contains(&error) {
+                    log::error!("{error}");
+                    state.errors.push(error);
+                }
+            }
+            None => log::error!("{error}"),
+        }
     }
 
     fn report_unknown(&self, path: &str, names: BTreeSet<String>) {
@@ -376,11 +404,51 @@ pub type ModLoaded<'a> = dyn Fn(&str) -> bool + 'a;
 
 /// The items and item tags of the owning data load, which NeoForge's
 /// `neoforge:item_exists` (`item`) and `neoforge:tag_empty` (`tag`, an item
-/// tag) ask about. `None` means the load can't tell; the condition then stays
-/// unknown, as in a load that has no item facts at all.
+/// tag) and Horizon's [`TAG_EMPTY`] ask about. `None` means the load can't
+/// tell; the condition then stays unknown, as in a load that has no item facts
+/// at all (where [`TAG_EMPTY`] is an error instead).
 pub trait ItemFacts {
     fn item_exists(&self, id: &str) -> Option<bool>;
     fn item_tag_empty(&self, tag: &str) -> Option<bool>;
+    /// Whether item tag `tag` holds no item but those of `except`
+    /// ([`TAG_EMPTY`]). Without `except` it is `item_tag_empty`; a load that
+    /// can't tell the members apart leaves a condition with `except` unknown.
+    fn item_tag_empty_except(&self, tag: &str, except: &[&str]) -> Option<bool> {
+        if except.is_empty() {
+            self.item_tag_empty(tag)
+        } else {
+            None
+        }
+    }
+}
+
+/// Horizon's `{"type": "horizon:tag_empty", "tag": "c:dusts/salt", "except":
+/// ["nutrition:salt"]}`: true when the item tag holds no item other than
+/// those `except` lists (NeoForge's `neoforge:tag_empty` with exceptions). A
+/// tag nobody defines is empty. Only a load that knows its items answers it
+/// (recipes, hidden-item lists); anywhere else, a tag file included, it is an
+/// error, since a tag can't be built from a condition on tags.
+pub const TAG_EMPTY: &str = "horizon:tag_empty";
+
+/// Refuse [`TAG_EMPTY`] anywhere in a tag file's `neoforge:conditions`: the
+/// tags it would read are the ones this file helps build. `path` names the file.
+pub fn check_tag_file(file: &Value, path: &str) -> Result<(), String> {
+    fn names_tag_empty(node: &Value) -> bool {
+        match node {
+            Value::Object(map) => {
+                map.get("type").and_then(Value::as_str) == Some(TAG_EMPTY)
+                    || map.values().any(names_tag_empty)
+            }
+            Value::Array(list) => list.iter().any(names_tag_empty),
+            _ => false,
+        }
+    }
+    match file.get("neoforge:conditions") {
+        Some(conditions) if names_tag_empty(conditions) => Err(format!(
+            "{path}: {TAG_EMPTY} can't guard a tag file: it reads the item tags this file builds"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A condition's item or tag id with vanilla's default namespace.
@@ -392,10 +460,37 @@ fn resource_id(id: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Evaluate built-in conditions with an empty registration lookup.
+/// [`TAG_EMPTY`]'s tag (a leading `#` allowed) and the items it doesn't count.
+fn tag_empty_arguments(c: &Value) -> Result<(Cow<'_, str>, Vec<Cow<'_, str>>), String> {
+    let Some(tag) = c["tag"].as_str() else {
+        return Err(format!("{TAG_EMPTY} needs a `tag` string"));
+    };
+    let mut except = Vec::new();
+    match c.get("except") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for id in list {
+                let Some(id) = id.as_str() else {
+                    return Err(format!("{TAG_EMPTY}: `except` lists item ids"));
+                };
+                except.push(resource_id(id));
+            }
+        }
+        Some(_) => return Err(format!("{TAG_EMPTY}: `except` is a list of item ids")),
+    }
+    Ok((resource_id(tag.strip_prefix('#').unwrap_or(tag)), except))
+}
+
+/// Evaluate built-in conditions with an empty registration lookup. A
+/// built-in that can't be answered here ([`TAG_EMPTY`]) is logged and fails.
 pub fn conditions_hold(v: &Value, loaded: &ModLoaded) -> bool {
-    conditions_hold_with_lookup(v, loaded, &|_, _| None, &BTreeMap::new())
-        .expect("empty condition lookup cannot fail")
+    match conditions_hold_with_lookup(v, loaded, &|_, _| None, &BTreeMap::new()) {
+        Ok(answer) => answer,
+        Err(error) => {
+            log::error!("{error}");
+            false
+        }
+    }
 }
 
 /// The shared evaluator, including engine-provided registered conditions.
@@ -460,6 +555,17 @@ fn evaluate(
                     }
                 }
                 known.then_some(answer)
+            }
+            Some(TAG_EMPTY) => {
+                let Some(facts) = items else {
+                    return Err(format!(
+                        "{TAG_EMPTY} reads item tags, which only recipes and hidden-item \
+                         lists are loaded with"
+                    ));
+                };
+                let (tag, except) = tag_empty_arguments(c)?;
+                let except: Vec<&str> = except.iter().map(|id| &**id).collect();
+                facts.item_tag_empty_except(&tag, &except)
             }
             Some(name) => match lookup(name, c) {
                 Some(answer) => Some(answer?),
@@ -592,6 +698,86 @@ mod tests {
         let without = Present(&[]);
         assert!(conditions.allows_id_with_items(&file, "recipe", "gem:x", Some(&with)));
         assert!(!conditions.allows_id_with_items(&file, "recipe", "gem:x", Some(&without)));
+    }
+
+    /// `#c:dusts/salt` holding these salts; every other tag is undefined.
+    struct Salts(&'static [&'static str]);
+    impl ItemFacts for Salts {
+        fn item_exists(&self, id: &str) -> Option<bool> {
+            Some(self.0.contains(&id))
+        }
+        fn item_tag_empty(&self, tag: &str) -> Option<bool> {
+            self.item_tag_empty_except(tag, &[])
+        }
+        fn item_tag_empty_except(&self, tag: &str, except: &[&str]) -> Option<bool> {
+            let members: &[&str] = if tag == "c:dusts/salt" { self.0 } else { &[] };
+            Some(members.iter().all(|id| except.contains(id)))
+        }
+    }
+
+    /// `horizon:tag_empty` with and without another salt in the tag, its
+    /// `except` list, an undefined tag, and the hide list's `not` of it.
+    #[test]
+    fn horizon_tag_empty_counts_the_items_except_does_not_list() {
+        let conditions = LoadConditions::new(["nutrition"]);
+        let allows = |items: &Salts, c: &Value| {
+            let file = json!({"neoforge:conditions": [c]});
+            conditions.allows_id_with_items(&file, "recipe", "nutrition:salt", Some(items))
+        };
+        let alone = Salts(&["nutrition:salt"]);
+        let with_magic = Salts(&["nutrition:salt", "magic:salt"]);
+        let own = json!({"type": "horizon:tag_empty", "tag": "c:dusts/salt",
+            "except": ["nutrition:salt"]});
+        assert!(allows(&alone, &own));
+        assert!(!allows(&with_magic, &own));
+        // Without `except` every member counts; a `#` before the tag is read too.
+        let any = json!({"type": "horizon:tag_empty", "tag": "#c:dusts/salt"});
+        assert!(!allows(&alone, &any));
+        let both = json!({"type": "horizon:tag_empty", "tag": "c:dusts/salt",
+            "except": ["nutrition:salt", "magic:salt"]});
+        assert!(allows(&with_magic, &both));
+        // A tag nobody defines is empty.
+        let undefined = json!({"type": "horizon:tag_empty", "tag": "c:dusts/sugar"});
+        assert!(allows(&with_magic, &undefined));
+        // The hidden-item list's condition is the recipe's, negated.
+        let other_salt = json!({"type": "neoforge:not", "value": own});
+        assert!(allows(&with_magic, &other_salt));
+        assert!(!allows(&alone, &other_salt));
+    }
+
+    /// Where the load has no items (a tag file, a loot table) the condition is an
+    /// error: a load with diagnostics refuses naming the file, the vanilla view
+    /// leaves the file out. Bad arguments are errors too.
+    #[test]
+    fn horizon_tag_empty_without_the_loads_items_is_an_error() {
+        let file = json!({"neoforge:conditions": [{"type": "neoforge:not",
+            "value": {"type": "horizon:tag_empty", "tag": "c:dusts/salt"}}]});
+        assert!(!LoadConditions::vanilla().allows(&file));
+        assert!(!conditions_hold(&file, &loaded));
+        let reload = LoadConditions::new([]).with_diagnostics();
+        assert!(!reload.allows_file(&file, "data/gem/loot_table/x.json"));
+        let error = reload.check_errors().unwrap_err();
+        assert!(error.contains("data/gem/loot_table/x.json"));
+        assert!(error.contains("horizon:tag_empty"));
+        let bad = json!({"neoforge:conditions": [{"type": "horizon:tag_empty",
+            "tag": "c:dusts/salt", "except": "nutrition:salt"}]});
+        let reload = LoadConditions::new([]).with_diagnostics();
+        assert!(!reload.allows_id_with_items(&bad, "recipe", "gem:x", Some(&Salts(&[]))));
+        assert!(reload.check_errors().unwrap_err().contains("`except`"));
+    }
+
+    /// A tag file can't be guarded by a condition on tags, at any depth.
+    #[test]
+    fn a_tag_file_guarded_by_tag_empty_is_refused() {
+        let tag = json!({"neoforge:conditions": [{"type": "neoforge:or", "values": [
+            {"type": "neoforge:false"},
+            {"type": "horizon:tag_empty", "tag": "c:dusts/salt"}]}],
+            "values": ["nutrition:salt"]});
+        let error = check_tag_file(&tag, "data/c/tags/item/dusts/salt.json").unwrap_err();
+        assert!(error.contains("data/c/tags/item/dusts/salt.json"));
+        let plain = json!({"neoforge:conditions": [{"type": "neoforge:true"}], "values": []});
+        assert_eq!(check_tag_file(&plain, "t"), Ok(()));
+        assert_eq!(check_tag_file(&json!({"values": []}), "t"), Ok(()));
     }
 
     fn loaded(id: &str) -> bool {

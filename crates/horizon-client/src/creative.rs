@@ -4,7 +4,7 @@
 use crate::{Result, enchant::Enchantments, items::ItemStack, lang, ui::EditBox};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     hash::{BuildHasher, Hasher, RandomState},
     path::Path,
@@ -158,6 +158,9 @@ pub struct Creative {
     lines_cache: Mutex<Option<(u64, Arc<[Vec<String>]>)>>,
     /// The packs' Polytone creative tab modifiers, applied by `rebuild`.
     pack: Vec<crate::polytone_creative_tabs::TabModifier>,
+    /// The items no tab lists, the search tab included, whoever added them
+    /// (`Items::hidden_items`, from the data's hidden-item lists).
+    hidden: Arc<HashSet<String>>,
 }
 /// A text component's text, its colour (a name, or `#rrggbb`) and whether the
 /// text is a `translate` key, to be resolved when drawn.
@@ -482,6 +485,7 @@ impl Creative {
             shown: Mutex::new(None),
             lines_cache: Mutex::new(None),
             pack: Vec::new(),
+            hidden: Arc::default(),
         };
         creative.rebuild();
         creative
@@ -492,10 +496,11 @@ impl Creative {
     /// shown with a stack (`CreativeModeTab.shouldDisplay`). The stacks mods
     /// added (`added`) follow each tab's own, then join the end of the search
     /// tab; a stack already listed there (same item and components) and an
-    /// empty one are left out.
+    /// empty one are left out. A hidden item is in no tab.
     fn rebuild(&mut self) {
         let permissions = self.permissions;
         let keep = |operator: bool| permissions || !operator;
+        let hidden = Arc::clone(&self.hidden);
         let usable = |s: &&ItemStack| s.count > 0 && s.item.as_ref() != "minecraft:air";
         let added = &self.added;
         self.tabs = self
@@ -517,6 +522,7 @@ impl Creative {
                     ..e.tab.header()
                 };
                 self.apply_pack(&mut tab);
+                tab.items.retain(|s| !hidden.contains(s.item.as_ref()));
                 (!e.category || !tab.items.is_empty()).then_some(tab)
             })
             .collect();
@@ -524,10 +530,14 @@ impl Creative {
         (self.search_items, self.search_index) = self
             .exported_search
             .iter()
-            .filter(|(_, _, o)| keep(*o))
+            .filter(|(s, _, o)| keep(*o) && !hidden.contains(s.item.as_ref()))
             .map(|(s, e, _)| (s.clone(), e.clone()))
             .unzip();
-        let stacks = added.iter().flat_map(|(_, stacks)| stacks).filter(usable);
+        let stacks = added
+            .iter()
+            .flat_map(|(_, stacks)| stacks)
+            .filter(usable)
+            .filter(|s| !hidden.contains(s.item.as_ref()));
         append_unique_stacks(&mut self.search_items, stacks, |stack| {
             // No exported tooltip lines or tags: searched by its name.
             let (namespace, path) = split_id(&java_lower(&stack.item));
@@ -538,6 +548,17 @@ impl Creative {
             });
         });
         self.forget_items();
+    }
+    /// The items no tab lists now (`Items::hidden_items`): the tabs are built
+    /// again when they change, keeping the stacks the mods added, which come
+    /// back once their item is no longer hidden.
+    pub fn set_hidden(&mut self, hidden: Arc<HashSet<String>>) {
+        if Arc::ptr_eq(&self.hidden, &hidden) || *self.hidden == *hidden {
+            return;
+        }
+        self.hidden = hidden;
+        self.rebuild();
+        self.selected = self.selected.min(self.tabs.len().saturating_sub(1));
     }
     /// The packs' Polytone creative tab modifiers (wiki "Creative Tab Modifiers"): the tabs are
     /// built again with them.
@@ -1842,6 +1863,37 @@ mod tests {
             ids(&c.items(&names)),
             ["minecraft:stone", "ae2:sky_stone_block"]
         );
+    }
+
+    /// A hidden item (a hidden-item list's) leaves its tab and the search tab,
+    /// a mod's stack included, and comes back once it isn't hidden.
+    #[test]
+    fn hidden_items_leave_the_tabs_until_shown_again() {
+        let mut c = with_operator_tab();
+        let names = Names::default();
+        refresh_with(&mut c, false, &names, &|tab, _| match tab {
+            "minecraft:building_blocks" => vec![ItemStack::new("nutrition:salt", 1)],
+            _ => Vec::new(),
+        });
+        let salt = ["minecraft:stone", "nutrition:salt"];
+        assert_eq!(ids(&c.tabs[0].items), salt);
+        assert_eq!(ids(c.search_items()), salt);
+        let hidden = |ids: &[&str]| -> Arc<HashSet<String>> {
+            Arc::new(ids.iter().map(|id| (*id).to_owned()).collect())
+        };
+        c.set_hidden(hidden(&["nutrition:salt"]));
+        assert_eq!(ids(&c.tabs[0].items), ["minecraft:stone"]);
+        assert_eq!(ids(c.search_items()), ["minecraft:stone"]);
+        assert!(c.search_results("salt", &names).is_empty());
+        // A category tab left with no stack is not shown.
+        c.set_hidden(hidden(&["nutrition:salt", "minecraft:stone"]));
+        assert_eq!(tab_ids(&c), ["minecraft:search", "minecraft:inventory"]);
+        assert!(c.search_items().is_empty());
+        // Shown again: the mod's stack is back without asking the mods.
+        c.set_hidden(hidden(&[]));
+        assert!(c.tabs_to_build(false).is_none());
+        assert_eq!(ids(&c.tabs[0].items), salt);
+        assert_eq!(ids(c.search_items()), salt);
     }
 
     #[test]

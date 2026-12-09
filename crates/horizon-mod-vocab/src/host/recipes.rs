@@ -79,7 +79,9 @@ pub trait RecipesClientHost {
     /// 8192), as the game's own slots in pages, with a search box; the
     /// player's clicks, searches and keys over items come back as
     /// `panel_event`. The panel is the last mod's to show one; empty
-    /// items and no recipe page take yours away.
+    /// items and no recipe page take yours away. Items the data's hidden-item
+    /// lists hide now (`data/<namespace>/hidden_items/`) are left out, as from
+    /// the creative tabs; a click still reports the index you sent the item at.
     #[access(WorldOnly)]
     fn panel_items(&mut self, mod_id: &str, items: Vec<Stack>);
     /// Side: client.

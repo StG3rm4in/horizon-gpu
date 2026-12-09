@@ -9,6 +9,8 @@ impl Items {
             root, overlay, defaults,
         )?);
         let mut items = Self {
+            hidden_lists: Default::default(),
+            hidden: Default::default(),
             items: HashMap::new(),
             block_items: Default::default(),
             component_registry: component_registry(

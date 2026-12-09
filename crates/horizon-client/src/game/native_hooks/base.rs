@@ -4842,7 +4842,8 @@ impl Game<'_> {
     /// 8192), as the game's own slots in pages, with a search box; the
     /// player's clicks, searches and keys over items come back as
     /// `native_panel_event`. The panel is the last mod's to show one; empty
-    /// items and no recipe page take yours away.
+    /// items and no recipe page take yours away. The data's hidden items are
+    /// left out when the panel is drawn (`native_panel::panel_stacks`).
     pub(in crate::game) fn panel_items(&mut self, mod_id: &str, items: Vec<mod_api::Stack>) {
         self.panel.show_items(mod_id, items);
     }

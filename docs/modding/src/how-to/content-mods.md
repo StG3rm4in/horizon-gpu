@@ -582,6 +582,42 @@ vanilla's `minecraft:ingredients` or another mod's, a native mod listens to the
 client hook `build_creative_mode_tab_contents` (NeoForge's
 `BuildCreativeModeTabContentsEvent`) and pushes its stacks for that `tab`.
 
+**Hidden items.** A hidden-item list, `data/<namespace>/hidden_items/<name>.json`, takes items out
+of every creative tab (the search tab included, whoever put them there: a data
+tab, the hook above or a Polytone modifier) and out of a recipe viewer's item
+panel (`panel_items`), while its `neoforge:conditions` hold. The items stay
+registered: stacks already in the world keep working, and their recipes and
+tags are untouched. A list without conditions always hides.
+
+This is how a mod ships a fallback for an item another mod may already provide
+in a shared `c:` tag. Nutrition's salt, for one, steps aside when
+`#c:dusts/salt` holds any other salt (Magic's, or a later mod's):
+
+```json
+{
+  "items": ["nutrition:salt"],
+  "neoforge:conditions": [
+    {"type": "neoforge:not", "value":
+      {"type": "horizon:tag_empty", "tag": "c:dusts/salt", "except": ["nutrition:salt"]}}
+  ]
+}
+```
+
+Its recipe (`data/nutrition/recipe/salt.json`) carries the opposite condition,
+`[{"type": "horizon:tag_empty", "tag": "c:dusts/salt", "except": ["nutrition:salt"]}]`,
+so it loads only while nutrition's salt is the only one; the recipes that use
+salt take `#c:dusts/salt`. See [conditional data](items/conditional-data.md) for
+`horizon:tag_empty`.
+
+The list is read with the root's data and the world's packs; a pack's file
+replaces a mod's of the same id. Its conditions are asked against the world's
+items and item tags (on a client, the tags its server sent), each time the tags
+change, so a salt added by `/reload` hides nutrition's at the next creative
+build. Only the built-in conditions are answered; a condition a mod registers is
+unknown here and leaves the list out. A viewer's panel keeps the order and the
+index of the stacks it sent: a click on a stack still reports the index the mod
+gave it.
+
 Unknown component types fail content loading unless a code mod registers them.
 Item-id-specific behaviour does not follow a template: a copy of the trident does not throw.
 
