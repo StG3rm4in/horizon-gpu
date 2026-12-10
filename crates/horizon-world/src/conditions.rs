@@ -427,12 +427,15 @@ pub trait ItemFacts {
 /// those `except` lists (NeoForge's `neoforge:tag_empty` with exceptions). A
 /// tag nobody defines is empty. Only a load that knows its items answers it
 /// (recipes, hidden-item lists); anywhere else, a tag file included, it is an
-/// error, since a tag can't be built from a condition on tags.
+/// error, since a tag can't be built from a condition on tags. A recipe is
+/// decided with the item facts of the recipe load: another pass over the same
+/// recipe files (the loot data's smelting) is handed those facts for the files
+/// [`reads_item_tags`] names, so it keeps what that load keeps.
 pub const TAG_EMPTY: &str = "horizon:tag_empty";
 
-/// Refuse [`TAG_EMPTY`] anywhere in a tag file's `neoforge:conditions`: the
-/// tags it would read are the ones this file helps build. `path` names the file.
-pub fn check_tag_file(file: &Value, path: &str) -> Result<(), String> {
+/// Whether `file`'s `neoforge:conditions` name [`TAG_EMPTY`], at any depth:
+/// the file is decided by the item tags of its load.
+pub fn reads_item_tags(file: &Value) -> bool {
     fn names_tag_empty(node: &Value) -> bool {
         match node {
             Value::Object(map) => {
@@ -443,12 +446,18 @@ pub fn check_tag_file(file: &Value, path: &str) -> Result<(), String> {
             _ => false,
         }
     }
-    match file.get("neoforge:conditions") {
-        Some(conditions) if names_tag_empty(conditions) => Err(format!(
+    file.get("neoforge:conditions").is_some_and(names_tag_empty)
+}
+
+/// Refuse [`TAG_EMPTY`] anywhere in a tag file's `neoforge:conditions`: the
+/// tags it would read are the ones this file helps build. `path` names the file.
+pub fn check_tag_file(file: &Value, path: &str) -> Result<(), String> {
+    if reads_item_tags(file) {
+        return Err(format!(
             "{path}: {TAG_EMPTY} can't guard a tag file: it reads the item tags this file builds"
-        )),
-        _ => Ok(()),
+        ));
     }
+    Ok(())
 }
 
 /// A condition's item or tag id with vanilla's default namespace.
@@ -778,6 +787,20 @@ mod tests {
         let plain = json!({"neoforge:conditions": [{"type": "neoforge:true"}], "values": []});
         assert_eq!(check_tag_file(&plain, "t"), Ok(()));
         assert_eq!(check_tag_file(&json!({"values": []}), "t"), Ok(()));
+    }
+
+    /// Only `horizon:tag_empty`, at any depth, makes a file read item tags:
+    /// NeoForge's item conditions and a file without conditions don't.
+    #[test]
+    fn a_file_reads_item_tags_only_through_tag_empty() {
+        let nested = json!({"neoforge:conditions": [{"type": "neoforge:not", "value":
+            {"type": "horizon:tag_empty", "tag": "c:dusts/salt"}}]});
+        assert!(reads_item_tags(&nested));
+        let neoforge = json!({"neoforge:conditions": [
+            {"type": "neoforge:tag_empty", "tag": "c:dusts/salt"},
+            {"type": "neoforge:item_exists", "item": "nutrition:salt"}]});
+        assert!(!reads_item_tags(&neoforge));
+        assert!(!reads_item_tags(&json!({"type": "minecraft:smelting"})));
     }
 
     fn loaded(id: &str) -> bool {

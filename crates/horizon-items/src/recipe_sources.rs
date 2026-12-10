@@ -13,11 +13,24 @@ use std::{
 /// conditions. Read on the first condition that asks, so a load without them
 /// never reads them. The tags are this load's own (`root` and the world's
 /// packs in `overlay`), complete before any recipe condition reads them:
-/// item tag files evaluate no conditions (`items::load_tag_lists`).
-struct RootItems<'a> {
+/// item tag files evaluate no conditions (`items::load_tag_lists`). Another
+/// pass over the same recipe files (the loot data's smelting,
+/// `LootData::load_with_items`) asks these too, so it keeps what [`sources`] keeps.
+pub struct RootItems<'a> {
     root: &'a Path,
     overlay: PackOverlay<'a>,
     facts: OnceCell<Option<(HashSet<String>, HashMap<String, HashSet<String>>)>>,
+}
+
+impl<'a> RootItems<'a> {
+    /// The facts of `root` with `overlay`'s packs over it, read on the first question.
+    pub fn new(root: &'a Path, overlay: &PackOverlay<'a>) -> Self {
+        Self {
+            root,
+            overlay: *overlay,
+            facts: OnceCell::new(),
+        }
+    }
 }
 
 impl RootItems<'_> {
@@ -117,11 +130,7 @@ pub fn sources(root: &Path, overlay: &PackOverlay) -> Result<Vec<(String, Value)
         }
     }
     let filters = crate::recipe_filters::RecipeFilters::load(root, overlay);
-    let items = RootItems {
-        root,
-        overlay: *overlay,
-        facts: OnceCell::new(),
-    };
+    let items = RootItems::new(root, overlay);
     let mut parsed = Vec::with_capacity(sources.len());
     for (name, bytes) in sources {
         // Vanilla's RecipeManager logs a file that does not parse and
@@ -298,6 +307,78 @@ mod tests {
             "magic:salt": {}});
         write("items.json", &items);
         assert!(loaded(&PackOverlay::NONE).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The loot data reads the recipe files too (`furnace_smelt`): at a dedicated
+    /// server's world open it asked nutrition's salt recipe without items and
+    /// logged `horizon:tag_empty` as an error. Given the recipe load's facts, it
+    /// decides the recipe as [`sources`] does: both keep it while `#c:dusts/salt`
+    /// holds only nutrition's salt, both leave it out once Magic's salt is
+    /// there, and the load records no error.
+    #[test]
+    fn the_loot_datas_recipes_follow_the_recipe_load() {
+        let root =
+            std::env::temp_dir().join(format!("horizon-loot-tag-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |path: &str, v: &Value| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, serde_json::to_vec(v).unwrap()).unwrap();
+        };
+        let enabled = horizon_mod_package::enabled::EnabledMods::new([(
+            "nutrition".to_owned(),
+            horizon_mod_package::manifest::Side::Both,
+        )]);
+        write(
+            horizon_mod_package::enabled::MARKER,
+            &serde_json::to_value(&enabled).unwrap(),
+        );
+        write(crate::content_namespaces::MARKER, &json!(["nutrition"]));
+        write(
+            "items.json",
+            &json!({"minecraft:kelp": {}, "nutrition:salt": {}}),
+        );
+        let tag = json!({"values": ["nutrition:salt", {"id": "magic:salt", "required": false}]});
+        write("data/c/tags/item/dusts/salt.json", &tag);
+        fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let recipe = json!({"type": "minecraft:smelting", "ingredient": ["minecraft:kelp"],
+            "result": {"id": "nutrition:salt", "count": 1},
+            "neoforge:conditions": [{"type": "horizon:tag_empty", "tag": "c:dusts/salt",
+                "except": ["nutrition:salt"]}]});
+        write("data/nutrition/recipe/salt.json", &recipe);
+        // Whether the recipe load keeps the recipe, and whether the loot data smelts by it.
+        let decided = || {
+            let conditions = horizon_world::conditions::LoadConditions::new(["nutrition"]);
+            let overlay = PackOverlay {
+                files: &[],
+                conditions: &conditions,
+            };
+            let recipes = sources(&root, &overlay).unwrap();
+            let loaded = recipes.iter().any(|(name, _)| name == "nutrition:salt");
+            let defaults = horizon_world::item_defaults::read(&root).unwrap();
+            let items = RootItems::new(&root, &overlay);
+            let loot = horizon_world::loot::LootData::load_with_items(
+                &root,
+                &overlay,
+                &defaults,
+                Some(&items),
+            )
+            .unwrap();
+            let table = json!({"pools": [{"rolls": 1, "entries": [{"type": "minecraft:item",
+                "name": "minecraft:kelp", "modifier": [{"type": "minecraft:furnace_smelt"}]}]}]});
+            let mut random = horizon_core::random::LegacyRandom::new(1);
+            let drops = loot.roll_inline(&table, &mut random);
+            assert_eq!(conditions.check_errors(), Ok(()));
+            (loaded, drops[0].item == "nutrition:salt")
+        };
+        assert_eq!(decided(), (true, true));
+        // Magic's salt is there: its optional entry now counts.
+        write(
+            "items.json",
+            &json!({"minecraft:kelp": {}, "nutrition:salt": {}, "magic:salt": {}}),
+        );
+        assert_eq!(decided(), (false, false));
         let _ = fs::remove_dir_all(&root);
     }
 }

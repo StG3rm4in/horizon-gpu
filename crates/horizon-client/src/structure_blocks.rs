@@ -185,7 +185,9 @@ fn load_loot(
     overlay: &horizon_world::loot::PackOverlay,
     defaults: &ItemDefaults,
 ) -> LoadedLoot {
-    let data = match LootData::load(root, overlay, defaults) {
+    // Its smelting recipes are decided with the recipe load's item facts.
+    let items = horizon_items::recipe_sources::RootItems::new(root, overlay);
+    let data = match LootData::load_with_items(root, overlay, defaults, Some(&items)) {
         Ok(data) => Some(Arc::new(data)),
         Err(e) => {
             log::warn!("Horizon: loot tables unavailable, structure containers stay empty: {e}");

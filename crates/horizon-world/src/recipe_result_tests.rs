@@ -106,3 +106,76 @@ fn bare_smelting_ingredient_names_minecrafts() {
     assert_eq!(&*drops[0].item, "minecraft:copper_ingot");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// `#c:dusts/salt` holding these salts, as the recipe load's item facts
+/// answer; every other tag is undefined.
+struct Salts(&'static [&'static str]);
+impl crate::conditions::ItemFacts for Salts {
+    fn item_exists(&self, id: &str) -> Option<bool> {
+        Some(self.0.contains(&id))
+    }
+    fn item_tag_empty(&self, tag: &str) -> Option<bool> {
+        self.item_tag_empty_except(tag, &[])
+    }
+    fn item_tag_empty_except(&self, tag: &str, except: &[&str]) -> Option<bool> {
+        let members: &[&str] = if tag == "c:dusts/salt" { self.0 } else { &[] };
+        Some(members.iter().all(|id| except.contains(id)))
+    }
+}
+
+/// The loot data reads every recipe file for `furnace_smelt`. Without item
+/// facts, nutrition's salt recipe guarded by `horizon:tag_empty` is the error
+/// a dedicated server logged at world open, and is left out. With the recipe
+/// load's facts it smelts while the tag holds only nutrition's salt, is left
+/// out once another salt is in it, and no error is recorded.
+#[test]
+fn a_recipe_guarded_by_tag_empty_follows_the_recipe_loads_items() {
+    let root = std::env::temp_dir().join(format!("loot-tag-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let recipe_dir = root.join("data/nutrition/recipe");
+    std::fs::create_dir_all(&recipe_dir).unwrap();
+    std::fs::write(
+        recipe_dir.join("salt.json"),
+        r#"{"type":"minecraft:smelting","ingredient":["minecraft:kelp"],"result":{"id":"nutrition:salt","count":1},"neoforge:conditions":[{"type":"horizon:tag_empty","tag":"c:dusts/salt","except":["nutrition:salt"]}]}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("items.json"), "{}").unwrap();
+    let defaults = crate::item_defaults::read(&root).unwrap();
+    let smelted = |data: &LootData| {
+        let table: Value = serde_json::from_str(
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:kelp","modifier":[{"type":"minecraft:furnace_smelt"}]}]}]}"#,
+        )
+        .unwrap();
+        let drops = data.roll_inline(&table, &mut LegacyRandom::new(1));
+        assert_eq!(drops.len(), 1);
+        drops[0].item.clone()
+    };
+    // The pass that failed: no item facts.
+    let conditions = crate::conditions::LoadConditions::new(["nutrition"]);
+    let overlay = PackOverlay {
+        files: &[],
+        conditions: &conditions,
+    };
+    let data = LootData::load(&root, &overlay, &defaults).unwrap();
+    assert_eq!(smelted(&data), "minecraft:kelp");
+    let error = conditions.check_errors().unwrap_err();
+    assert!(
+        error.contains("data/nutrition/recipe/salt.json: horizon:tag_empty reads item tags"),
+        "{error}"
+    );
+    // With the recipe load's facts.
+    let load = |items: &Salts| {
+        let conditions = crate::conditions::LoadConditions::new(["nutrition"]);
+        let overlay = PackOverlay {
+            files: &[],
+            conditions: &conditions,
+        };
+        let data = LootData::load_with_items(&root, &overlay, &defaults, Some(items)).unwrap();
+        assert_eq!(conditions.check_errors(), Ok(()));
+        smelted(&data)
+    };
+    assert_eq!(load(&Salts(&["nutrition:salt"])), "nutrition:salt");
+    let with_magic = Salts(&["nutrition:salt", "magic:salt"]);
+    assert_eq!(load(&with_magic), "minecraft:kelp");
+    let _ = std::fs::remove_dir_all(&root);
+}

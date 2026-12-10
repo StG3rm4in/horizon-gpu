@@ -81,6 +81,12 @@ not evaluated. So a tag can't hang on a tag: a tag file guarded by
 `horizon:tag_empty` is refused, naming it, when the mods' root is built or the
 item tags load.
 
+The recipe load decides such a recipe with those items and tags. Every other
+pass over the recipe files, on a server and on a client joining it (the loot
+tables' `furnace_smelt` reads the smelting recipes), asks the recipe's
+`horizon:tag_empty` with the same items and tags, so it keeps exactly the
+recipes the recipe load keeps and logs no error.
+
 Anywhere else that has no items to ask (a loot table, an advancement, a tag of
 another registry), `horizon:tag_empty` is an error naming the file: the file is
 left out, and a reload that collects condition errors (recipes do) is refused.

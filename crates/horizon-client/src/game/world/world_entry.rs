@@ -684,10 +684,14 @@ impl Game<'_> {
                 self.res.item_defaults(),
             )
         } else {
-            match horizon_world::loot::LootData::load(
+            // Its smelting recipes are decided with the recipe load's item facts.
+            let items =
+                horizon_items::recipe_sources::RootItems::new(&self.options.resources, &overlay);
+            match horizon_world::loot::LootData::load_with_items(
                 &self.options.resources,
                 &overlay,
                 self.res.item_defaults(),
+                Some(&items),
             ) {
                 Ok(mut loot) => {
                     let context = match lan::sync::server_data_load(

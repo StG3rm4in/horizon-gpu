@@ -769,7 +769,7 @@ fn int_value(v: &Value) -> Option<i64> {
 /// own loot tables.
 #[path = "loot_conditions.rs"]
 mod loot_conditions;
-use loot_conditions::overlay_map;
+use loot_conditions::{overlay_map, overlay_map_with_items};
 mod predicates;
 pub use predicates::load_predicates;
 
@@ -897,11 +897,27 @@ fn cost(v: &Value) -> (i32, i32) {
 impl LootData {
     /// Load tables, modifiers, predicates, tags and recipes from `data/`,
     /// and item metadata from the owning load's default-component snapshot.
-    /// `overlay` adds a world's data packs over the resource root.
+    /// `overlay` adds a world's data packs over the resource root. Without
+    /// item facts, a recipe guarded by [`crate::conditions::TAG_EMPTY`] is an
+    /// error here and left out: a game load uses [`Self::load_with_items`].
     pub fn load(
         root: &Path,
         overlay: &PackOverlay,
         defaults: &crate::item_defaults::ItemDefaults,
+    ) -> io::Result<Self> {
+        Self::load_with_items(root, overlay, defaults, None)
+    }
+
+    /// [`Self::load`] whose recipes guarded by [`crate::conditions::TAG_EMPTY`]
+    /// are decided with `recipe_items`, the item facts the recipe load of the
+    /// same root and packs decides them with
+    /// (`horizon_items::recipe_sources::RootItems`): the smelting
+    /// `furnace_smelt` reads holds the recipes that load keeps.
+    pub fn load_with_items(
+        root: &Path,
+        overlay: &PackOverlay,
+        defaults: &crate::item_defaults::ItemDefaults,
+        recipe_items: Option<&dyn crate::conditions::ItemFacts>,
     ) -> io::Result<Self> {
         let all = root.join("data");
         let tables = shared_tables(root, overlay)?;
@@ -991,7 +1007,7 @@ impl LootData {
         }
         let mut recipes = HashMap::new();
         load_kind(&all, "recipe", &mut recipes)?;
-        overlay_map(overlay, "recipe", &mut recipes);
+        overlay_map_with_items(overlay, "recipe", recipe_items, &mut recipes);
         let mut ids: Vec<&String> = recipes.keys().collect();
         ids.sort();
         let smelting = ids
