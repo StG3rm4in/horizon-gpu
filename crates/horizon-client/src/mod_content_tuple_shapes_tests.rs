@@ -553,3 +553,69 @@ fn collision_only_preserves_outline_and_shape_typos_are_errors() {
         fs::remove_dir_all(base.parent().unwrap()).unwrap();
     }
 }
+
+/// An outline alone is a collision only where the template has one: a block copying a flower's
+/// state keeps its empty collision, one copying a solid state collides with its outline (players
+/// stood on wild plants, 2026-12-11). A declared `collision_shapes` still wins, as above.
+#[test]
+fn outline_shapes_alone_keep_a_passable_templates_empty_collision() {
+    let declaration = r#"{"template":"minecraft:test","item":false,
+      "shapes":{"default":[[0.125,0,0.125,0.875,0.8125,0.875]]}}"#;
+    let (base, mods) = block_base("outline-only-shapes", &[declaration]);
+    let plan = Plan::new(&base, &mods).unwrap();
+    let block = &plan.blocks[0];
+    assert!(block.collision_shapes.is_none());
+    let outline = block.shapes.as_ref().unwrap();
+    // Template state x has no collision (a flower's), state y a full block's.
+    let passable = Tag::Compound(Compound::from([(
+        JavaString::from("occupied"),
+        Tag::ByteArray(vec![0]),
+    )]));
+    let solid = encode_shape(&VoxelShape::block());
+    let mut tag = Tag::Compound(Compound::from([
+        (
+            JavaString::from("states"),
+            Tag::List(vec![test_state_row("x"), test_state_row("y")]),
+        ),
+        (JavaString::from("shapes"), Tag::List(vec![passable, solid])),
+        (JavaString::from("cached_shapes"), Tag::IntArray(vec![0, 1])),
+    ]));
+    plan.nbt(&mut tag);
+    plan.declared_shapes(&mut tag, true).unwrap();
+    let Some(Tag::List(entries)) = tag.get("shapes") else {
+        panic!("shapes")
+    };
+    let Some(Tag::IntArray(mapping)) = tag.get("cached_shapes") else {
+        panic!("mapping")
+    };
+    let mut kept = 0;
+    for (index, (template, _)) in block.state_combinations().enumerate() {
+        let id = mapping[2 + index];
+        if template == 0 {
+            assert_eq!(id, 0, "state {index} keeps the flower's empty collision");
+            kept += 1;
+        } else {
+            assert_eq!(entries[id as usize], encode_shape(&outline[index]));
+        }
+    }
+    assert!(kept > 0);
+    // The outline table is untouched by the rule: every state gets its outline.
+    let mut outlines = Tag::Compound(Compound::from([
+        (
+            JavaString::from("states"),
+            Tag::List(vec![test_state_row("x"), test_state_row("y")]),
+        ),
+        (JavaString::from("shapes"), Tag::List(Vec::new())),
+        (
+            JavaString::from("cached_shapes"),
+            Tag::IntArray(vec![-1, -1]),
+        ),
+    ]));
+    plan.nbt(&mut outlines);
+    plan.declared_shapes(&mut outlines, false).unwrap();
+    let Some(Tag::IntArray(mapping)) = outlines.get("cached_shapes") else {
+        panic!("outline mapping")
+    };
+    assert!(mapping[2..].iter().all(|id| *id >= 0));
+    fs::remove_dir_all(base.parent().unwrap()).unwrap();
+}

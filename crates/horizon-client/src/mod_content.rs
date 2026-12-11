@@ -588,6 +588,20 @@ fn shape_key(shape: &VoxelShape) -> Vec<[u64; 6]> {
         .collect()
 }
 
+/// Whether entry `id` of a collision table's `shapes` is empty, no cell occupied: the shape of
+/// a flower, a crop or grass.
+fn empty_entry(entries: &[Tag], id: i32) -> bool {
+    usize::try_from(id)
+        .ok()
+        .and_then(|index| entries.get(index))
+        .is_some_and(|entry| {
+            matches!(
+                entry.get("occupied"),
+                Some(Tag::ByteArray(bits)) if bits.iter().all(|bit| *bit == 0)
+            )
+        })
+}
+
 fn encode_shape(shape: &VoxelShape) -> Tag {
     let mut c = nbt::Compound::new();
     let (min, max) = shape.discrete_bounds();
@@ -2335,6 +2349,14 @@ impl<'a> Plan<'a> {
         let Tag::Compound(root) = tag else {
             return Err("collision table is not a compound".into());
         };
+        // The template's shape of each new state, which `nbt` copied: with no collision
+        // declared, an outline is a collision only where the template has one. A flower, a crop
+        // or grass keeps its empty one, as vanilla's `noCollission` blocks do (players stood on
+        // wild plants that declared an outline, 2026-12-11).
+        let inherited = match root.get(&JavaString::from("cached_shapes")) {
+            Some(Tag::IntArray(mapping)) if collision => mapping.clone(),
+            _ => Vec::new(),
+        };
         let mut indices = Vec::new();
         let Some(Tag::List(entries)) = root.get_mut(&JavaString::from("shapes")) else {
             return Err("collision table has no shapes".into());
@@ -2345,14 +2367,20 @@ impl<'a> Plan<'a> {
             } else {
                 block.shapes.as_ref()
             };
+            let outline_only = collision && block.collision_shapes.is_none();
             if let Some(shapes) = shapes {
                 let mut encoded = BTreeMap::new();
                 for (offset, shape) in shapes.iter().enumerate() {
+                    let state = block.rename.first as usize + offset;
+                    let template = inherited.get(state).copied();
+                    if outline_only && template.is_some_and(|id| empty_entry(entries, id)) {
+                        continue;
+                    }
                     let id = *encoded.entry(shape_key(shape)).or_insert_with(|| {
                         entries.push(encode_shape(shape));
                         entries.len() as i32 - 1
                     });
-                    indices.push((block.rename.first as usize + offset, id));
+                    indices.push((state, id));
                 }
             }
         }
