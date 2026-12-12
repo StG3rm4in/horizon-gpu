@@ -866,6 +866,7 @@ impl Game<'_> {
                 self.res.mob_data(),
                 &Default::default(),
                 &self.player_armor_layers(),
+                hidden,
                 (listened || layers.is_some()).then_some(&mut parts),
                 out,
             );
@@ -1008,6 +1009,7 @@ impl Game<'_> {
                     data,
                     &Default::default(),
                     &armour,
+                    Default::default(),
                     None,
                     &mut verts,
                 );
@@ -2024,7 +2026,14 @@ mod preview_tests {
             return;
         };
         let m = Mob::new(1, kind.clone(), Vec3::ZERO, 0.0);
-        let armour = [(&*kind.model, [0.5, 0.5, 0.75, 0.75], u32::MAX, 0, false)];
+        let armour = [(
+            &*kind.model,
+            [0.5, 0.5, 0.75, 0.75],
+            u32::MAX,
+            0,
+            false,
+            mod_api::ArmourSlot::Chest,
+        )];
         let atlas = |_: &str| Some([0.0, 0.0, 0.25, 0.25]);
         let data = horizon_client::mobs::MobData {
             states: Vec::new(),
@@ -2069,6 +2078,7 @@ mod preview_tests {
                     &data,
                     &Default::default(),
                     &armour,
+                    Default::default(),
                     None,
                     &mut out,
                 );
@@ -2096,6 +2106,7 @@ mod preview_tests {
                 &data,
                 &Default::default(),
                 armour,
+                Default::default(),
                 None,
                 out,
             );

@@ -1,0 +1,8 @@
+ids = [
+  "method:Hooks::render_player_pre",
+  "method:Hooks::render_living_pre",
+  "type:HiddenParts",
+  "type:ArmourSlot",
+]
+why = "A mod can leave parts out of a player's worn armour, slot by slot, as it leaves them out of the body: HiddenParts::hide_armour(slot, part) draws the piece worn in that ArmourSlot (Head, Chest, Legs, Feet) without that HumanoidPart this frame, every layer of it, while the body and the other pieces keep it (a boot on the one foot an amputee still has, a chestplate without the sleeve of a lost arm), seen or invisible; armour_hidden(slot, part) asks. A mob's armour keeps every part. HiddenParts now carries one part bit set per armour slot, so its wire layout and those of render_player_pre and render_living_pre, which carry it, change for wasm mods."
+migrate = "Additive for native mods: with no armour part hidden the armour draws as before. HiddenParts::is_empty is now false when only armour parts are hidden. Rebuild wasm mods against this SDK for the changed HiddenParts wire layout; older builds are refused at load."

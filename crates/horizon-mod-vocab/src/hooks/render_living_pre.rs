@@ -16,8 +16,10 @@ pub trait Hooks {
     /// that name out of the vanilla model this frame (a villager's `nose`), drawn on the CPU or the
     /// GPU: a hidden part takes its children with it and leaves the layers drawn on the model itself
     /// (`getParentModel()`: a villager's type, profession and level, a spider's eyes), while its
-    /// armour, held items and other layers keep every part. An entity is drawn afresh each frame:
-    /// `draw.keep()` does nothing here.
+    /// armour, held items and other layers keep every part. `hidden.hide_armour(slot, part)`
+    /// leaves a humanoid part out of the armour piece a player wears in that `ArmourSlot` alone
+    /// (see `render_player_pre`); a mob's armour keeps every part. An entity is drawn afresh each
+    /// frame: `draw.keep()` does nothing here.
     #[hook(
         side = "client",
         version = 2,

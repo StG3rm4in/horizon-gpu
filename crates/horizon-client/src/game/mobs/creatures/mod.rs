@@ -8238,6 +8238,7 @@ impl Game<'_> {
                         self.res.mob_data(),
                         &worn,
                         &armor,
+                        hidden,
                         (listened || added.is_some()).then_some(&mut parts),
                         out,
                     );

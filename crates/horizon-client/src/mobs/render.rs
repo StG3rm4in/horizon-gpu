@@ -1032,6 +1032,12 @@ pub fn layers(m: &Mob, age: f32, worn: &WornArmor) -> Vec<Layer> {
 /// each (texture, the colour it has when undyed) — the table's own lists, lent
 /// for the frame. A stack without an asset wears no layer at all.
 pub type WornArmor<'a> = [Option<&'a [(String, Option<u32>)]>; 4];
+/// One layer of an armour piece the game resolved for a player (`HumanoidArmorLayer`,
+/// `EquipmentLayerRenderer.renderLayers`), drawn posed like the body: the piece's model, the
+/// layer's texture rect, colour and overlay (0 or [`ARMOR_GLINT`]: `EquipmentLayerRenderer` never
+/// tints them), whether it glows (an emissive overlay, full bright), and the slot the piece is
+/// worn in, whose parts a mod left out ([`mod_api::HiddenParts::hide_armour`]) it draws without.
+pub type ArmorLayer<'a> = (&'a Part, [f32; 4], u32, u32, bool, mod_api::ArmourSlot);
 /// `HumanoidArmorLayer`: the armour models of the mob's main model with the
 /// equipment layers `worn` resolved (`EquipmentLayerRenderer.renderLayers`):
 /// a dyeable layer takes the stack's dye colour, the colour it has when undyed
@@ -1573,8 +1579,7 @@ pub fn render(
     );
 }
 /// `render` plus extra layers posed like the body (`HumanoidArmorLayer`:
-/// the armour model's parts copy the body's): (model, texture rect, colour,
-/// overlay: 0 or `ARMOR_GLINT`, as `EquipmentLayerRenderer` never tints them).
+/// the armour model's parts copy the body's), each an [`ArmorLayer`].
 /// `worn` is the mob's [`WornArmor`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_with(
@@ -1585,7 +1590,7 @@ pub fn render_with(
     light: u32,
     data: &MobData,
     worn: &WornArmor,
-    extra: &[(&Part, [f32; 4], u32, u32, bool)],
+    extra: &[ArmorLayer<'_>],
     out: &mut Vec<Vertex>,
 ) {
     render_with_hidden(
@@ -1603,10 +1608,12 @@ pub fn render_with(
     );
 }
 /// [`render_with`], with the parts a mod's `render_player_pre` hid left out of the body (after Skin
-/// Customization) and the layers on its own model; the armour in `extra` and the other layers keep
-/// every part. `parts`, given while the mods' post hooks want them, gets the humanoid parts as the
-/// body was drawn ([`PosedParts`](mod_api::PosedParts)); it stays None for a mob that isn't a
-/// humanoid or isn't drawn.
+/// Customization) and the layers on its own model, and each armour piece in `extra` without the
+/// parts it left out of that piece's slot ([`mod_api::HiddenParts::hide_armour`]); the armour
+/// keeps the parts hidden from the body, and the other layers keep every part. `parts`, given
+/// while the mods' post hooks want them, gets the humanoid parts as the body was drawn
+/// ([`PosedParts`](mod_api::PosedParts)); it stays None for a mob that isn't a humanoid or isn't
+/// drawn.
 #[allow(clippy::too_many_arguments)]
 pub fn render_with_hidden(
     m: &Mob,
@@ -1616,7 +1623,7 @@ pub fn render_with_hidden(
     light: u32,
     data: &MobData,
     worn: &WornArmor,
-    extra: &[(&Part, [f32; 4], u32, u32, bool)],
+    extra: &[ArmorLayer<'_>],
     hidden: mod_api::HiddenParts,
     mut parts: Option<&mut Option<mod_api::PosedParts>>,
     out: &mut Vec<Vertex>,
@@ -1990,8 +1997,9 @@ fn shoulder_parrot_texture(variant: i32) -> String {
 /// `render_with` without the body, for an avatar the viewer can't see:
 /// `LivingEntityRenderer.submit` gets no render type for an invisible body
 /// (`isBodyVisible`, `isInvisibleTo`), but its layers still draw
-/// (`HumanoidArmorLayer`: the armour in `extra`). `parts` as for [`render_with_hidden`], posed as
-/// the layers draw over the unseen body.
+/// (`HumanoidArmorLayer`: the armour in `extra`, each piece without the parts `hidden` left out of
+/// its slot, as in [`render_with_hidden`]; the parts `hidden` left out of the body change nothing
+/// here). `parts` as for [`render_with_hidden`], posed as the layers draw over the unseen body.
 #[allow(clippy::too_many_arguments)]
 pub fn render_layers(
     m: &Mob,
@@ -2001,7 +2009,8 @@ pub fn render_layers(
     light: u32,
     data: &MobData,
     worn: &WornArmor,
-    extra: &[(&Part, [f32; 4], u32, u32, bool)],
+    extra: &[ArmorLayer<'_>],
+    hidden: mod_api::HiddenParts,
     parts: Option<&mut Option<mod_api::PosedParts>>,
     out: &mut Vec<Vertex>,
 ) {
@@ -2016,11 +2025,29 @@ pub fn render_layers(
         worn,
         extra,
         None,
-        Default::default(),
+        armour_only(&hidden),
         parts,
         out,
         None,
     );
+}
+/// The parts `hidden` leaves out of the armour pieces, without those it leaves out of the body.
+fn armour_only(hidden: &mod_api::HiddenParts) -> mod_api::HiddenParts {
+    let mut armour = mod_api::HiddenParts::default();
+    for slot in mod_api::ArmourSlot::ALL {
+        for part in mod_api::HumanoidPart::ALL {
+            if hidden.armour_hidden(slot, part) {
+                armour.hide_armour(slot, part);
+            }
+        }
+    }
+    armour
+}
+/// Whether a mod left any humanoid part out of the armour piece worn in `slot` this frame.
+fn hides_armour(hidden: &mod_api::HiddenParts, slot: mod_api::ArmourSlot) -> bool {
+    mod_api::HumanoidPart::ALL
+        .into_iter()
+        .any(|part| hidden.armour_hidden(slot, part))
 }
 /// A mob drawn under `origin` instead of at its position (the spinning mob
 /// of `SpawnerRenderer.submitEntityInSpawner`).
@@ -2239,7 +2266,7 @@ fn render_visible(
     light: u32,
     data: &MobData,
     worn: &WornArmor,
-    extra: &[(&Part, [f32; 4], u32, u32, bool)],
+    extra: &[ArmorLayer<'_>],
     // `submit`'s `tintedColor` to draw the body in, or `None` for its layers only.
     paint: Option<u32>,
     hidden: mod_api::HiddenParts,
@@ -2367,9 +2394,10 @@ fn render_visible(
     }
     // The parts a mod's `render_player_pre` or `render_living_pre` hid this frame: the body and the
     // layers over its own model (`getParentModel`) draw without them, the armour and the other
-    // layers below with every part.
+    // layers below with every part (an armour piece leaves out only the parts hidden for its own
+    // slot, below). `names` lists the body's alone.
     let mut hidden_poses = Option::<anim::PooledPoses>::None;
-    let body_poses: &Poses = if hidden.is_empty() {
+    let body_poses: &Poses = if hidden.names().next().is_none() {
         &poses
     } else {
         let hp = hidden_poses.get_or_insert_with(Poses::pooled);
@@ -2443,10 +2471,30 @@ fn render_visible(
     if !shell_last {
         draw_body(out, &mut skin);
     }
-    // The worn armour's layers (and their emissive overlays, full bright).
-    for (part, uv, color, layer_overlay, glows) in extra {
+    // The worn armour's layers (and their emissive overlays, full bright). A piece with parts a mod
+    // left out of its slot (`HiddenParts::hide_armour`) draws without them, as the body does
+    // without its own, on one pooled copy of the poses refilled when the slot changes (a piece's
+    // layers come together); any other piece draws on the body's poses, nothing copied.
+    let mut piece_poses = Option::<anim::PooledPoses>::None;
+    let mut piece_slot = None;
+    for (part, uv, color, layer_overlay, glows, slot) in extra {
         let light = if *glows { FULL_BRIGHT } else { light };
-        draw(part, base, &poses, *uv, *color, light, *layer_overlay, out);
+        let drawn: &Poses = if hides_armour(&hidden, *slot) {
+            let pp = piece_poses.get_or_insert_with(Poses::pooled);
+            if piece_slot != Some(*slot) {
+                pp.copy_from(&poses);
+                for humanoid in mod_api::HumanoidPart::ALL {
+                    if hidden.armour_hidden(*slot, humanoid) {
+                        pp.visible(humanoid.model_name(), false);
+                    }
+                }
+                piece_slot = Some(*slot);
+            }
+            &*pp
+        } else {
+            &poses
+        };
+        draw(part, base, drawn, *uv, *color, light, *layer_overlay, out);
     }
     // One Poses refilled for every layer (armour draws up to seven): it keeps
     // its maps' capacity. Only borrow from the pool when this mob actually has layers or swirl.
@@ -3112,14 +3160,20 @@ mod tests {
         let (mob, data) = humanoid_zombie();
         let atlas = |_: &str| Some([0.0, 0.0, 1.0, 1.0]);
         let armour = mob.kind.model.clone();
-        let extra = [(&*armour, [0.0, 0.0, 1.0, 1.0], 0xFFFF_FFFF, 0, false)];
+        let extra = [(
+            &*armour,
+            [0.0, 0.0, 1.0, 1.0],
+            0xFFFF_FFFF,
+            0,
+            false,
+            mod_api::ArmourSlot::Chest,
+        )];
         let hide = |parts: &[mod_api::HumanoidPart]| {
             let mut hidden = mod_api::HiddenParts::default();
             parts.iter().for_each(|part| hidden.hide(*part));
             hidden
         };
-        let draw_parts = |hidden: mod_api::HiddenParts,
-                          extra: &[(&Part, [f32; 4], u32, u32, bool)]| {
+        let draw_parts = |hidden: mod_api::HiddenParts, extra: &[ArmorLayer<'_>]| {
             let (mut out, mut parts) = (Vec::new(), None);
             render_with_hidden(
                 &mob,
@@ -3136,8 +3190,7 @@ mod tests {
             );
             (out.len(), parts.expect("a humanoid"))
         };
-        let draw =
-            |hidden, extra: &[(&Part, [f32; 4], u32, u32, bool)]| draw_parts(hidden, extra).0;
+        let draw = |hidden, extra: &[ArmorLayer<'_>]| draw_parts(hidden, extra).0;
         let whole = draw(hide(&[]), &[]);
         let one_face = 4;
         assert_eq!(
@@ -3772,7 +3825,14 @@ mod tests {
                 0xf0f0,
                 &data,
                 &Default::default(),
-                &[(part, [0.5, 0.5, 0.75, 0.75], 0xFFFF_FFFF, overlay, false)],
+                &[(
+                    part,
+                    [0.5, 0.5, 0.75, 0.75],
+                    0xFFFF_FFFF,
+                    overlay,
+                    false,
+                    mod_api::ArmourSlot::Chest,
+                )],
                 &mut vertices,
             );
             let (armour, body): (Vec<&Vertex>, Vec<&Vertex>) =
@@ -4489,8 +4549,22 @@ mod emissive_tests {
         let atlas = |_: &str| Some([0.0, 0.0, 0.5, 0.5]);
         let part = m.kind.model.clone();
         let extra = [
-            (part.as_ref(), [0.5, 0.0, 1.0, 0.5], 0xFFFF_FFFF, 0, false),
-            (part.as_ref(), [0.5, 0.5, 1.0, 1.0], 0xFFFF_FFFF, 0, true),
+            (
+                part.as_ref(),
+                [0.5, 0.0, 1.0, 0.5],
+                0xFFFF_FFFF,
+                0,
+                false,
+                mod_api::ArmourSlot::Chest,
+            ),
+            (
+                part.as_ref(),
+                [0.5, 0.5, 1.0, 1.0],
+                0xFFFF_FFFF,
+                0,
+                true,
+                mod_api::ArmourSlot::Chest,
+            ),
         ];
         let mut out = Vec::new();
         render_with(

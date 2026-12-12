@@ -12,7 +12,7 @@ use horizon_client::{
     entities::ArmorStand,
     items::ItemStack,
     mesher::Vertex,
-    mobs::{Mob, Part, Who, anim::Poses},
+    mobs::{Mob, Part, Who, anim::Poses, render::ArmorLayer},
     trims::{TrimOverride, TrimRegistry, TrimTexture},
 };
 use horizon_core::{
@@ -328,15 +328,12 @@ impl Game<'_> {
         Some([r.u0, r.v0, r.u1, r.v1])
     }
     /// `HumanoidArmorLayer` for the player: (model, texture rect, colour,
-    /// overlay) of each worn piece, head to feet.
-    pub(super) fn player_armor_layers(&self) -> Vec<(&Part, [f32; 4], u32, u32, bool)> {
+    /// overlay, glow, slot) of each worn piece, head to feet.
+    pub(super) fn player_armor_layers(&self) -> Vec<ArmorLayer<'_>> {
         self.stack_armor_layers(&self.armor)
     }
     /// `HumanoidArmorLayer` for worn stacks (head to feet), trims included.
-    pub(super) fn stack_armor_layers(
-        &self,
-        armor: &[Option<ItemStack>; 4],
-    ) -> Vec<(&Part, [f32; 4], u32, u32, bool)> {
+    pub(super) fn stack_armor_layers(&self, armor: &[Option<ItemStack>; 4]) -> Vec<ArmorLayer<'_>> {
         self.armor_layers(
             armor
                 .each_ref()
@@ -345,7 +342,7 @@ impl Game<'_> {
     }
     /// `HumanoidArmorLayer` for another player's model: the armour it wears
     /// (`extra.equipment`, head to feet).
-    pub(super) fn worn_armor_layers(&self, m: &Mob) -> Vec<(&Part, [f32; 4], u32, u32, bool)> {
+    pub(super) fn worn_armor_layers(&self, m: &Mob) -> Vec<ArmorLayer<'_>> {
         let e = &m.extra;
         self.armor_layers(
             horizon_items::equipment::ARMOR
@@ -357,15 +354,17 @@ impl Game<'_> {
         worn_equipment_layers(m, self.res.items(), &self.armor_stand_assets)
     }
     /// The layers of the armour items `worn` (with their stacks when known,
-    /// for trims and CIT armour rules), head to feet.
-    fn armor_layers(
-        &self,
-        worn: [Option<(&str, Option<&ItemStack>)>; 4],
-    ) -> Vec<(&Part, [f32; 4], u32, u32, bool)> {
+    /// for trims and CIT armour rules), head to feet, each with its piece's slot.
+    fn armor_layers(&self, worn: [Option<(&str, Option<&ItemStack>)>; 4]) -> Vec<ArmorLayer<'_>> {
         let mut out = Vec::new();
-        self.visit_armor_layers(worn, [false; 4], |_, part, uv, color, overlay, emissive| {
-            out.push((part, uv, color, overlay, emissive));
-        });
+        self.visit_armor_layers(
+            worn,
+            [false; 4],
+            |index, part, uv, color, overlay, emissive| {
+                let slot = mod_api::ArmourSlot::ALL[index];
+                out.push((part, uv, color, overlay, emissive, slot));
+            },
+        );
         out
     }
 

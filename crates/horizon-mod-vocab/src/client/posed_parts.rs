@@ -71,6 +71,26 @@ impl HumanoidPart {
     }
 }
 
+/// A slot a humanoid wears an armour piece in (`EquipmentSlot`'s `HEAD`, `CHEST`, `LEGS` and
+/// `FEET`), whose piece [`HiddenParts::hide_armour`] leaves parts out of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum ArmourSlot {
+    /// The helmet's slot.
+    Head,
+    /// The chestplate's slot.
+    Chest,
+    /// The leggings' slot.
+    Legs,
+    /// The boots' slot.
+    Feet,
+}
+
+impl ArmourSlot {
+    /// Every slot, head to feet.
+    pub const ALL: [Self; 4] = [Self::Head, Self::Chest, Self::Legs, Self::Feet];
+}
+
 /// How many parts [`HiddenParts`] holds.
 pub const MAX_HIDDEN_PARTS: usize = 8;
 /// The longest part name [`HiddenParts`] takes, in bytes.
@@ -80,7 +100,8 @@ pub const MAX_PART_NAME: usize = 24;
 /// names in the model (`head`, `nose`, `right_front_leg`): at most [`MAX_HIDDEN_PARTS`] names of
 /// at most [`MAX_PART_NAME`] bytes, nothing allocated. A hidden part takes its children with it
 /// (the hat goes with the head). An unknown name refuses the draw with the mob type and name.
-/// Typed humanoid parts have separate storage and always fit alongside named parts.
+/// Typed humanoid parts have separate storage and always fit alongside named parts, as do the
+/// humanoid parts left out of each worn armour piece ([`HiddenParts::hide_armour`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
 #[wire(via = HiddenPartsWire)]
 #[non_exhaustive]
@@ -89,6 +110,8 @@ pub struct HiddenParts {
     lens: [u8; MAX_HIDDEN_PARTS],
     count: u8,
     typed: u16,
+    /// A [`HumanoidPart`] bit set per [`ArmourSlot`], at its index in [`ArmourSlot::ALL`].
+    armour: [u16; 4],
 }
 
 /// Why [`HiddenParts::hide_named`] took no name.
@@ -126,6 +149,25 @@ impl HiddenParts {
         Ok(())
     }
 
+    /// Leaves the humanoid `part` out of the armour piece worn in `slot` this frame, every layer
+    /// of it, while the body and the pieces of the other slots keep the part: a player who lost
+    /// the left leg wears the boot and the leggings on the right one with
+    /// `hide_armour(ArmourSlot::Feet, HumanoidPart::LeftLeg)` and
+    /// `hide_armour(ArmourSlot::Legs, HumanoidPart::LeftLeg)`, and a chestplate without the
+    /// sleeve of a lost right arm with `hide_armour(ArmourSlot::Chest, HumanoidPart::RightArm)`.
+    /// As on the body, a hidden part takes its children with it (the hat goes with the head); a
+    /// part the piece has no model of (a sleeve) changes nothing. Hiding it twice keeps one.
+    pub fn hide_armour(&mut self, slot: ArmourSlot, part: HumanoidPart) {
+        self.armour[slot as usize] |= 1 << (part as u16);
+    }
+
+    /// Whether the humanoid `part` is left out of the armour piece worn in `slot`
+    /// ([`HiddenParts::hide_armour`]). The body's own hidden parts ([`HiddenParts::contains`])
+    /// don't count.
+    pub fn armour_hidden(&self, slot: ArmourSlot, part: HumanoidPart) -> bool {
+        self.armour[slot as usize] & (1 << (part as u16)) != 0
+    }
+
     /// Whether the humanoid `part` is hidden.
     pub fn contains(&self, part: HumanoidPart) -> bool {
         self.contains_named(part.model_name())
@@ -136,12 +178,13 @@ impl HiddenParts {
         self.names().any(|n| n == name)
     }
 
-    /// No part is hidden.
+    /// No part is hidden, from the model or from any armour piece.
     pub fn is_empty(&self) -> bool {
-        self.count == 0 && self.typed == 0
+        self.count == 0 && self.typed == 0 && self.armour == [0; 4]
     }
 
-    /// The hidden parts' names, in the order they were hidden.
+    /// The hidden parts' names, in the order they were hidden. The parts left out of armour pieces
+    /// alone are not among them ([`HiddenParts::armour_hidden`]).
     pub fn names<'a>(&'a self) -> impl Iterator<Item = &'a str> + 'a {
         let (names, lens) = (&self.names, &self.lens);
         (0..usize::from(self.count))
@@ -164,6 +207,7 @@ struct HiddenPartsWire {
     lens: [u8; MAX_HIDDEN_PARTS],
     count: u8,
     typed: u16,
+    armour: [u16; 4],
 }
 impl From<&HiddenParts> for HiddenPartsWire {
     fn from(v: &HiddenParts) -> Self {
@@ -172,6 +216,7 @@ impl From<&HiddenParts> for HiddenPartsWire {
             lens: v.lens,
             count: v.count,
             typed: v.typed,
+            armour: v.armour,
         }
     }
 }
@@ -181,6 +226,9 @@ impl TryFrom<HiddenPartsWire> for HiddenParts {
         use crate::wire::WireError;
         if usize::from(v.count) > MAX_HIDDEN_PARTS || v.typed >> 12 != 0 {
             return Err(WireError::Invalid("HiddenParts count or typed bits"));
+        }
+        if v.armour.iter().any(|&bits| bits >> 12 != 0) {
+            return Err(WireError::Invalid("HiddenParts armour bits"));
         }
         for i in 0..usize::from(v.count) {
             let len = usize::from(v.lens[i]);
@@ -194,6 +242,7 @@ impl TryFrom<HiddenPartsWire> for HiddenParts {
             lens: v.lens,
             count: v.count,
             typed: v.typed,
+            armour: v.armour,
         })
     }
 }
@@ -273,10 +322,64 @@ mod tests {
                 lens: [len; MAX_HIDDEN_PARTS],
                 count,
                 typed: 0,
+                armour: [0; 4],
             };
             let mut w = Writer::new();
             w.put(&raw);
             assert!(Reader::new(w.bytes()).take::<HiddenParts>().is_err());
+        }
+    }
+
+    #[test]
+    fn armour_parts_hide_slot_by_slot_and_cross_the_wire() {
+        use crate::wire::{Reader, Writer};
+        let mut hidden = HiddenParts::default();
+        hidden.hide_armour(ArmourSlot::Feet, HumanoidPart::LeftLeg);
+        hidden.hide_armour(ArmourSlot::Feet, HumanoidPart::LeftLeg);
+        hidden.hide_armour(ArmourSlot::Chest, HumanoidPart::RightArm);
+        assert!(!hidden.is_empty(), "a part left out of a piece is hidden");
+        for slot in ArmourSlot::ALL {
+            for part in HumanoidPart::ALL {
+                let expected = matches!(
+                    (slot, part),
+                    (ArmourSlot::Feet, HumanoidPart::LeftLeg)
+                        | (ArmourSlot::Chest, HumanoidPart::RightArm)
+                );
+                assert_eq!(
+                    hidden.armour_hidden(slot, part),
+                    expected,
+                    "{slot:?} {part:?}"
+                );
+            }
+        }
+        // The body keeps the parts the armour lost, and the armour those the body lost.
+        assert_eq!(hidden.names().count(), 0);
+        assert!(!hidden.contains(HumanoidPart::LeftLeg));
+        hidden.hide(HumanoidPart::Head);
+        assert!(!hidden.armour_hidden(ArmourSlot::Head, HumanoidPart::Head));
+        let mut w = Writer::new();
+        w.put(&hidden);
+        assert_eq!(
+            Reader::new(w.bytes()).take::<HiddenParts>().unwrap(),
+            hidden
+        );
+        // A bit past the last humanoid part, in any slot, is refused.
+        for slot in 0..ArmourSlot::ALL.len() {
+            let mut armour = [0; 4];
+            armour[slot] = 1 << 12;
+            let raw = HiddenPartsWire {
+                names: [[0; MAX_PART_NAME]; MAX_HIDDEN_PARTS],
+                lens: [0; MAX_HIDDEN_PARTS],
+                count: 0,
+                typed: 0,
+                armour,
+            };
+            let mut w = Writer::new();
+            w.put(&raw);
+            assert!(
+                Reader::new(w.bytes()).take::<HiddenParts>().is_err(),
+                "slot {slot}"
+            );
         }
     }
 

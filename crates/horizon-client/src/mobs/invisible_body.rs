@@ -1,6 +1,6 @@
 //! `LivingEntityRenderer.submit` for an invisible body its viewer still sees.
 use super::{
-    Atlas, Mob, MobData, Part, Species, WornArmor, base_transform, body_color, render_visible,
+    Atlas, Mob, MobData, Species, WornArmor, base_transform, body_color, render_visible,
     render_with_hidden,
 };
 use crate::mesher::Vertex;
@@ -19,7 +19,7 @@ pub fn render_seen_invisible(
     light: u32,
     data: &MobData,
     worn: &WornArmor,
-    extra: &[(&Part, [f32; 4], u32, u32, bool)],
+    extra: &[super::ArmorLayer<'_>],
     hidden: mod_api::HiddenParts,
     parts: Option<&mut Option<mod_api::PosedParts>>,
     out: &mut Vec<Vertex>,

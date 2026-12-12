@@ -81,6 +81,7 @@ fn posed_parts_are_the_poses_the_draw_made_and_change_nothing() {
         &data,
         &Default::default(),
         &[],
+        Default::default(),
         Some(&mut layered),
         &mut Vec::new(),
     );
@@ -201,9 +202,10 @@ fn posed_parts_are_the_poses_the_draw_made_and_change_nothing() {
         0xf0f0,
         0,
         false,
+        mod_api::ArmourSlot::Head,
     )];
     for gpu_path in [false, true] {
-        let draw_armoured = |hidden, extra: &[(&Part, [f32; 4], u32, u32, bool)]| {
+        let draw_armoured = |hidden, extra: &[ArmorLayer<'_>]| {
             let mut out = Vec::new();
             let mut models = super::super::skin::SkinModels::default();
             let mut frame = crate::gfx::entity_skin::SkinFrame::default();
@@ -297,4 +299,115 @@ fn posed_parts_are_the_poses_the_draw_made_and_change_nothing() {
     assert_eq!(cpu(&layered, nose), cpu(&layered, Default::default()) - 12);
     assert_eq!(gpu(&layered, nose), gpu(&layered, Default::default()) - 12);
     super::villager_client::install(&table, &Default::default());
+}
+
+/// A part a mod left out of one armour slot (`HiddenParts::hide_armour`, a lost leg's boot)
+/// leaves that slot's piece only: the other slots' pieces and the body keep it, over a seen body
+/// and an unseen one (an invisible player's armour). Nothing hidden on a worn piece draws as before.
+#[test]
+fn a_part_hidden_on_one_armour_slot_leaves_that_piece_only() {
+    use mod_api::{ArmourSlot, HumanoidPart};
+    let (mob, data) = humanoid_zombie();
+    // The body samples u in [0, 0.25], the leggings [0.8, 1] and the boots [0.4, 0.6].
+    let atlas = |_: &str| Some([0.0, 0.0, 0.25, 0.25]);
+    let piece = &*mob.kind.model;
+    let (legs, feet) = (ArmourSlot::Legs, ArmourSlot::Feet);
+    let extra = [
+        (piece, [0.8, 0.8, 1.0, 1.0], u32::MAX, 0, false, legs),
+        (piece, [0.4, 0.4, 0.6, 0.6], u32::MAX, 0, false, feet),
+    ];
+    let draw = |hidden: mod_api::HiddenParts, unseen: bool| {
+        let (mut out, mut parts) = (Vec::new(), None);
+        if unseen {
+            render_layers(
+                &mob,
+                0.5,
+                glam::DVec3::ZERO,
+                &atlas,
+                0xf0f0,
+                &data,
+                &Default::default(),
+                &extra,
+                hidden,
+                Some(&mut parts),
+                &mut out,
+            );
+        } else {
+            render_with_hidden(
+                &mob,
+                0.5,
+                glam::DVec3::ZERO,
+                &atlas,
+                0xf0f0,
+                &data,
+                &Default::default(),
+                &extra,
+                hidden,
+                Some(&mut parts),
+                &mut out,
+            );
+        }
+        (out, parts.expect("a humanoid"))
+    };
+    // The vertices of each draw, by the texture rect they sample: (body, leggings, boots).
+    let split = |out: &[Vertex]| {
+        let within = |lo: f32, hi: f32| out.iter().filter(|v| (lo..hi).contains(&v.uv[0])).count();
+        let counts = (within(0.0, 0.3), within(0.7, 1.1), within(0.3, 0.7));
+        assert_eq!(counts.0 + counts.1 + counts.2, out.len());
+        counts
+    };
+    let one_face = 4;
+    let (whole, shown) = draw(Default::default(), false);
+    let (body, leggings, boots) = split(&whole);
+    assert!(body > 0, "the body draws");
+    assert_eq!(
+        (leggings, boots),
+        (body, body),
+        "each piece copies every part"
+    );
+
+    // The boot leaves the lost left leg; the leggings and the body keep it.
+    let mut boot = mod_api::HiddenParts::default();
+    boot.hide_armour(feet, HumanoidPart::LeftLeg);
+    let (out, parts) = draw(boot, false);
+    assert_eq!(split(&out), (body, leggings, boots - one_face));
+    assert_eq!(parts, shown, "the body is posed and shown as before");
+    // Each slot loses its own parts only.
+    let mut both = boot;
+    both.hide_armour(legs, HumanoidPart::RightLeg);
+    assert_eq!(
+        split(&draw(both, false).0),
+        (body, leggings - one_face, boots - one_face)
+    );
+    // The body's own hidden parts stay the body's.
+    let mut legless = boot;
+    legless.hide(HumanoidPart::LeftLeg);
+    assert_eq!(
+        split(&draw(legless, false).0),
+        (body - one_face, leggings, boots - one_face)
+    );
+    // Parts hidden for slots nothing is worn in change nothing drawn.
+    let mut unworn = mod_api::HiddenParts::default();
+    unworn.hide_armour(ArmourSlot::Head, HumanoidPart::Head);
+    unworn.hide_armour(ArmourSlot::Chest, HumanoidPart::RightArm);
+    assert_eq!(
+        format!("{:?}", draw(unworn, false).0),
+        format!("{whole:?}"),
+        "byte for byte"
+    );
+
+    // Over an unseen body the pieces leave the same parts, and the body's hidden parts change
+    // nothing there.
+    let (unseen, layered) = draw(legless, true);
+    assert_eq!(split(&unseen), (0, leggings, boots - one_face));
+    assert_eq!(
+        layered, shown,
+        "posed as the layers draw over the unseen body"
+    );
+    let mut armless = mod_api::HiddenParts::default();
+    armless.hide(HumanoidPart::RightArm);
+    assert_eq!(
+        format!("{:?}", draw(armless, true)),
+        format!("{:?}", draw(Default::default(), true))
+    );
 }

@@ -10,7 +10,11 @@ pub trait Hooks {
     /// `hidden.hide_named(name)`) leaves only that part out of the vanilla model this frame (after
     /// Skin Customization), as a mod drawing its own outer skin layer does: a hidden part takes its
     /// children with it (the hat goes with the head), while its armour, held items and other
-    /// layers, the cape among them, keep every part.
+    /// layers, the cape among them, keep every part. `hidden.hide_armour(slot, part)` leaves a
+    /// part out of the armour piece worn in that `ArmourSlot` alone, every layer of it, the body
+    /// and the other pieces keeping it: a player who lost the left leg wears the boot and the
+    /// leggings on the right one with `hide_armour(ArmourSlot::Feet, HumanoidPart::LeftLeg)` and
+    /// `hide_armour(ArmourSlot::Legs, HumanoidPart::LeftLeg)`, whether its body is seen or not.
     #[hook(
         side = "client",
         contract = "cancel",
