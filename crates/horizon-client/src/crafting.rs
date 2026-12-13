@@ -2236,10 +2236,22 @@ impl Recipes {
     }
 }
 
-/// Resolves the remainder from the stack at the moment it is consumed.
+/// Authoritative crafting queries available while a menu computes or takes a result.
 pub trait CraftingRemainder {
     /// What remains after one item of this current stack is consumed.
     fn crafting_remainder(&self, stack: &ItemStack) -> Option<ItemStack>;
+
+    /// Give server listeners the prepared result and the exact grid used by the matcher.
+    fn filter_craft_result(
+        &self,
+        _player: Option<u128>,
+        _pos: Option<[i32; 3]>,
+        _recipe: Option<&str>,
+        _size: usize,
+        _grid: &[Option<ItemStack>],
+        _result: &mut Option<ItemStack>,
+    ) {
+    }
 }
 impl CraftingRemainder for crate::items::Items {
     fn crafting_remainder(&self, stack: &ItemStack) -> Option<ItemStack> {

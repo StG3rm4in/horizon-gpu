@@ -2805,6 +2805,87 @@ impl Game<'_> {
     ) {
         self.fire_prepare_item_craft(player, name, pos, result);
     }
+
+    /// The final decision about an authoritative crafting result.
+    pub(in crate::game) fn native_craft_result(
+        &self,
+        call: mod_api::__private::CraftResultCall<'_>,
+    ) {
+        self.fire_craft_result(call);
+    }
+
+    pub(in crate::game) fn filter_craft_result(
+        &self,
+        player: Option<u128>,
+        pos: Option<[i32; 3]>,
+        recipe: Option<&str>,
+        size: usize,
+        grid: &[Option<ItemStack>],
+        result: &mut Option<ItemStack>,
+    ) {
+        use crate::game::api_values::{ItemBoundary, TryIntoApi, TryIntoEngine};
+
+        if self.loop_context.side() != horizon_world::native_load_context::LoopSide::Server
+            || !mod_api::__private::listened(mod_api::HookId::CraftResult)
+        {
+            return;
+        }
+        let (Ok(grid), Ok(prepared)) = (grid.try_into_api(), result.try_into_api()) else {
+            return;
+        };
+        let mut answer = None;
+        self.native_craft_result(mod_api::__private::CraftResultCall {
+            player,
+            pos,
+            recipe: recipe.map(horizon_client::crafting::qualified),
+            width: size,
+            height: size,
+            grid: &grid,
+            prepared: &prepared,
+            result: &mut answer,
+        });
+        match answer {
+            None => {}
+            Some(None) => *result = None,
+            Some(Some(stack)) => {
+                match self
+                    .boundary_items()
+                    .ok_or(mod_api::StackWriteError::Unavailable)
+                    .and_then(|items| stack.try_into_engine(items))
+                {
+                    Ok(stack) => *result = (stack.count > 0).then_some(stack),
+                    Err(error) => log::warn!("mod craft_result write refused: {error:?}"),
+                }
+            }
+        }
+    }
+
+    /// Finish the guest's pending result after the menu has released its read-only borrow.
+    pub(in crate::game) fn finish_menu_craft_result(
+        &mut self,
+        player: u128,
+        name: &str,
+        pos: Option<[i32; 3]>,
+        menu: &mut horizon_client::menu::Menu,
+        slot: usize,
+    ) {
+        if menu.craft_result_filtered() {
+            return;
+        }
+        let mut result = menu.slot(slot).cloned();
+        self.native_prepare_item_craft(player, name, pos, &mut result);
+        let (size, grid) = menu.crafting_grid();
+        self.filter_craft_result(
+            Some(player),
+            pos,
+            menu.pending_craft_recipe(),
+            size,
+            grid,
+            &mut result,
+        );
+        menu.load_slot(slot, result);
+    }
+
     /// A server player selected trade `index` from `villager` in the trading menu.
     pub(in crate::game) fn native_trade_select(
         &mut self,

@@ -105,6 +105,9 @@ pub struct State {
     pub(super) slots: Vec<Slot>,
     pub(super) containers: [Vec<Option<ItemStack>>; 4],
     pub(super) grid_size: usize,
+    /// This result already passed through the server's final result hook.
+    pub(super) craft_result_filtered: bool,
+    pub(super) pending_craft_recipe: Option<String>,
     pub(super) container_limits: Vec<Option<u32>>,
     pub carried: Option<ItemStack>,
     pub data: Vec<i32>,

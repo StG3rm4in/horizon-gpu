@@ -255,6 +255,7 @@ For mods that run where the world is simulated: a dedicated server, a LAN host, 
 - **`campfire_start(pos, item)`**: `item` was placed on the campfire at `pos` and began cooking. Server-side.
 - **`block_cook(pos, item, result)`**: a campfire finishes cooking `item` into `result` at `pos`, before the result is dropped. Server-side.
 - **`compost_item(pos, item)`**: a player adds a compostable item to the composter at `pos`, after its layer is applied. Server-side.
+- **`craft_result`**: a player grid or crafter has prepared its result. The first server listener to answer can replace the result or refuse the craft with no input consumed.
 - **`crafter_craft(pos, recipe)`**: a crafter completed `recipe` at `pos`, after consuming its ingredients and handling its output. Server-side.
 - **`player_attack_cooldown_reset(player, name)`**: a server player's punch was handled: the main-hand swing and attack-strength reset have both happened. The player's state is not swapped in.
 - **`player_bucket_entity(player, name, entity_id, entity)`**: a server player caught a bucketable mob after the mob was removed and the filled bucket was put in the player's hand or inventory. `entity` is the mob species id.

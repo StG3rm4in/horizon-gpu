@@ -909,6 +909,8 @@ impl Menu {
                 slots,
                 containers,
                 grid_size,
+                craft_result_filtered: false,
+                pending_craft_recipe: None,
                 container_limits: Vec::new(),
                 carried: None,
                 data: vec![0; data],
@@ -2149,6 +2151,21 @@ impl Menu {
         self.state.combined = true;
     }
 
+    /// The width and slot-ordered contents of this menu's square crafting grid.
+    pub fn crafting_grid(&self) -> (usize, &[Option<ItemStack>]) {
+        (self.state.grid_size, &self.state.containers[GRID])
+    }
+
+    /// Whether recomputation already asked the final result hook.
+    pub fn craft_result_filtered(&self) -> bool {
+        self.state.craft_result_filtered
+    }
+
+    /// The matched recipe when a result still needs the legacy preparation fallback.
+    pub fn pending_craft_recipe(&self) -> Option<&str> {
+        self.state.pending_craft_recipe.as_deref()
+    }
+
     /// `CraftingMenu.slotChangedCraftingGrid`.
     #[horizon_mod_api_macros::replaceable]
     fn recompute(&mut self, env: &Env) {
@@ -2156,29 +2173,48 @@ impl Menu {
         if self.state.grid_size == 0 {
             return;
         }
-        let result = env
+        let (size, grid) = self.crafting_grid();
+        let matched = env
             .recipes
-            .find_with(
-                env.loop_context,
-                &self.state.containers[GRID],
-                self.state.grid_size,
-                &|id| {
-                    env.maps
-                        .and_then(|maps| maps.state(id))
-                        .map(|(_, scale)| scale)
-                },
-            )
-            .and_then(|(id, stack)| {
-                if env.limited_crafting {
-                    // `RecipeCraftingHolder.setRecipeUsed`: special recipes or known recipes craft.
-                    let is_special = env.recipes.recipe(id).is_some_and(|r| r.is_special());
-                    let known = env.known_recipes.is_some_and(|book| book.knows(id));
-                    if !is_special && !known {
-                        return None;
-                    }
-                }
-                Some(stack)
+            .prepare_grid(env.loop_context, grid, size, &|id| {
+                env.maps
+                    .and_then(|maps| maps.state(id))
+                    .map(|(_, scale)| scale)
             });
+        let recipe = matched.as_ref().map(|(id, _)| *id);
+        let mut result = matched.and_then(|(id, stack)| {
+            if env.limited_crafting {
+                // `RecipeCraftingHolder.setRecipeUsed`: special recipes or known recipes craft.
+                let is_special = env.recipes.recipe(id).is_some_and(|r| r.is_special());
+                let known = env.known_recipes.is_some_and(|book| book.knows(id));
+                if !is_special && !known {
+                    return None;
+                }
+            }
+            stack
+        });
+
+        let mut filtered = false;
+        let mut pending_recipe = None;
+        if env.tells_stack_hooks()
+            && mod_api::__private::listened(mod_api::HookId::CraftResult)
+            && let Some(hooks) = env.crafting_remainder
+        {
+            // Guest menus finish an empty result after the legacy mutable-host fallback.
+            if result.is_none() && mod_api::__private::listened(mod_api::HookId::PrepareItemCraft) {
+                pending_recipe = recipe.map(str::to_owned);
+            } else {
+                let pos = if self.state.kind == Kind::Inventory {
+                    None
+                } else {
+                    self.state.block_pos
+                };
+                hooks.filter_craft_result(env.player, pos, recipe, size, grid, &mut result);
+                filtered = true;
+            }
+        }
+        self.state.pending_craft_recipe = pending_recipe;
+        self.state.craft_result_filtered = filtered;
         self.state.containers[RESULT][0] = result;
     }
 

@@ -97,12 +97,23 @@ impl Game<'_> {
         let maps = self.level_maps(grid.iter().flatten());
         let found = self
             .recipes()
-            .find_with(&self.loop_context, &grid, 3, &|id| {
+            .prepare_grid(&self.loop_context, &grid, 3, &|id| {
                 maps.state(id).map(|(_, scale)| scale)
             })
-            .map(|(name, result)| (name.to_owned(), result))
-            .filter(|(_, result)| result.count > 0);
+            .map(|(name, result)| (name.to_owned(), result.filter(|stack| stack.count > 0)));
         let Some((recipe, mut result)) = found else {
+            self.dispenser_event(1050, key, 0);
+            return Ok(());
+        };
+        self.filter_craft_result(
+            None,
+            Some([pos.x, pos.y, pos.z]),
+            Some(&recipe),
+            3,
+            &grid,
+            &mut result,
+        );
+        let Some(mut result) = result else {
             self.dispenser_event(1050, key, 0);
             return Ok(());
         };
@@ -580,6 +591,9 @@ mod tests {
         assert_eq!(dropped, [("minecraft:pumpkin_pie".to_owned(), 8)]);
     }
 }
+
+#[cfg(test)]
+mod craft_result_tests;
 
 #[cfg(test)]
 mod part_remainder_tests {

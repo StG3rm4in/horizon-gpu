@@ -430,6 +430,18 @@ impl crate::crafting::CraftingRemainder for Game<'_> {
     fn crafting_remainder(&self, stack: &ItemStack) -> Option<ItemStack> {
         Game::crafting_remainder(self, stack)
     }
+
+    fn filter_craft_result(
+        &self,
+        player: Option<u128>,
+        pos: Option<[i32; 3]>,
+        recipe: Option<&str>,
+        size: usize,
+        grid: &[Option<ItemStack>],
+        result: &mut Option<ItemStack>,
+    ) {
+        Game::filter_craft_result(self, player, pos, recipe, size, grid, result);
+    }
 }
 
 #[cfg(test)]

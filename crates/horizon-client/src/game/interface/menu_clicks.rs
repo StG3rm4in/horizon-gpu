@@ -897,7 +897,16 @@ impl Game<'_> {
                         _ => return,
                     }
                 }
-                let remainders = self.craft_grid_remainders(&recipe);
+                let remainders = match recipe.as_deref() {
+                    Some(recipe) => self.craft_grid_remainders(recipe),
+                    None => ingredients
+                        .iter()
+                        .map(|slot| {
+                            slot.as_ref()
+                                .and_then(|stack| self.crafting_remainder(stack))
+                        })
+                        .collect(),
+                };
                 // Using up one item of each ingredient cuts its stack: `item_stack_split` is
                 // told, the used item leaving.
                 let tell = self.tells_stack_splits();
@@ -924,12 +933,16 @@ impl Game<'_> {
                 }
                 crafted += 1;
                 // `ResultSlot.onTake` (native_item_crafted): recipe, stack taken, grid before.
-                let player = self.native_acting_id();
-                let id = horizon_client::crafting::qualified(&recipe);
-                self.native_item_crafted(player, &id, &taken, &ingredients);
+                let id = recipe.as_deref().map(horizon_client::crafting::qualified);
+                if let Some(id) = &id {
+                    let player = self.native_acting_id();
+                    self.native_item_crafted(player, id, &taken, &ingredients);
+                }
                 self.tutorial_get_item(Some(&taken));
                 self.award_stat("crafted", &made.0, made.1 as i32);
-                self.award_crafted(&[(id, ingredients)]);
+                if let Some(id) = id {
+                    self.award_crafted(&[(id, ingredients)]);
+                }
                 if !shift || crafted >= 64 {
                     break;
                 }

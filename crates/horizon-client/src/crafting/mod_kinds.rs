@@ -222,6 +222,30 @@ impl Recipes {
         height: usize,
         map_scale: &dyn Fn(i32) -> Option<u8>,
     ) -> Option<(&str, ItemStack)> {
+        let (id, output) = self.match_grid(context, grid, size, width, height, map_scale)?;
+        output.map(|stack| (id, stack))
+    }
+
+    /// Keep a matched recipe's identity even when it assembles an empty result.
+    pub fn prepare_grid(
+        &self,
+        context: &LoopContext,
+        grid: &[Option<ItemStack>],
+        size: usize,
+        map_scale: &dyn Fn(i32) -> Option<u8>,
+    ) -> Option<(&str, Option<ItemStack>)> {
+        self.match_grid(context, grid, size, size, size, map_scale)
+    }
+
+    fn match_grid(
+        &self,
+        context: &LoopContext,
+        grid: &[Option<ItemStack>],
+        size: usize,
+        width: usize,
+        height: usize,
+        map_scale: &dyn Fn(i32) -> Option<u8>,
+    ) -> Option<(&str, Option<ItemStack>)> {
         let vanilla = Input::of_rect(grid, size, width, height);
         if vanilla.is_none() && !self.mod_crafting {
             return None;
@@ -249,7 +273,7 @@ impl Recipes {
                     }),
             };
             if let Some(output) = result {
-                return output.map(|output| (id.as_str(), output));
+                return Some((id.as_str(), output));
             }
         }
         None

@@ -371,7 +371,6 @@ impl Game<'_> {
         }
         self.craft_recipe().map(|(_, result)| result)
     }
-    /// The recipe id and result of the crafting grid.
     /// `RecipeCraftingHolder.awardUsedRecipes`: a crafted recipe becomes known
     /// (special ones never do).
     pub(super) fn award_crafted(&mut self, crafts: &[(String, Vec<Option<ItemStack>>)]) {
@@ -387,13 +386,23 @@ impl Game<'_> {
             .collect();
         self.award_recipes(&recipes);
     }
-    pub(super) fn craft_recipe(&self) -> Option<(String, ItemStack)> {
+    /// The matched recipe, if any, and the result of the local crafting grid.
+    pub(super) fn craft_recipe(&self) -> Option<(Option<String>, ItemStack)> {
         let n = self.craft_size;
-        let grid: Vec<Option<ItemStack>> = (0..n * n).map(|i| self.craft_grid[i].clone()).collect();
+        let grid = &self.craft_grid[..n * n];
         let scale = |id: i32| self.maps.data.get(&id).map(|m| m.scale);
-        self.recipes()
-            .find_with(&self.loop_context, &grid, n, &scale)
-            .map(|(name, result)| (name.to_owned(), result))
+        let (recipe, mut result) =
+            match self
+                .recipes()
+                .prepare_grid(&self.loop_context, grid, n, &scale)
+            {
+                Some((name, result)) => (Some(name.to_owned()), result),
+                None => (None, None),
+            };
+        let player = self.lan_acting_uuid.unwrap_or_else(|| self.own_uuid());
+        let pos = if n == 2 { None } else { self.craft_table };
+        self.filter_craft_result(Some(player), pos, recipe.as_deref(), n, grid, &mut result);
+        result.map(|stack| (recipe, stack))
     }
     pub(super) fn draw_inventory_slots(&mut self, batch: &mut HudBatch, ox: f32, oy: f32) {
         let drag = self.drag_view();

@@ -165,6 +165,14 @@ impl Menu {
         if in_range(slot_index) && self.slot_hidden(slot_index as usize) {
             return Ok(());
         }
+        // A prepared result can depend on server time even when the grid has not moved.
+        if self.craft_result_filtered()
+            && env.tells_stack_hooks()
+            && in_range(slot_index)
+            && self.state.slots[slot_index as usize].role == Role::CraftResult
+        {
+            self.recompute(env);
+        }
         if matches!(input, Input::Pickup | Input::QuickMove) && (button == 0 || button == 1) {
             let primary = button == 0;
             if slot_index == -999 {

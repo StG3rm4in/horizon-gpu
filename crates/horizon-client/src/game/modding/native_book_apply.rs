@@ -171,6 +171,7 @@ impl Game<'_> {
             );
         menu.reset_mod_visibility(&before.hidden);
         menu.set_registry_id(Some(before.kind.id));
+        menu.set_block_pos(Some([pos.0, pos.1, pos.2]));
         super::lan_crafting::load_player(&mut menu, guest);
         menu.set_container_limits(graph.limits());
         menu.sources = stocks;
@@ -196,17 +197,16 @@ impl Game<'_> {
             .map_err(refusal)?
         };
         if let Some(crafting) = menu.mod_crafting() {
-            let mut result = menu.slot(crafting.result).cloned();
-            self.native_prepare_item_craft(
+            self.finish_menu_craft_result(
                 before.uuid,
                 &name,
                 Some([pos.0, pos.1, pos.2]),
-                &mut result,
+                &mut menu,
+                crafting.result,
             );
             if !self.mod_book_placement_context(before, selection) || !graph.unchanged(self) {
                 return Err(R::Changed);
             }
-            menu.load_slot(crafting.result, result);
         }
         if !self.native_as_player(before.uuid, |game| game.journal_player(before.uuid)) {
             return Err(R::Changed);
