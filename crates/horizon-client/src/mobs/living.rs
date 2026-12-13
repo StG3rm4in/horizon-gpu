@@ -782,6 +782,7 @@ impl Mob {
             self.position = self.position.add_vector(wanted);
             self.horizontal_collision = false;
             self.vertical_collision_below = false;
+            self.vertical_collision = false;
             return;
         }
         // Entity.move: a block the mob is stuck in (sweet berry bush) scales
@@ -851,6 +852,7 @@ impl Mob {
         // A server's mobs are authoritative (`isLocalInstanceAuthoritative`):
         // the vertical flags update even without vertical movement.
         let vertical = wanted.y != moved.y;
+        self.vertical_collision = vertical;
         self.vertical_collision_below = vertical && wanted.y < 0.0;
         self.on_ground = self.vertical_collision_below;
         // Entity.setOnGroundWithMovement's checkSupportingBlock, before
@@ -982,6 +984,8 @@ impl Mob {
         self.on_ground = on_ground;
         self.supporting = self.supporting_block(w, delta);
         self.species_check_fall_damage(w, level, delta, events);
+        // The rider's client moved it: no travel of the server's follows this landing.
+        self.commit_landing_velocity();
     }
     /// LivingEntity.checkFallDamage: the fluid state refreshed out of water
     /// (touching water resets the fall), then Entity.checkFallDamage.
@@ -1371,6 +1375,8 @@ impl Mob {
             None,
             super::DamageKind::Fall,
         );
+        // A fall passed on by a vehicle has no travel of its own to wait for.
+        self.commit_landing_velocity();
     }
     /// True when the fall hurt (`causeFallDamage`'s result).
     pub(super) fn cause_fall_damage_at(
@@ -1415,14 +1421,18 @@ impl Mob {
         let mut modifier = modifier;
         if !horse {
             let mut cancel = false;
-            crate::landing::native_living_fall(
+            let launch = crate::landing::fire_living_fall(
                 context,
                 self.id,
                 &self.kind.id,
+                || self.motion_state(),
                 &mut distance,
                 &mut modifier,
                 &mut cancel,
             );
+            if launch.is_some() {
+                self.landing_velocity = launch;
+            }
             if cancel {
                 self.mod_block_fall(level, contact, landed, 0.0);
                 return false;
@@ -1560,8 +1570,20 @@ impl Mob {
             self.kind.gravity
         }
     }
-    /// LivingEntity.travel.
+    /// LivingEntity.travel, then the velocity a `living_fall` answer gave a landing in it
+    /// ([`Self::commit_landing_velocity`]).
     pub fn travel(
+        &mut self,
+        w: &MobWorld,
+        level: &mut DamageLevel<'_>,
+        input: Vec3,
+        events: &mut Vec<MobEvent>,
+    ) {
+        self.travel_once(w, level, input, events);
+        self.commit_landing_velocity();
+    }
+    /// LivingEntity.travel.
+    fn travel_once(
         &mut self,
         w: &MobWorld,
         level: &mut DamageLevel<'_>,
@@ -1979,7 +2001,7 @@ impl Mob {
         self.needs_sync = true;
         if self.species() == super::Species::Rabbit {
             super::rabbit::jump(self, w);
-            crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+            self.fire_living_jump(w.loop_context);
             return;
         }
         if matches!(
@@ -1987,7 +2009,7 @@ impl Mob {
             super::Species::Slime | super::Species::MagmaCube | super::Species::SulfurCube
         ) {
             super::cube::jump(self, w);
-            crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+            self.fire_living_jump(w.loop_context);
             return;
         }
         let power = self.jump_power(w);
@@ -2008,7 +2030,67 @@ impl Mob {
         {
             self.move_relative(0.1, Vec3::new(0.0, 0.0, 1.0));
         }
-        crate::motion::native_living_jump(w.loop_context, self.id, &self.kind.id);
+        self.fire_living_jump(w.loop_context);
+    }
+    /// What `living_fall` and `living_jump` see of this mob (`LivingMotionState`): its velocity
+    /// and contacts as the move left them, its fall, and the movement attributes the mob keeps
+    /// (its type's gravity, step height, safe fall distance and fall damage multiplier, its
+    /// jump strength and speed). A mob never suppresses a bounce: `isSuppressingBounce` is a
+    /// player's crouch.
+    pub(crate) fn motion_state(&self) -> mod_api::LivingMotionState {
+        let attribute = |id: &str, value: f64| mod_api::LivingMotionAttribute {
+            id: id.to_owned(),
+            value,
+        };
+        mod_api::LivingMotionState {
+            velocity: [self.velocity.x, self.velocity.y, self.velocity.z],
+            on_ground: self.on_ground,
+            vertical_collision: self.vertical_collision,
+            vertical_collision_below: self.vertical_collision_below,
+            suppressing_bounce: false,
+            fall_distance: self.fall_distance,
+            gravity: self.kind.gravity,
+            step_height: self.kind.step_height,
+            client_moved: false,
+            attributes: vec![
+                attribute("minecraft:gravity", self.kind.gravity),
+                attribute("minecraft:step_height", self.kind.step_height),
+                attribute("minecraft:safe_fall_distance", self.kind.safe_fall_distance),
+                attribute(
+                    "minecraft:fall_damage_multiplier",
+                    self.kind.fall_damage_multiplier,
+                ),
+                attribute("minecraft:jump_strength", self.attrs.jump_strength),
+                attribute("minecraft:movement_speed", self.attrs.speed),
+            ],
+        }
+    }
+    /// `living_jump` once this mob's jump wrote its velocity: a finite answer replaces it at
+    /// once, and the jump's `needsSync` sends it.
+    pub(crate) fn fire_living_jump(&mut self, context: &LoopContext) {
+        let answer = crate::motion::fire_living_jump(context, self.id, &self.kind.id, || {
+            self.motion_state()
+        });
+        if let Some(velocity) = answer {
+            self.velocity = velocity;
+            self.needs_sync = true;
+        }
+    }
+    /// The `living_fall` velocity answer of a landing, given once the mob's travel wrote its
+    /// own velocity: the next tick moves by it, as the bounce handlers' deferred
+    /// `setDeltaMovement` does. On the server an upward answer lifts the mob off the ground
+    /// (`setOnGround(false)`) and its next update goes out at once (`hasImpulse`).
+    pub(crate) fn commit_landing_velocity(&mut self) {
+        let Some(velocity) = self.landing_velocity.take() else {
+            return;
+        };
+        self.velocity = velocity;
+        if !self.extra.client_side {
+            self.needs_sync = true;
+            if velocity.y > 0.0 {
+                self.on_ground = false;
+            }
+        }
     }
     /// `LivingEntity.getJumpPower`: the jump power with a multiplier of 1.0.
     pub fn jump_power(&self, w: &MobWorld) -> f32 {
@@ -3451,6 +3533,31 @@ mod tests {
         let mut cow = mob("minecraft:cow", Species::Cow);
         cow.extra.model_scale = 4.0;
         assert_eq!(cow.model_scale(), 4.0);
+    }
+    /// `living_jump`'s velocity answer replaces the jump's at once and sends the mob at its next
+    /// update; with no answer the jump keeps vanilla's velocity.
+    #[test]
+    #[ignore = "daily"]
+    fn a_living_jump_answer_replaces_the_jump_velocity() {
+        crate::native_client_hooks::test_hooks::install();
+        let answering = crate::native_client_hooks::test_hooks::answering("living_jump", "0.9");
+        let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        kind.jump_strength = 0.42;
+        let kind = std::sync::Arc::new(kind);
+        let mut plain = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let mut answered = Mob::new(2, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let ran = crate::mobs::world::with_test_world(&[], |w, _| {
+            plain.jump_from_ground(w);
+            let mut world = w.clone();
+            world.loop_context = &answering;
+            answered.jump_from_ground(&world);
+        });
+        if !ran {
+            return;
+        }
+        assert!(plain.velocity.y > 0.0 && plain.velocity.y != 0.9);
+        assert_eq!(answered.velocity.y, 0.9);
+        assert!(answered.needs_sync);
     }
     /// `Sniffer.jumpFromGround`: a hop the move control asked for, taken from
     /// nearly standing still, carries the sniffer a tenth of a block along its

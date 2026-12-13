@@ -162,6 +162,11 @@ struct Holder {
     /// Wore map invisibility gear on its last tick
     /// (`MapItemSavedData.hasMapInvisibilityItemEquipped`).
     invisible: bool,
+    /// The last tick it wore the map inside a mod's piece (`tick_worn_map`), whose changes go
+    /// out with its carried maps'.
+    worn: i64,
+    /// The last tick `MapItem.update` explored the map for it.
+    updated: i64,
 }
 impl Holder {
     fn new(who: u32) -> Self {
@@ -174,6 +179,8 @@ impl Holder {
             decorations: true,
             tick: 0,
             invisible: false,
+            worn: i64::MIN,
+            updated: i64::MIN,
         }
     }
     /// Still carrying the map, or seeing it framed (frames tick every 10).
@@ -662,6 +669,19 @@ fn map_read<T>(
     match cached {
         Some(map) => Some(read(map)),
         None => saved().map(|map| read(&map)),
+    }
+}
+impl Maps {
+    /// The maps `who` wore inside a mod's piece at tick `now` (`tick_worn_map`), in id order.
+    fn worn_by(&self, who: u32, now: i64) -> Vec<i32> {
+        let mut ids: Vec<i32> = self
+            .data
+            .iter()
+            .filter(|(_, m)| m.holders.iter().any(|h| h.who == who && h.worn == now))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 }
 pub(super) struct Maps {
@@ -1438,36 +1458,147 @@ impl Game<'_> {
             .flatten()
             .filter_map(|s| Some((map_id(s)?, static_decorations(s))))
             .collect();
-        let (yaw, dim) = (self.yaw, self.dimension_id());
+        let yaw = self.yaw;
         let game_time = self.world.game_time;
         let invisible = self.map_invisibility_worn(&self.armor);
         // The guest whose turn it is, else the host.
         let me = self.lan_acting.unwrap_or(HOST);
         for (id, targets) in carried {
-            let Some(m) = self.map(id) else { continue };
-            let h = m.holder(me);
-            h.carried = game_time;
-            h.invisible = invisible;
-            m.drop_holders(game_time);
-            // tickCarriedBy: the player marker while tracking in this dimension.
-            if m.tracking && m.dimension == dim {
-                m.add_decoration(
-                    PLAYER,
-                    Some(game_time),
-                    Key::Player(me),
-                    p.x,
-                    p.z,
-                    f64::from(yaw),
-                    None,
-                );
-            } else if m.decorations.iter().any(|d| d.key == Key::Player(me)) {
-                m.remove_decoration(Key::Player(me));
-            }
-            m.hide_invisible(me);
-            m.add_item_decorations(targets, game_time);
+            self.carried_by(id, targets, p, yaw, game_time, invisible, me);
         }
         for id in held {
             self.update_map(id);
+        }
+    }
+    /// `MapItemSavedData.tickCarriedBy` of map `id` for the player `me` at `at`, facing `yaw`:
+    /// its holder carries the map this tick, the player's marker follows while the map tracks
+    /// in this dimension, and the stack's own decorations (`targets`) are added.
+    #[allow(clippy::too_many_arguments)]
+    fn carried_by(
+        &mut self,
+        id: i32,
+        targets: Vec<StaticDecoration>,
+        at: horizon_core::geometry::Vec3,
+        yaw: f32,
+        game_time: i64,
+        invisible: bool,
+        me: u32,
+    ) {
+        let dim = self.dimension_id();
+        let Some(m) = self.map(id) else {
+            return;
+        };
+        let h = m.holder(me);
+        h.carried = game_time;
+        h.invisible = invisible;
+        m.drop_holders(game_time);
+        // tickCarriedBy: the player marker while tracking in this dimension.
+        if m.tracking && m.dimension == dim {
+            m.add_decoration(
+                PLAYER,
+                Some(game_time),
+                Key::Player(me),
+                at.x,
+                at.z,
+                f64::from(yaw),
+                None,
+            );
+        } else if m.decorations.iter().any(|d| d.key == Key::Player(me)) {
+            m.remove_decoration(Key::Player(me));
+        }
+        m.hide_invisible(me);
+        m.add_item_decorations(targets, game_time);
+    }
+    /// `MinimapModule.onInventoryTick` (`MapItem.inventoryTick` on the worn map put in the off
+    /// hand for the call): the filled map `stack` is carried and explores for the player whose
+    /// turn it is, unless its own carried or held copy did that this tick, and its holder is
+    /// marked worn so the map's changes go out with the carried maps' (`lan_map_updates`).
+    /// False for a stack that is not a filled map, or a map with no saved data.
+    pub(in crate::game) fn tick_worn_map(&mut self, stack: &ItemStack) -> bool {
+        if &*stack.item != "minecraft:filled_map" {
+            return false;
+        }
+        let Some(p) = self.player.as_ref().map(|p| p.position) else {
+            return false;
+        };
+        let Some(id) = map_id(stack) else {
+            return false;
+        };
+        if self.map(id).is_none() {
+            return false;
+        }
+        let yaw = self.yaw;
+        let game_time = self.world.game_time;
+        let invisible = self.map_invisibility_worn(&self.armor);
+        let me = self.lan_acting.unwrap_or(HOST);
+        let Some(m) = self.maps.data.get_mut(&id) else {
+            return false;
+        };
+        let known = m.holders.iter().any(|h| h.who == me);
+        let h = m.holder(me);
+        let carried = known && h.carried == game_time;
+        let updated = h.updated == game_time;
+        h.worn = game_time;
+        if !carried {
+            self.carried_by(
+                id,
+                static_decorations(stack),
+                p,
+                yaw,
+                game_time,
+                invisible,
+                me,
+            );
+        }
+        if !updated {
+            self.update_map(id);
+        }
+        true
+    }
+    /// `DrawContext::map` (`MapRenderer.render` on the HUD): map `id`'s picture with its top
+    /// left at `at`, `scale` GUI pixels per map pixel, then its decorations (only an item
+    /// frame's with `show_only_frame`). The map's atlas slot is asked for, claimed and its
+    /// changed picture uploaded once the drawing hook returns (`prepare_hud_maps`): a map with
+    /// no slot yet draws from the next frame. False when nothing was drawn.
+    pub(in crate::game) fn native_map(
+        &self,
+        batch: &mut HudBatch,
+        id: i32,
+        at: [f32; 2],
+        scale: f32,
+        show_only_frame: bool,
+    ) -> bool {
+        if !(at[0].is_finite() && at[1].is_finite() && scale.is_finite() && scale > 0.0) {
+            return false;
+        }
+        if !self.maps.data.contains_key(&id) {
+            return false;
+        }
+        {
+            let mut requests = self.hud_map_requests.borrow_mut();
+            if !requests.contains(&id) {
+                requests.push(id);
+            }
+        }
+        let Some(rect) = self
+            .maps
+            .slots
+            .peek(&id)
+            .and_then(|slot| self.gui.atlas.sprites.get(map_slot_sprite(slot)?).copied())
+        else {
+            return false;
+        };
+        let size = 128.0 * scale;
+        batch.rect_uv(at[0], at[1], size, size, rect, u32::MAX);
+        self.draw_map_decorations_with(batch, id, at[0], at[1], scale, show_only_frame);
+        true
+    }
+    /// The maps a draw context asked for since the last call (`native_map`): each claims its
+    /// atlas slot (marked shown this frame), and its changed picture uploads with this frame.
+    pub(in crate::game) fn prepare_hud_maps(&mut self) {
+        let requests = std::mem::take(self.hud_map_requests.get_mut());
+        for id in requests {
+            let _ = self.map_texture(id);
         }
     }
     /// The maps the player carries, for `status`: how many of their pixels
@@ -1507,6 +1638,8 @@ impl Game<'_> {
             .filter_map(map_id)
             .collect();
         let now = self.world.game_time;
+        // A map worn inside a mod's piece this tick (`player_tick_worn_map`) goes with them.
+        ids.extend(self.maps.worn_by(conn, now));
         if now % 10 == 0 && host.hub.here(g) {
             let framed: Vec<(i32, Framed, bool)> = self
                 .item_frames
@@ -1609,6 +1742,7 @@ impl Game<'_> {
             radius /= 2;
         }
         let h = m.holder(self.lan_acting.unwrap_or(HOST));
+        h.updated = self.world.game_time;
         h.step += 1;
         let step = h.step;
         let mut changes: Vec<(i32, i32, u8)> = Vec::new();

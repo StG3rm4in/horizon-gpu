@@ -1493,6 +1493,10 @@ pub struct Mob {
     pub on_ground: bool,
     pub horizontal_collision: bool,
     pub vertical_collision_below: bool,
+    /// `Entity.verticalCollision`: the last move was stopped vertically, up or down.
+    pub vertical_collision: bool,
+    /// A `living_fall` velocity answer waiting for the end of this tick's travel.
+    pub landing_velocity: Option<Vec3>,
     /// `Entity.needsSync`: knocked back, pushed or jumped since its server
     /// last sent it, so the next update goes out at once.
     pub needs_sync: bool,
@@ -3917,6 +3921,8 @@ impl Mob {
             on_ground: false,
             horizontal_collision: false,
             vertical_collision_below: false,
+            vertical_collision: false,
+            landing_velocity: None,
             needs_sync: false,
             pushed: Vec::new(),
             sync_position: false,

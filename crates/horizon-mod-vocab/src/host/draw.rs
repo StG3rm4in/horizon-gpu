@@ -114,6 +114,19 @@ pub trait DrawContext {
     fn fluid(&mut self, fluid: &str, at: [f32; 2], size: f32) {
         unimplemented!("DrawContext::fluid")
     }
+    /// `MapRenderer.render` on a GUI: the client's saved map `map_id` (128 map pixels across)
+    /// with its top left at `at` in GUI pixels and `scale` GUI pixels per map pixel, over what
+    /// was drawn before and inside the current clip, then its decorations: all of them, as a
+    /// held map shows them, or with `show_only_frame` only those an item frame shows. The
+    /// picture is the client's copy as its last update left it, uploaded through the map atlas
+    /// slots the game's own maps use. True when the map was drawn. False for a map the client
+    /// has no data for, a map whose picture is not in the atlas yet (it is from the next
+    /// frame), a position or scale that is not finite, or a context with no maps. The map
+    /// background is the caller's (`map/map_background` and
+    /// `map/map_background_checkerboard` through [`sprite`](Self::sprite)).
+    fn map(&mut self, map_id: i32, at: [f32; 2], scale: f32, show_only_frame: bool) -> bool {
+        false
+    }
     /// Draws `blocks`, a scene of block states at positions of its own (not
     /// the world's), into the box `rect` (x0, y0, x1, y1, GUI pixels) of a
     /// screen's `batch`, seen as `view` says: Create's Ponder scenes. Each

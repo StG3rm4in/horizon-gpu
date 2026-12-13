@@ -513,6 +513,22 @@ impl Game<'_> {
             }),
         )
     }
+    /// `MinimapModule.onInventoryTick`'s map tick for the player `player`: on the body in
+    /// `self.player` (the host, or the guest whose turn it is), or on a guest swapped in for the
+    /// call. False for a player not here, a fake player, on a client, or a stack that is not a
+    /// filled map with saved data.
+    pub(super) fn player_tick_worn_map(&mut self, player: PlayerRef, map: &ItemStack) -> bool {
+        if self.remote.is_some() || self.player_is_fake(player) != Some(false) {
+            return false;
+        }
+        match self.native_entity_target(player.entity()) {
+            Some(Target::Player) => self.tick_worn_map(map),
+            Some(Target::Guest(conn)) => self
+                .as_guest(conn, |game| game.tick_worn_map(map))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
     /// Opens `dialog` on the player's screen, sent inline as `/dialog show`
     /// does for a dialog written out. False for a player not here, a fake
     /// player and on a client, and for a dialog the client could not read (a

@@ -2217,6 +2217,8 @@ impl Game<'_> {
     /// draw at the next layer that is. Nothing while the HUD is hidden, and nothing to look up
     /// when no mod registered a layer.
     pub(super) fn draw_mod_gui_layers(&mut self, until: Option<&str>, batch: &mut HudBatch) {
+        // Maps another draw context asked for (a screen's, a tooltip's) since the last layer.
+        self.prepare_hud_maps();
         let order = horizon_client::gui_layers::order();
         let Some(next) = self.hud_layer_next.filter(|_| order.has_mod_layers()) else {
             return;
@@ -2236,6 +2238,8 @@ impl Game<'_> {
             self.native_gui_layer_pre(layer, batch, &mut canceled);
             if !canceled {
                 self.native_gui_layer_draw(layer, batch);
+                // The maps the layer drew (`DrawContext::map`): claimed, uploaded this frame.
+                self.prepare_hud_maps();
             }
             self.native_gui_layer_post(layer, batch);
         }

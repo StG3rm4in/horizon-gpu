@@ -4657,13 +4657,18 @@ pub(crate) mod tests {
         // Fall, trample, jump and the ender teleport read it as well.
         let landing = |context: &LoopContext| {
             let (mut distance, mut multiplier, mut cancel) = (3.0, 1.0, false);
+            let motion = mod_api::LivingMotionState::default();
             crate::landing::native_living_fall(
                 context,
-                1,
-                "minecraft:cow",
-                &mut distance,
-                &mut multiplier,
-                &mut cancel,
+                mod_api::__private::LivingFallCall {
+                    entity: 1,
+                    kind: "minecraft:cow",
+                    motion: &motion,
+                    distance: &mut distance,
+                    multiplier: &mut multiplier,
+                    cancel: &mut cancel,
+                    new_velocity: &mut None,
+                },
             );
             let mut trample = false;
             crate::landing::native_farmland_trample(context, 1, [0, 0, 0], 0, 1.0, &mut trample);
@@ -4676,7 +4681,7 @@ pub(crate) mod tests {
                 &mut target,
                 &mut teleport,
             );
-            crate::motion::native_living_jump(context, 1, "minecraft:cow");
+            crate::motion::native_living_jump(context, 1, "minecraft:cow", &motion, &mut None);
             (distance, multiplier, cancel, trample, target, teleport)
         };
         assert_eq!(

@@ -39,18 +39,50 @@ pub fn native_farmland_trample(
     crate::native_client_hooks::farmland_trample(context, entity, pos, state, distance, cancel);
 }
 
-/// A living entity is about to handle a fall (`LivingFallEvent`). Mods may
-/// change the distance and damage multiplier, or cancel fall handling.
+/// A living entity is about to handle a fall (`LivingFallEvent`). Mods read the
+/// moving body (`motion`), may change the distance and damage multiplier, cancel fall handling,
+/// and answer the velocity the body keeps after the landing (`new_velocity`).
 #[inline(never)]
-pub fn native_living_fall(
+pub fn native_living_fall(context: &LoopContext, call: mod_api::__private::LivingFallCall<'_>) {
+    crate::native_client_hooks::living_fall(context, call);
+}
+
+/// A motion hook's velocity answer when every component is finite, else none.
+pub fn finite_velocity(answer: Option<[f64; 3]>) -> Option<Vec3> {
+    answer
+        .filter(|velocity| velocity.iter().all(|v| v.is_finite()))
+        .map(|[x, y, z]| Vec3::new(x, y, z))
+}
+
+/// `living_fall` with the body's motion state built only when a mod listens. Returns the
+/// finite velocity answer; with no listener nothing is read and nothing changes.
+pub(crate) fn fire_living_fall(
     context: &LoopContext,
     entity: u32,
     kind: &str,
+    motion: impl FnOnce() -> mod_api::LivingMotionState,
     distance: &mut f64,
     multiplier: &mut f32,
     cancel: &mut bool,
-) {
-    crate::native_client_hooks::living_fall(context, entity, kind, distance, multiplier, cancel);
+) -> Option<Vec3> {
+    if !crate::native_client_hooks::living_fall_listens() {
+        return None;
+    }
+    let motion = motion();
+    let mut answer = None;
+    native_living_fall(
+        context,
+        mod_api::__private::LivingFallCall {
+            entity,
+            kind,
+            motion: &motion,
+            distance,
+            multiplier,
+            cancel,
+            new_velocity: &mut answer,
+        },
+    );
+    finite_velocity(answer)
 }
 
 pub fn load(root: &Path, properties: &MovementProperties<'_>) -> Result<BlockLandingRegistry> {
@@ -370,15 +402,20 @@ impl MotionWorld<'_, '_, '_> {
         let mut distance = distance;
         let mut multiplier = multiplier;
         let mut cancel = false;
-        if !self.player.replaying {
-            native_living_fall(
+        // A replay neither fires it nor answers: the authoritative launch reaches it as the
+        // motion packet its record keeps.
+        if !self.player.replaying
+            && let Some(velocity) = fire_living_fall(
                 self.loop_context,
                 self.player.entity_id as u32,
                 "minecraft:player",
+                || self.player.motion_state(),
                 &mut distance,
                 &mut multiplier,
                 &mut cancel,
-            );
+            )
+        {
+            self.player.answer_landing(velocity);
         }
         // A canceled fall still lands on the block (`Block.fallOn`).
         if cancel {
@@ -851,6 +888,18 @@ mod tests {
                 assert_eq!(player.health.food.exhaustion, expected, "{name}");
             }
         }
+    }
+
+    /// `new_velocity` carries only a finite answer.
+    #[test]
+    fn only_a_finite_velocity_answer_applies() {
+        assert_eq!(finite_velocity(None), None);
+        assert_eq!(
+            finite_velocity(Some([0.1, 0.5, -0.2])),
+            Some(Vec3::new(0.1, 0.5, -0.2))
+        );
+        assert_eq!(finite_velocity(Some([f64::NAN, 0.5, 0.0])), None);
+        assert_eq!(finite_velocity(Some([0.0, f64::INFINITY, 0.0])), None);
     }
 
     #[test]

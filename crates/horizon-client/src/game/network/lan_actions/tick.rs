@@ -346,6 +346,7 @@ impl Game<'_> {
             player.position = Vec3::new(from[0], from[1], from[2]);
             player.yaw = yaw;
             player.ground.on_ground = true;
+            player.client_moved = Some(player.shift_key_down);
             let mut w = MotionWorld {
                 entities: &[],
                 player,
@@ -362,6 +363,7 @@ impl Game<'_> {
             let _ = w.jump_from_ground();
             (w.player.position, w.player.yaw, w.player.ground.on_ground) =
                 (position, yaw_after, ground);
+            w.player.client_moved = None;
             if let Some((uuid, name)) = identity {
                 game.native_player_jump(uuid, &name);
             }

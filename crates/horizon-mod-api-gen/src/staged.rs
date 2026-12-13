@@ -38,6 +38,8 @@ const MOB_TURN: &[&str] = &[
     "living_breathe",
     "living_drown",
     "living_fall",
+    // Its velocity answer applies inside the mob's jump.
+    "living_jump",
     "entity_invulnerability_check",
     "living_incoming_damage",
     "living_shield_block",
@@ -77,7 +79,7 @@ const MOB_TURN: &[&str] = &[
 ];
 /// The hooks a mob's turn calls without waiting: a trait mod hears them after the loop, but a
 /// mixin into them still runs in the turn.
-const MOB_TURN_QUEUED: &[&str] = &["living_jump", "living_damage_post"];
+const MOB_TURN_QUEUED: &[&str] = &["living_damage_post"];
 
 /// The runtime hook IDs for the same turns the staged-code check examines.
 /// Historical names without a current hook ID are only relevant to staging.
@@ -318,7 +320,7 @@ mod tests {
                 Some("hooked"),
             ),
             (
-                "queued",
+                "jump",
                 "horizon_client_lib::motion::native_living_jump",
                 Some("hooked"),
             ),
@@ -381,7 +383,7 @@ mod tests {
         assert_eq!(mob_turn(&dir), None, "nothing staged");
         let lib = dir.join("native-api/example/src");
         std::fs::create_dir_all(&lib).unwrap();
-        let hooks = "impl Hooks for Example {\n    fn living_jump(&self) {}\n}\n";
+        let hooks = "impl Hooks for Example {\n    fn living_damage_post(&self) {}\n}\n";
         std::fs::write(lib.join("lib.rs"), hooks).unwrap();
         assert_eq!(mob_turn(&dir), Some("quiet"), "a queued hook");
         let helper = dir.join("native-crates/example/shared/src");

@@ -52,10 +52,34 @@ use std::{
 mod exclusions;
 mod restitution;
 
-/// A living entity jumped (`LivingEvent.LivingJumpEvent`).
+/// A living entity jumped (`LivingEvent.LivingJumpEvent`), after its jump wrote its velocity:
+/// mods read the moving body (`motion`) and may answer the velocity it keeps (`new_velocity`).
 #[inline(never)]
-pub fn native_living_jump(context: &LoopContext, entity: u32, kind: &str) {
-    crate::native_client_hooks::living_jump(context, entity, kind);
+pub fn native_living_jump(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    motion: &mod_api::LivingMotionState,
+    new_velocity: &mut Option<[f64; 3]>,
+) {
+    crate::native_client_hooks::living_jump(context, entity, kind, motion, new_velocity);
+}
+
+/// `living_jump` with the body's motion state built only when a mod listens. Returns the
+/// finite velocity answer; with no listener nothing is read and nothing changes.
+pub(crate) fn fire_living_jump(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    motion: impl FnOnce() -> mod_api::LivingMotionState,
+) -> Option<Vec3> {
+    if !crate::native_client_hooks::living_jump_listens() {
+        return None;
+    }
+    let motion = motion();
+    let mut answer = None;
+    native_living_jump(context, entity, kind, &motion, &mut answer);
+    crate::landing::finite_velocity(answer)
 }
 
 /// A living entity's jump power is about to be used (beyond NeoForge: there is no counterpart).
@@ -537,6 +561,13 @@ pub struct PlayerMotion {
     pub server_copy: bool,
     /// A speculative anticheat replay, whose native callbacks must not escape.
     pub(crate) replaying: bool,
+    /// The server's copy of a player its own client moves, while the server checks the
+    /// client's moves (`ServerPlayer.doCheckFallDamage`) or plays its jump: `Some` with the
+    /// sneaking the client reported, which its landing reads as `isSuppressingBounce`. A
+    /// `living_fall` velocity answer then applies at once and goes to the client.
+    pub client_moved: Option<bool>,
+    /// A `living_fall` velocity answer waiting for the end of this tick's travel.
+    pub(crate) landing_velocity: Option<Vec3>,
     /// The span of `events` a wall hit on the server's copy pushed (sound and
     /// damage): `server_travel` keeps them while it drops the simulated moves.
     pub wall_hit_events: Option<std::ops::Range<usize>>,
@@ -573,6 +604,57 @@ impl PlayerMotion {
     pub fn carry_client_movement(&mut self, movement: Vec3) {
         if self.fall_flying {
             self.velocity = movement;
+        }
+    }
+    /// What `living_fall` and `living_jump` see of this player (`LivingMotionState`): the
+    /// velocity and contacts as the move left them, the crouch that suppresses a bounce (the
+    /// client's reported sneaking on a client-moved copy), the fall, gravity and step height,
+    /// and the values of the attribute instances the player has, in the store's order.
+    pub(crate) fn motion_state(&self) -> mod_api::LivingMotionState {
+        let value = |name: &str, default: f64| {
+            self.attributes
+                .value_of(name, ValueKind::Computed)
+                .unwrap_or(default)
+        };
+        let attributes = self
+            .attributes
+            .instances()
+            .filter_map(|(_, key, _)| {
+                let value = self
+                    .attributes
+                    .value(Some(key.clone()), ValueKind::Computed)
+                    .ok()?;
+                Some(mod_api::LivingMotionAttribute {
+                    id: key.name().to_owned(),
+                    value,
+                })
+            })
+            .collect();
+        mod_api::LivingMotionState {
+            velocity: [self.velocity.x, self.velocity.y, self.velocity.z],
+            on_ground: self.ground.on_ground,
+            vertical_collision: self.collision.vertical,
+            vertical_collision_below: self.collision.below,
+            suppressing_bounce: self.client_moved.unwrap_or(self.shift_key_down),
+            fall_distance: self.fall_distance,
+            gravity: value("minecraft:gravity", 0.08),
+            step_height: value("minecraft:step_height", 0.6),
+            client_moved: self.client_moved.is_some(),
+            attributes,
+        }
+    }
+    /// A `living_fall` velocity answer. The server's copy of a client-moved player takes it at
+    /// once, off the ground for an upward launch, and marks it for the client's motion packet
+    /// (`hurtMarked`); a body this process simulates keeps it for the end of the tick's travel.
+    pub(crate) fn answer_landing(&mut self, velocity: Vec3) {
+        if self.client_moved.is_some() {
+            self.velocity = velocity;
+            if velocity.y > 0.0 {
+                self.ground.on_ground = false;
+            }
+            self.health.sync_velocity = true;
+        } else {
+            self.landing_velocity = Some(velocity);
         }
     }
     /// `Player.isSweepAttack`, using the resident player's known horizontal velocity.
@@ -1740,6 +1822,7 @@ impl MotionWorld<'_, '_, '_> {
         if let Some(y) = flying_y {
             self.player.velocity.y = y * 0.6;
         }
+        self.commit_landing_velocity();
         Ok(())
     }
     /// ServerPlayer's own travel: the server simulates a player too
@@ -2379,14 +2462,26 @@ impl MotionWorld<'_, '_, '_> {
             });
         }
     }
+    /// The `living_fall` velocity answer of a landing in this tick's travel, given once the
+    /// travel wrote its own velocity: the next tick moves by it, as the bounce handlers'
+    /// deferred `setDeltaMovement` does. The body keeps its ground state until its next move,
+    /// as vanilla's client copy does.
+    fn commit_landing_velocity(&mut self) {
+        if let Some(velocity) = self.player.landing_velocity.take() {
+            self.player.velocity = velocity;
+        }
+    }
     pub fn jump_from_ground(&mut self) -> Result<()> {
         living_motion::jump_from_ground(self)?;
-        if !self.player.replaying {
-            native_living_jump(
+        if !self.player.replaying
+            && let Some(velocity) = fire_living_jump(
                 self.loop_context,
                 self.player.entity_id as u32,
                 "minecraft:player",
-            );
+                || self.player.motion_state(),
+            )
+        {
+            self.player.velocity = velocity;
         }
         self.player
             .events

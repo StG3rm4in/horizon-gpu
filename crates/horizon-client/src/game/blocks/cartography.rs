@@ -160,10 +160,28 @@ impl Game<'_> {
     /// `renderOnFrame` (`MapDecorationType.showOnItemFrame`) are drawn: the
     /// screen's `map` skips the player arrows and the two markers.
     fn draw_map_decorations(&self, batch: &mut HudBatch, id: i32, x: f32, y: f32, scale: f32) {
+        self.draw_map_decorations_with(batch, id, x, y, scale, true);
+    }
+    /// `MapRenderer.render`'s decorations of map `id` over its image at `(x, y)`, `scale` GUI
+    /// pixels per map pixel: with `show_only_frame` those with `renderOnFrame`, as a frame or a
+    /// screen shows them, else all of them, as a held map or the HUD shows them.
+    pub(in crate::game) fn draw_map_decorations_with(
+        &self,
+        batch: &mut HudBatch,
+        id: i32,
+        x: f32,
+        y: f32,
+        scale: f32,
+        show_only_frame: bool,
+    ) {
         let Some(map) = self.maps.data.get(&id) else {
             return;
         };
-        for d in map.decorations.iter().filter(|d| shown_on_frame(d.sprite)) {
+        for d in map
+            .decorations
+            .iter()
+            .filter(|d| !show_only_frame || shown_on_frame(d.sprite))
+        {
             let Some(s) = self.gui.atlas.sprites.get(d.sprite).copied() else {
                 continue;
             };
@@ -197,7 +215,7 @@ impl Game<'_> {
             }
         }
         // A native mod's own icons (`native_map_decorations`).
-        for d in self.mod_map_decorations(id, true) {
+        for d in self.mod_map_decorations(id, show_only_frame) {
             let Some(s) = self.gui.atlas.sprites.get(d.sprite.as_str()).copied() else {
                 continue;
             };

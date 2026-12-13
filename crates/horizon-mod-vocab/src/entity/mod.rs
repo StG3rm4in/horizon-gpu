@@ -17,6 +17,7 @@ pub(crate) mod effect_category;
 pub(crate) mod entity_capability;
 pub(crate) mod equip_read;
 pub(crate) mod goals;
+pub(crate) mod living_motion;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod health;

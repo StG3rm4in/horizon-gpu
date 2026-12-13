@@ -60,6 +60,13 @@ fn item_part(context: &LoopContext, hook: &'static str, stack: &ItemStack, answe
     }
 }
 
+/// The upward speed the `item_parts` setting `hook` gives a motion hook's velocity answer.
+fn upward_answer(context: &LoopContext, hook: &str) -> Option<f64> {
+    context
+        .setting("item_parts", hook)
+        .and_then(|value| value.trim().parse::<f64>().ok())
+}
+
 /// Install the test callbacks, once for the process.
 pub(crate) fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -121,18 +128,28 @@ pub(crate) fn install() {
                     *bubbles = 0;
                 }
             },
-            living_fall: |context, _, _, distance, multiplier, _| {
+            living_fall: |context, call| {
                 if context.setting("rules_mod", "stack").is_some() {
-                    *distance += 1.0;
-                    *multiplier *= 2.0;
+                    *call.distance += 1.0;
+                    *call.multiplier *= 2.0;
+                }
+                // The `item_parts` setting `living_fall`: a launch at that upward speed.
+                if let Some(up) = upward_answer(context, "living_fall") {
+                    let [x, _, z] = call.motion.velocity;
+                    *call.new_velocity = Some([x, up, z]);
                 }
             },
-            living_jump: |context, _, _| {
+            living_fall_listens: || true,
+            living_jump: |context, _, _, motion, new_velocity| {
                 JUMPS.fetch_add(
                     usize::from(context.side() == LoopSide::Server),
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                if let Some(up) = upward_answer(context, "living_jump") {
+                    *new_velocity = Some([motion.velocity[0], up, motion.velocity[2]]);
+                }
             },
+            living_jump_listens: || true,
             living_jump_power: |context, _, _, power| {
                 *power += context.setting("rules_mod", "stack").map_or(0.0, |_| 1.0);
             },

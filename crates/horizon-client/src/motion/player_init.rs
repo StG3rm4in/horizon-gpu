@@ -104,6 +104,8 @@ impl PlayerMotion {
             old_position: position,
             server_copy: false,
             replaying: false,
+            client_moved: None,
+            landing_velocity: None,
             wall_hit_events: None,
             client_side: false,
             entity_id: 0,

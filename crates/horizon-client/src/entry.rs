@@ -370,22 +370,24 @@ pub(crate) fn install_client_hooks() {
                 cancel,
             );
         },
-        living_fall: |context, entity, kind, distance, multiplier, cancel| {
+        living_fall: |context, call| {
             if !mod_api::__private::listened(mod_api::HookId::LivingFall) {
                 return;
             }
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
-            mod_api::dispatch_living_fall(&context, entity, kind, distance, multiplier, cancel);
+            mod_api::dispatch_living_fall(&context, call);
         },
-        living_jump: |context, entity, kind| {
+        living_fall_listens: || mod_api::__private::listened(mod_api::HookId::LivingFall),
+        living_jump: |context, entity, kind, motion, new_velocity| {
             if !mod_api::__private::listened(mod_api::HookId::LivingJump) {
                 return;
             }
             let reader = horizon_client_render::api_context::LoopReader(context);
             let context = reader.context();
-            mod_api::dispatch_living_jump(&context, entity, kind);
+            mod_api::dispatch_living_jump(&context, entity, kind, motion, new_velocity);
         },
+        living_jump_listens: || mod_api::__private::listened(mod_api::HookId::LivingJump),
         living_jump_power: |context, entity, kind, power| {
             if !mod_api::__private::listened(mod_api::HookId::LivingJumpPower) {
                 return;

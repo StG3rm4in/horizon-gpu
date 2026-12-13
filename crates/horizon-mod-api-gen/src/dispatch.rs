@@ -162,11 +162,13 @@ pub(super) fn emit<'a>(
             target_parameters(name, &native, sig.inputs.len(), &carrier)?;
             native_args
         } else {
-            let taken_ticks = native_args.iter().position(|(arg, _)| arg == "ticks");
-            let others: Vec<_> = native_args
-                .iter()
-                .filter(|(arg, _)| arg != "ticks")
-                .collect();
+            // A phase context is a separate first input, outside the carrier.
+            let phase_context = native_args
+                .first()
+                .filter(|(arg, _)| hook.context.is_some() && arg == "context");
+            let inputs = &native_args[usize::from(phase_context.is_some())..];
+            let taken_ticks = inputs.iter().find(|(arg, _)| arg == "ticks");
+            let others: Vec<_> = inputs.iter().filter(|(arg, _)| arg != "ticks").collect();
             let [(call_arg, call_ty)] = others[..] else {
                 return Err(format!(
                     "{name}: {native} takes its declared parameters as one `call: {carrier}`"
@@ -177,9 +179,10 @@ pub(super) fn emit<'a>(
                     "{name}: {native} takes its declared parameters as one `call: {carrier}`"
                 ));
             }
-            taken_ticks
-                .map(|index| native_args[index].clone())
+            phase_context
                 .into_iter()
+                .chain(taken_ticks)
+                .cloned()
                 .chain(declared.iter().map(|(arg, ty)| (arg.clone(), ty)))
                 .collect()
         };

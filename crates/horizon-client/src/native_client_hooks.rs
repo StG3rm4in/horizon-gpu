@@ -23,8 +23,15 @@ pub struct NativeClientHooks {
     pub player_name_format: fn(&LoopContext, &crate::text::Text, &mut crate::text::Text),
     pub player_tab_list_name_format: fn(&LoopContext, u128, &str, &mut Option<crate::text::Text>),
     pub living_drown: fn(&LoopContext, u32, &str, &mut bool, &mut f32, &mut i32, &mut bool),
-    pub living_fall: fn(&LoopContext, u32, &str, &mut f64, &mut f32, &mut bool),
-    pub living_jump: fn(&LoopContext, u32, &str),
+    /// `living_fall`: the body snapshot and the outputs listeners may change.
+    pub living_fall: fn(&LoopContext, mod_api::__private::LivingFallCall<'_>),
+    /// Whether a mod listens to `living_fall`: the motion state is built only then.
+    pub living_fall_listens: fn() -> bool,
+    /// `living_jump`: the entity, its type and motion state, then the velocity answer.
+    pub living_jump:
+        fn(&LoopContext, u32, &str, &mod_api::LivingMotionState, &mut Option<[f64; 3]>),
+    /// Whether a mod listens to `living_jump`: the motion state is built only then.
+    pub living_jump_listens: fn() -> bool,
     pub living_jump_power: fn(&LoopContext, u32, &str, &mut f32),
     pub living_speed: fn(&LoopContext, u32, &str, &mut f32),
     pub living_flying_speed: fn(&LoopContext, u32, &str, &mut f32),
@@ -193,23 +200,36 @@ pub(crate) fn living_drown(
     }
 }
 
-pub(crate) fn living_fall(
-    context: &LoopContext,
-    entity: u32,
-    kind: &str,
-    distance: &mut f64,
-    multiplier: &mut f32,
-    cancel: &mut bool,
-) {
+pub(crate) fn living_fall(context: &LoopContext, call: mod_api::__private::LivingFallCall<'_>) {
     if let Some(hooks) = HOOKS.get() {
-        (hooks.living_fall)(context, entity, kind, distance, multiplier, cancel);
+        (hooks.living_fall)(context, call);
     }
 }
 
-pub(crate) fn living_jump(context: &LoopContext, entity: u32, kind: &str) {
+/// Whether the installed adapter has a `living_fall` listener; false with none installed.
+pub(crate) fn living_fall_listens() -> bool {
+    HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.living_fall_listens)())
+}
+
+pub(crate) fn living_jump(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    motion: &mod_api::LivingMotionState,
+    new_velocity: &mut Option<[f64; 3]>,
+) {
     if let Some(hooks) = HOOKS.get() {
-        (hooks.living_jump)(context, entity, kind);
+        (hooks.living_jump)(context, entity, kind, motion, new_velocity);
     }
+}
+
+/// Whether the installed adapter has a `living_jump` listener; false with none installed.
+pub(crate) fn living_jump_listens() -> bool {
+    HOOKS
+        .get()
+        .is_some_and(|hooks| (hooks.living_jump_listens)())
 }
 
 pub(crate) fn living_jump_power(context: &LoopContext, entity: u32, kind: &str, power: &mut f32) {

@@ -35,6 +35,14 @@ impl<K: PartialEq> AtlasSlots<K> {
         self.held.push(e);
         Some(slot)
     }
+    /// The slot holding `key`, without marking it shown: a reader that cannot claim a
+    /// slot draws with it and asks the owner to show it (`native_map`).
+    pub(super) fn peek<Q: PartialEq + ?Sized>(&self, key: &Q) -> Option<usize>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.held.iter().find(|e| e.0.borrow() == key).map(|e| e.1)
+    }
     /// A slot for `key`: a free one, else the least recently shown, returned
     /// with the image it held. `None` when every slot shows something this
     /// frame: taking one would put this image on what was already drawn.

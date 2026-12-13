@@ -275,6 +275,9 @@ impl Game<'_> {
             let mut rose = None;
             let mut at = start;
             let had_moves = !moves.is_empty();
+            // `ServerPlayer.doCheckFallDamage` on the client's moves: a `living_fall` launch
+            // applies at once and goes to the client.
+            w.player.client_moved = Some(sneaking);
             for (moved, on_ground) in moves {
                 let movement = Vec3::new(moved[0], moved[1], moved[2]);
                 at = at.add_vector(movement);
@@ -296,6 +299,7 @@ impl Game<'_> {
                     break;
                 }
             }
+            w.player.client_moved = None;
             // A ServerPlayer travels on the server too
             // (MoveSimulationType.AUTHORITATIVE_SIDE_AND_SERVER), so every tick
             // on a ladder or vine LivingEntity.handleOnClimbable resets its fall

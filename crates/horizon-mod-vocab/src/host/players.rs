@@ -1046,6 +1046,20 @@ pub trait PlayersBackendMut {
     #[access(WorldOnly)]
     fn player_send_map(&mut self, player: PlayerRef, map_id: i32, colors: &[u8]) -> bool;
     /// Side: server.
+    /// Ticks the filled map `map` as one the player wears inside a mod's piece (Tinkers'
+    /// helmet minimap, `MinimapModule.onInventoryTick`), as vanilla ticks a map held in the off
+    /// hand: the map's holder carries it (`tickCarriedBy`: the player's marker while it tracks
+    /// in this dimension, the stack's own decorations, the player's map invisibility gear), and
+    /// an unlocked map of the player's dimension explores around the player (`MapItem.update`)
+    /// at the column sweep it keeps for that player. A map the player also carries, or holds,
+    /// this tick is not carried or explored a second time. Its changed pixels and decorations
+    /// then go to the player's client with the maps it carries (`ClientboundMapItemDataPacket`),
+    /// not the whole picture. Call it once per tick from the worn piece's `inventory_tick`.
+    /// False, and nothing done, for a player not here, a fake player, on a client, or a stack
+    /// that is not a filled map with saved data.
+    #[access(WorldOnly)]
+    fn player_tick_worn_map(&mut self, player: PlayerRef, map: &ItemStack) -> bool;
+    /// Side: server.
     /// Opens `dialog` on the player's screen: a dialog as a data pack's file
     /// writes it (`type`, `title`, `body`, `inputs`, `buttons`), sent inline,
     /// as `/dialog show` does for one written out
