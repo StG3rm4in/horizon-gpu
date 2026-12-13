@@ -36,13 +36,28 @@ pub trait ScreensClientHost {
     /// Side: client.
     /// Where the open screen draws outside its `rect`, and where mods draw
     /// over it: the recipe book's panel, the creative tab rows, the active
-    /// effects beside the inventory, then whatever `screen_exclusion_areas`
-    /// adds. Each is `[x, y, width, height]` in GUI pixels; an empty or
-    /// non-finite one is dropped. A mod that lays out its own panels
-    /// (a recipe viewer) keeps them clear of these. Client-side; empty with
-    /// no screen up.
+    /// effects beside the inventory, then the screen's extra areas
+    /// (`screen_extra_areas`: the slots mods added to the survival inventory,
+    /// then whatever `screen_exclusion_areas` adds). Each is
+    /// `[x, y, width, height]` in GUI pixels; an empty or non-finite one is
+    /// dropped. A mod that lays out its own panels (a recipe viewer) keeps
+    /// them clear of these. Client-side; empty with no screen up.
     #[access(ClientSetup)]
     fn screen_exclusion(&self) -> Vec<[f32; 4]>;
+    /// Side: client.
+    /// Where mods draw beside or over the open screen's `rect`, without the
+    /// game's own panels: its GUI extra areas (JEI's
+    /// `IGuiContainerHandler.getGuiExtraAreas`). First the slots a mod added
+    /// to the survival inventory, as the game shows them
+    /// (`set_inventory_slot_layout`): each slot's 18 x 18 frame, then the
+    /// mod's panel around it. Then whatever `screen_exclusion_areas` adds.
+    /// Each is `[x, y, width, height]` in GUI pixels; an empty or non-finite
+    /// one is dropped. It never lays the effects out, so a mod may read it in
+    /// `screen_render_inventory_mob_effects`: a recipe viewer that moves the
+    /// effects left of the window keeps them clear of a panel attached there.
+    /// Client-side; empty with no screen up.
+    #[access(ClientSetup)]
+    fn screen_extra_areas(&self) -> Vec<[f32; 4]>;
     /// Side: client.
     /// The id of the item in the slot under the pointer on the open container screen
     /// (`AbstractContainerScreen.getHoveredSlot().getItem()`), None over no slot or an empty one.

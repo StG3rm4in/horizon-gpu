@@ -56,6 +56,26 @@ pub(in crate::game) struct InventorySlots {
     read: HashSet<u32>,
 }
 
+/// Where the slots `layout` shows are on the window, from an inventory panel whose top left is
+/// `origin`: each shown slot's 18 x 18 frame, then the mod's panel around it the first time it
+/// comes (a mod's slots share theirs), in the slots' order.
+fn shown_areas(layout: &[Shown], (ox, oy): (f32, f32)) -> Vec<[f32; 4]> {
+    let mut areas: Vec<[f32; 4]> = Vec::new();
+    for shown in layout {
+        let Some([x, y]) = shown.at else {
+            continue;
+        };
+        let frame = [x - 1.0, y - 1.0, 18.0, 18.0];
+        for [dx, dy, w, h] in std::iter::once(frame).chain(shown.panel) {
+            let area = [ox + dx, oy + dy, w, h];
+            if !areas.contains(&area) {
+                areas.push(area);
+            }
+        }
+    }
+    areas
+}
+
 /// The storage `uuid`'s slot `k` shows, as an item place: slot `slot` of the container of the
 /// stack at the mod place, that slot only. None while the slot's mod is disabled, gives no place
 /// for them, or names a kind of place the inventory slots do not take in this version.
@@ -271,6 +291,21 @@ impl Game<'_> {
                 }
                 None => false,
             })
+    }
+
+    /// Where the slots shown now are on the window, in GUI pixels (`[x, y, width, height]`): each
+    /// slot's 18 x 18 frame, then the mod's panel around it, the same rectangles
+    /// [`Self::inventory_extra_contains`] counts inside the window; none off the survival
+    /// inventory. The screen's extra areas (`screen_extra_areas`), which a recipe viewer keeps
+    /// clear of.
+    pub(in crate::game) fn inventory_extra_areas(&self, batch: &super::HudBatch) -> Vec<[f32; 4]> {
+        if !self.inventory_extras_on_screen() {
+            return Vec::new();
+        }
+        let origin = self.inventory_origin(batch);
+        let count = self.inventory_extra_count();
+        let layout = self.inventory_slots.layout.borrow();
+        shown_areas(&layout[..count.min(layout.len())], origin)
     }
 
     /// A digest of where the slots are shown, for the screen build to see them move.
@@ -781,6 +816,114 @@ mod tests {
             assert_eq!(guest.inventory[9].as_ref().map(|s| s.count), Some(3));
             assert_eq!(guest.extra_slots, vec![None]);
             assert!(guest.carried.is_none());
+        });
+    }
+
+    /// Body Health's clothing slots (`inventory_panel.rs`): four, 18 apart, in a column attached
+    /// to the left of the inventory's panel, or in a compact row inside it.
+    fn column() -> Vec<Shown> {
+        (0..4)
+            .map(|k| Shown {
+                at: Some([-20.0, 8.0 + 18.0 * k as f32]),
+                panel: Some([-24.0, 1.0, 24.0, 84.0]),
+            })
+            .collect()
+    }
+
+    fn row() -> Vec<Shown> {
+        (0..4)
+            .map(|k| Shown {
+                at: Some([26.0 + 18.0 * k as f32, 8.0]),
+                panel: Some([25.0, 7.0, 72.0, 18.0]),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_slot_shown_is_no_extra_area() {
+        let none: &[Shown] = &[];
+        assert!(shown_areas(none, (125.0, 37.0)).is_empty());
+        let hidden = [Shown {
+            at: None,
+            panel: Some([-24.0, 1.0, 24.0, 84.0]),
+        }];
+        assert!(shown_areas(&hidden, (125.0, 37.0)).is_empty());
+    }
+
+    #[test]
+    fn the_column_is_its_frames_and_its_panel_left_of_the_window() {
+        // 1440p at the automatic GUI scale: the inventory's panel at (125, 37), 176 x 166.
+        let areas = shown_areas(&column(), (125.0, 37.0));
+        assert_eq!(
+            areas,
+            vec![
+                [104.0, 44.0, 18.0, 18.0],
+                [101.0, 38.0, 24.0, 84.0],
+                [104.0, 62.0, 18.0, 18.0],
+                [104.0, 80.0, 18.0, 18.0],
+                [104.0, 98.0, 18.0, 18.0],
+            ]
+        );
+        for [x, y, w, h] in areas {
+            assert!(x + w <= 125.0 && y >= 37.0 && y + h <= 37.0 + 166.0);
+        }
+    }
+
+    #[test]
+    fn the_compact_row_stays_inside_the_window() {
+        // A GUI too narrow for the column: the panel at (10, 37).
+        let areas = shown_areas(&row(), (10.0, 37.0));
+        assert_eq!(
+            areas,
+            vec![
+                [35.0, 44.0, 18.0, 18.0],
+                [35.0, 44.0, 72.0, 18.0],
+                [53.0, 44.0, 18.0, 18.0],
+                [71.0, 44.0, 18.0, 18.0],
+                [89.0, 44.0, 18.0, 18.0],
+            ]
+        );
+        for [x, y, w, h] in areas {
+            assert!(x >= 10.0 && x + w <= 10.0 + 176.0 && y >= 37.0 && y + h <= 37.0 + 166.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn the_inventorys_extra_areas_follow_the_layout_the_mod_sets() {
+        use horizon_client::hud::{GuiScale, HudBatch};
+        const CAP: &str = "wardrobe_fixture:cap";
+        with_game(|game| {
+            game.screen = crate::game::Screen::Inventory;
+            game.container = None;
+            game.craft_size = 2;
+            game.level.recipe_book.open.fill(false);
+            let batch = HudBatch::new(
+                [427, 240],
+                GuiScale {
+                    requested: 1,
+                    unicode: false,
+                },
+            );
+            // No layout yet: no slot shown, no area.
+            assert!(game.inventory_extra_areas(&batch).is_empty());
+            let (ox, oy) = game.inventory_origin(&batch);
+            let (at, panel) = (Some([-20.0, 8.0]), Some([-24.0, 1.0, 24.0, 84.0]));
+            assert!(game.set_inventory_slot_layout(CAP, at, panel));
+            assert_eq!(
+                game.inventory_extra_areas(&batch),
+                vec![
+                    [ox - 21.0, oy + 7.0, 18.0, 18.0],
+                    [ox - 24.0, oy + 1.0, 24.0, 84.0],
+                ]
+            );
+            // Hidden: no area.
+            assert!(game.set_inventory_slot_layout(CAP, None, None));
+            assert!(game.inventory_extra_areas(&batch).is_empty());
+            // Shown, but over a crafting table's screen: none, as no slot is drawn there.
+            assert!(game.set_inventory_slot_layout(CAP, at, panel));
+            game.craft_size = 3;
+            assert!(game.inventory_extra_areas(&batch).is_empty());
         });
     }
 }

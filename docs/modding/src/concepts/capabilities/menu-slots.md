@@ -409,7 +409,10 @@ for (index, part) in ["head", "chest", "legs", "feet"].into_iter().enumerate() {
   `host.set_inventory_slot_layout(key, Some([x, y]), panel)` from the inventory panel's top left (the
   survival inventory's `ScreenView::rect`), `None` to hide it. `panel` is the mod's own panel around
   its slots, which it draws in `screen_render_background`: a click there never throws the stack
-  carried. Set it each frame the panel is drawn, and declare the panel in `screen_exclusion_areas`.
+  carried. Set it each frame the panel is drawn. The game counts each shown slot's 18 x 18 frame and
+  the panel among the screen's extra areas (`host.screen_extra_areas()`, and so `screen_exclusion`),
+  which a recipe viewer keeps clear of; declare in `screen_exclusion_areas` what else the mod draws
+  beside the window (a button, tabs).
   `host.recipe_book_open()` and `host.set_recipe_book_open(open)` let a panel on the left take turns
   with the recipe book. The creative inventory does not show the slots.
 - **Single player and a LAN host's own player.** The window's own world reads the slots each tick its
