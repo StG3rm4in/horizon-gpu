@@ -2356,11 +2356,11 @@ impl ArmorStand {
         let s = if self.small { 0.5 } else { 1.0 } * self.scale;
         (0.5 * s, 1.975 * s)
     }
-    /// Leather boots on its feet: it walks on powder snow (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
-    fn feet_are_leather_boots(&self) -> bool {
+    /// Whether the stand's feet stack supports walking on powder snow.
+    fn feet_can_walk_on_powder_snow(&self) -> bool {
         self.equipment[2]
             .as_ref()
-            .is_some_and(|s| &*s.item == "minecraft:leather_boots")
+            .is_some_and(crate::powder_snow::can_walk_on_powder_snow)
     }
     /// LivingEntity.travel (armor stands have no other movement): clamp tiny
     /// velocity components (`LivingEntity.aiStep`), move by the velocity (a
@@ -2394,7 +2394,7 @@ impl ArmorStand {
             return None;
         }
         scene.subject =
-            self.feet_are_leather_boots()
+            self.feet_can_walk_on_powder_snow()
                 .then_some(crate::collisions::PowderSnowSubject {
                     leather_boots: true,
                     ..Default::default()
@@ -2534,7 +2534,7 @@ impl ArmorStand {
         context: &horizon_world::native_load_context::LoopContext,
     ) {
         let mut scene = SceneCollisions {
-            subject: self.feet_are_leather_boots().then_some(
+            subject: self.feet_can_walk_on_powder_snow().then_some(
                 crate::collisions::PowderSnowSubject {
                     leather_boots: true,
                     ..Default::default()
@@ -4580,6 +4580,16 @@ mod armor_stand_motion_tests {
             "bare feet must sink into powder snow, y={}",
             bare.position.y
         );
+
+        for (item, count) in [("minecraft:iron_boots", 1), ("minecraft:leather_boots", 0)] {
+            let mut stand = ArmorStand::new(3, start, 0.0);
+            stand.on_ground = true;
+            stand.equipment[2] = Some(ItemStack::new(item, count));
+            for _ in 0..8 {
+                tick_stand(&mut stand, &world, facts, collision);
+            }
+            assert!(stand.position.y < start.y - 0.2, "{item}, count={count}");
+        }
 
         let mut booted = ArmorStand::new(2, start, 0.0);
         booted.on_ground = true;

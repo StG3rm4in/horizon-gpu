@@ -185,6 +185,14 @@ lookup.
   name's timer still restarts only when the item or its hover name changes, so a tip that changes every tick doesn't
   keep it up.
 
+## Worn movement
+
+`ItemPart::can_walk_on_powder_snow` receives the feet stack and `event.can_walk`, seeded from the leather-boots rule. Set the answer for that stack. Entity-type tags still take priority. Collision and climbing use the resolved answer.
+
+`ItemPart::can_use_last_glider_durability` receives `event.stack`, `event.slot` and `event.usable`, initially false. The game asks when the effective glider and equippable slot match and the stack has one durability point left. Setting `usable` allows flight at that point. Server wear can consume it through ordinary equipment durability handling.
+
+Both questions run during movement on the client and server. Answer quickly from the event inputs. Neither question takes a host.
+
 ## Grindstone, repair combining and container items
 
 Three methods answer item questions that vanilla asks inside its menus and recipe matching. They run on both

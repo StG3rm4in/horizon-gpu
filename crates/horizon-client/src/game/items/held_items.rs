@@ -50,8 +50,9 @@ impl Game<'_> {
         pieces.sort_unstable_by_key(|&slot| [5, 4, 3, 2, 0, 1][slot]);
         let pick = random_source::entity().next_int_bound(pieces.len() as i32);
         let slot = pieces[pick.unwrap_or(0) as usize];
+        let selected = self.selected;
         let stack = match slot {
-            4 => self.inventory[self.selected].clone(),
+            4 => self.inventory[selected].clone(),
             5 => self.offhand.clone(),
             i => self.armor[i].clone(),
         };
@@ -60,6 +61,38 @@ impl Game<'_> {
         if let Some(stack) = stack
             && horizon_client::stations::is_damageable(self.res.items(), &stack)
         {
+            let max = self.res.items().stack_max_damage(&stack);
+            // The chosen piece was already accepted by can_glide_using. Only an
+            // opted-in glider can reach this branch at its final point.
+            if max.checked_sub(1) == Some(stack.damage) {
+                use horizon_core::equipment_slot::EquipmentSlot as Slot;
+
+                let (updated, broken) =
+                    self.damage_stack(&stack, points.min(i32::MAX as u32) as i32, true);
+                let target = match slot {
+                    4 => &mut self.inventory[selected],
+                    5 => &mut self.offhand,
+                    i => &mut self.armor[i],
+                };
+                if target.as_ref() == Some(&stack) && updated.as_ref() != Some(&stack) {
+                    *target = updated;
+                    if let Some(broken) = broken {
+                        let equipment = [
+                            Slot::Head,
+                            Slot::Chest,
+                            Slot::Legs,
+                            Slot::Feet,
+                            Slot::MainHand,
+                            Slot::OffHand,
+                        ][slot];
+                        self.player_equipment_broke(equipment, &broken);
+                        if slot < 4 {
+                            self.apply_equipment();
+                        }
+                    }
+                }
+                return;
+            }
             let loss = self.wear(&stack, points);
             let target = match slot {
                 4 => &mut self.inventory[self.selected],

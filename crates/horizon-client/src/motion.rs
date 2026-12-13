@@ -523,7 +523,7 @@ pub struct PlayerMotion {
     pub was_in_powder_snow: bool,
     /// `Entity.DATA_TICKS_FROZEN`.
     pub ticks_frozen: i32,
-    /// Leather boots on the feet (`PowderSnowBlock.canEntityWalkOnPowderSnow`).
+    /// Resolved powder-snow walking capability of the feet stack.
     pub leather_boots: bool,
     /// An armor piece in `#freeze_immune_wearables` (`LivingEntity.canFreeze`).
     pub freeze_immune: bool,

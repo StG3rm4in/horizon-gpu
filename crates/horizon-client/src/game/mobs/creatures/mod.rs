@@ -7,13 +7,13 @@ pub(super) mod biome_facts;
 #[cfg(test)]
 mod borrowed_panic_tests;
 mod borrowed_tick;
-#[cfg(feature = "upstream-parallel-mob-islands")]
-mod island_tick;
 mod breeding;
 mod combat_adaptations;
 mod conversion_identity;
 mod death_tail;
 mod hoglin_target;
+#[cfg(feature = "upstream-parallel-mob-islands")]
+mod island_tick;
 #[path = "../../creatures/mob_conversion.rs"]
 mod mob_conversion;
 #[cfg(test)]
@@ -702,8 +702,8 @@ impl Game<'_> {
     /// `LivingEntity.updateFallFlying`'s wear, `ItemStack.hurtAndBreak(1, this,
     /// slot)` on the glider `MobEvent::GliderWear` picked: Unbreaking (from the
     /// level's random, `Enchantment.modifyItemFilteredCount`) may save it, and
-    /// the rest goes on the stack where it is worn. Only a part's `break_now`
-    /// breaks one (`canGlideUsing` picks none a point would break): emptied, with its event.
+    /// the rest goes on the stack where it is worn. An opted-in last point can
+    /// break the item through the same funnel and send its equipment break event.
     pub(in crate::game) fn wear_mob_glider(
         &mut self,
         id: u32,
@@ -720,10 +720,20 @@ impl Game<'_> {
         if !horizon_client::stations::is_damageable(self.res.items(), &stack) {
             return;
         }
+        let last_point =
+            self.res.items().stack_max_damage(&stack).checked_sub(1) == Some(stack.damage);
         let (updated, broken) = self.damage_living_stack(&stack, 1, id);
         let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else {
             return;
         };
+        if last_point
+            && (m.removed
+                || horizon_client::mobs::finalize::equipment_stack(m, slot).as_ref()
+                    != Some(&stack)
+                || updated.as_ref() == Some(&stack))
+        {
+            return;
+        }
         let at = [m.position.x, m.position.y, m.position.z];
         m.set_equipment_stack(slot as usize, updated);
         if broken.is_some() {
@@ -1402,7 +1412,9 @@ impl Game<'_> {
             use horizon_core::random::RandomSource;
 
             let mob_rows = |rows: &[Mob]| {
-                rows.iter().map(mob_islands::without_counters).collect::<Vec<_>>()
+                rows.iter()
+                    .map(mob_islands::without_counters)
+                    .collect::<Vec<_>>()
             };
             let mut bindings: Vec<_> = bindings.iter().collect();
             bindings.sort_unstable();
@@ -1421,11 +1433,20 @@ impl Game<'_> {
                 random.next_long(),
             );
             [
-                ("mobs after retention and pushes", format!("{:?}", mob_rows(&mobs[..]))),
+                (
+                    "mobs after retention and pushes",
+                    format!("{:?}", mob_rows(&mobs[..])),
+                ),
                 ("snapshot", format!("{snapshot:?}")),
                 ("events", format!("{events:?} {guest_events:?}")),
-                ("deaths", format!("{:?} {:?} {gone:?}", mob_rows(&dead), mob_rows(&corpses))),
-                ("sets and bindings", format!("{died:?} {ticked:?} {bindings:?}")),
+                (
+                    "deaths",
+                    format!("{:?} {:?} {gone:?}", mob_rows(&dead), mob_rows(&corpses)),
+                ),
+                (
+                    "sets and bindings",
+                    format!("{died:?} {ticked:?} {bindings:?}"),
+                ),
                 ("level random", format!("{stream:?}")),
             ]
         });
@@ -3475,9 +3496,9 @@ impl Game<'_> {
                 | MobEvent::SchoolSize { .. }
                 | MobEvent::PufferfishSting { .. } => {}
                 e @ MobEvent::LeashBreak { at: Some(_), .. } => self.leash_break_event(e),
-                MobEvent::LeashBreak { mob, drop, sound, .. } => {
-                    self.tick_break_leash(mob, drop, sound)
-                }
+                MobEvent::LeashBreak {
+                    mob, drop, sound, ..
+                } => self.tick_break_leash(mob, drop, sound),
                 MobEvent::NotifyLeashHolder { holder } => {
                     if let Some(m) = self.mobs.iter_mut().find(|m| m.id == holder) {
                         horizon_client::mobs::happy_ghast::notify_leash_holder(m);
@@ -5662,7 +5683,11 @@ impl Game<'_> {
                                 let victim = self.mob_entity(m);
                                 let weapon =
                                     p.arrow.as_ref().and_then(|a| a.fired_from_weapon.as_ref());
-                                match arrow.arrow.as_mut().and_then(|a| a.pierced_and_killed.as_mut()) {
+                                match arrow
+                                    .arrow
+                                    .as_mut()
+                                    .and_then(|a| a.pierced_and_killed.as_mut())
+                                {
                                     Some(list) => {
                                         if killed {
                                             list.push(victim);
@@ -5670,7 +5695,9 @@ impl Game<'_> {
                                         let victims = list.clone();
                                         self.trigger_killed_by_arrow(&victims, weapon);
                                     }
-                                    None if killed => self.trigger_killed_by_arrow(&[victim], weapon),
+                                    None if killed => {
+                                        self.trigger_killed_by_arrow(&[victim], weapon)
+                                    }
                                     None => {}
                                 }
                             }

@@ -47,17 +47,27 @@ fn mob(types: &MobTypes, id: &str, y: f64) -> Mob {
 fn powder_snow_move_standing_and_sinking() {
     fixture("minecraft:powder_snow", |w, types| {
         for (id, boots, stands) in [
-            ("minecraft:fox", false, true),
-            ("minecraft:rabbit", false, true),
-            ("minecraft:zombie", true, true),
-            ("minecraft:cow", false, false),
-            ("minecraft:zombie", false, false),
+            ("minecraft:fox", Some(("minecraft:iron_boots", 1)), true),
+            ("minecraft:rabbit", None, true),
+            (
+                "minecraft:zombie",
+                Some(("minecraft:leather_boots", 1)),
+                true,
+            ),
+            (
+                "minecraft:zombie",
+                Some(("minecraft:leather_boots", 0)),
+                false,
+            ),
+            ("minecraft:zombie", Some(("minecraft:iron_boots", 1)), false),
+            ("minecraft:cow", None, false),
+            ("minecraft:zombie", None, false),
         ] {
             let mut mob = mob(types, id, 65.0);
-            if boots {
+            if let Some((item, count)) = boots {
                 mob.extra.set_slot_stack(
                     horizon_items::equipment::FEET,
-                    Some(crate::items::ItemStack::new("minecraft:leather_boots", 1)),
+                    Some(crate::items::ItemStack::new(item, count)),
                 );
             }
             let mut test_level = crate::health::TestLevel::new(42);
@@ -66,7 +76,7 @@ fn powder_snow_move_standing_and_sinking() {
                 mob.travel(w, &mut test_level.level(), Vec3::ZERO, &mut events);
             }
             if stands {
-                assert_eq!(mob.position.y, 65.0, "{id}, boots={boots}");
+                assert_eq!(mob.position.y, 65.0, "{id}, boots={boots:?}");
             } else {
                 assert!(mob.position.y < 65.0, "{id}: {}", mob.position.y);
             }

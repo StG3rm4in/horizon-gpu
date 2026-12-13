@@ -1087,7 +1087,7 @@ impl Game<'_> {
                             // cannot be affected by: the borrow ends before
                             // the hook asks, and the mob is found again.
                             let kind = m.kind.id.clone();
-                            if self.can_be_affected(Some(id as i32), &kind, effect)
+                            if self.can_be_affected(Some(id as i32), &kind, effect, amp)
                                 && let Some(name) = mob_effect_id(effect)
                             {
                                 let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) else {
@@ -1376,10 +1376,11 @@ impl Game<'_> {
         entity: Option<i32>,
         kind: &str,
         effect: &str,
+        amplifier: i32,
     ) -> bool {
         let key = brewing::effect(effect)
             .and_then(|def| mod_api::__private::effect_key_by_index(def.index));
-        self.can_be_affected_resolved(entity, kind, effect, key)
+        self.can_be_affected_resolved(entity, kind, effect, key, amplifier)
     }
 
     /// The validated registry path, also used by native operations without parsing a name again.
@@ -1389,14 +1390,9 @@ impl Game<'_> {
         kind: &str,
         effect: &str,
         key: Option<mod_api::EffectKey>,
+        amplifier: i32,
     ) -> bool {
-        let mut answered = None;
-        if let Some(living) = self.effect_living_ref(entity)
-            && let Some(key) = key
-        {
-            self.native_mob_effect_applicable(living, key, &mut answered);
-        }
-        match answered {
+        match self.effect_applicability(entity, key, amplifier) {
             Some(EffectApplicable::Allow) => true,
             Some(EffectApplicable::Deny) => false,
             // An unanswered hook, or a future variant, defers to the
@@ -1404,6 +1400,26 @@ impl Game<'_> {
             _ => mob_can_be_affected(&self.res.stations().enchantments.entity_tags, kind, effect),
         }
     }
+    /// Ask about the constructed instance and check its target again after the host callback.
+    fn effect_applicability(
+        &mut self,
+        entity: Option<i32>,
+        key: Option<mod_api::EffectKey>,
+        amplifier: i32,
+    ) -> Option<EffectApplicable> {
+        if !mod_api::__private::listened(mod_api::HookId::MobEffectApplicable) {
+            return None;
+        }
+        let living = self.effect_living_ref(entity)?;
+        let key = key?;
+        let mut answer = None;
+        self.native_mob_effect_applicable(living, key, amplifier.clamp(0, 255), &mut answer);
+        if self.native_living_target(living).is_none() {
+            return Some(EffectApplicable::Deny);
+        }
+        answer
+    }
+
     pub(super) fn add_player_effect(&mut self, effect: EffectInstance) -> bool {
         // `LivingEntity.addEffect` refuses what cannot affect the entity;
         // players pass the tag check, but the `mob_effect_applicable` hook
@@ -1411,7 +1427,13 @@ impl Game<'_> {
         let key = effect
             .registry_index
             .and_then(mod_api::__private::effect_key_by_index);
-        if !self.can_be_affected_resolved(None, "minecraft:player", effect.id, key) {
+        if !self.can_be_affected_resolved(
+            None,
+            "minecraft:player",
+            effect.id,
+            key,
+            effect.amplifier,
+        ) {
             return false;
         }
         let id = effect.id;
@@ -1991,7 +2013,7 @@ impl Game<'_> {
         for (mob_id, kind, x, z) in candidates {
             let affected = effects
                 .iter()
-                .any(|(id, ..)| self.can_be_affected(Some(mob_id as i32), &kind, id));
+                .any(|(id, _, amp)| self.can_be_affected(Some(mob_id as i32), &kind, id, *amp));
             if affected {
                 inside.push((Victim::Mob(mob_id), x, z));
             }
@@ -2159,7 +2181,7 @@ impl Game<'_> {
                             // cannot be affected by: the borrow ends before
                             // the hook asks, and the mob is found again.
                             let kind = m.kind.id.clone();
-                            if self.can_be_affected(Some(mob as i32), &kind, id)
+                            if self.can_be_affected(Some(mob as i32), &kind, id, *amp)
                                 && let Some(name) = mob_effect_id(id)
                             {
                                 let Some(m) = self.mobs.iter_mut().find(|m| m.id == mob) else {
@@ -2484,7 +2506,9 @@ impl Game<'_> {
         // Every player in range (`ThrownSplashPotion.applySplash` over
         // `LivingEntity`s, the players among them).
         self.for_each_player(|g| g.splash_on_player(&effects, at, age, owner, duration_scale));
-        // Mobs take the instant effects (undead invert healing and harming).
+        // Mobs take timed effects and instant effects (undead invert healing and harming).
+        let check_applicability =
+            mod_api::__private::listened(mod_api::HookId::MobEffectApplicable);
         let undead = &self.stations().enchantments.entity_tags;
         let mut hits = Vec::new();
         for (i, m) in self.mobs.iter().enumerate() {
@@ -2494,11 +2518,18 @@ impl Game<'_> {
                 let inverted = undead
                     .get("minecraft:inverted_healing_and_harm")
                     .is_some_and(|t| t.contains(&m.kind.id));
-                hits.push((i, 1.0 - d2.sqrt() / 4.0, inverted));
+                hits.push((i, m.id, 1.0 - d2.sqrt() / 4.0, inverted));
             }
         }
-        for (i, intensity, inverted) in hits {
-            for (id, duration, amp) in &effects {
+        for (mut i, mob_id, intensity, inverted) in hits {
+            if check_applicability && self.mobs.get(i).is_none_or(|m| m.id != mob_id || m.removed) {
+                let Some(index) = self.mobs.iter().position(|m| m.id == mob_id && !m.removed)
+                else {
+                    continue;
+                };
+                i = index;
+            }
+            'effects: for (id, duration, amp) in &effects {
                 let harm = match *id {
                     "instant_damage" => !inverted,
                     "instant_health" => inverted,
@@ -2509,7 +2540,26 @@ impl Game<'_> {
                         if d > 20
                             && let Some(name) = mob_effect_id(id)
                         {
-                            self.mobs[i].add_effect(name, d, *amp);
+                            let mut answer = None;
+                            if check_applicability {
+                                let key = brewing::effect(id).and_then(|def| {
+                                    mod_api::__private::effect_key_by_index(def.index)
+                                });
+                                answer = self.effect_applicability(Some(mob_id as i32), key, *amp);
+                                let Some(index) =
+                                    self.mobs.iter().position(|m| m.id == mob_id && !m.removed)
+                                else {
+                                    break 'effects;
+                                };
+                                i = index;
+                            }
+                            match answer {
+                                Some(EffectApplicable::Deny) => {}
+                                Some(EffectApplicable::Allow) => {
+                                    self.mobs[i].add_effect_past_applicability(name, d, *amp);
+                                }
+                                _ => self.mobs[i].add_effect(name, d, *amp),
+                            }
                         }
                         continue;
                     }
@@ -2791,6 +2841,116 @@ mod tests {
     use super::super::sculk::darkness_blend_added;
     use super::*;
     use horizon_client::{motion::PlayerMotion, screen_effects::nausea_blend_added};
+    #[test]
+    #[ignore = "daily"]
+    fn applicability_uses_the_incoming_amplifier_on_each_route() {
+        use mod_api::{Hooks, MobEffectApplicableEvent, ModEntry, ServerHost};
+        use std::sync::{Arc, Mutex};
+
+        struct Answer(Arc<Mutex<Vec<i32>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Answer {
+            fn mob_effect_applicable(
+                &self,
+                _: &mut dyn ServerHost,
+                event: &mut MobEffectApplicableEvent,
+            ) -> Option<EffectApplicable> {
+                self.0.lock().unwrap().push(event.amplifier);
+                Some(if event.amplifier == 3 {
+                    EffectApplicable::Deny
+                } else {
+                    EffectApplicable::Allow
+                })
+            }
+        }
+
+        struct Later;
+        #[mod_api::__subscriptions]
+        impl Hooks for Later {
+            fn mob_effect_applicable(
+                &self,
+                _: &mut dyn ServerHost,
+                _: &mut MobEffectApplicableEvent,
+            ) -> Option<EffectApplicable> {
+                panic!("a later listener ran after an applicability answer");
+            }
+        }
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mods: mod_api::Mods = vec![
+            ModEntry::new("a-amplifier", Box::new(Answer(asked.clone()))),
+            ModEntry::new("b-later", Box::new(Later)),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                game.build_registries();
+                game.set_allow_commands(true);
+                let at = Vec3::new(4.5, 80.0, 4.5);
+                let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                game.mobs.push(Mob::new(21, kind, at, 0.0));
+                let living = game.living(game.entity(21).unwrap()).unwrap();
+                let absorption = mod_platform::__private::part_tests::effect_key("absorption");
+                let poison = mod_platform::__private::part_tests::effect_key("poison");
+
+                assert!(game.as_console(|g| g.run_command(
+                    "effect give @e[type=minecraft:pig,limit=1] minecraft:absorption 20 2",
+                )));
+                let before = game.living_effect(living, absorption).unwrap();
+                assert_eq!((before.amplifier, before.duration), (2, 400));
+                // Compared before and after the denied add: the hearts are filled later than the
+                // command, so their value here is not what this test is about.
+                let hearts = game.living_absorption(living);
+                let max = game.living_attribute_value(living, "minecraft:max_absorption");
+
+                let denied = mod_api::ActiveEffect::new(absorption, 900, 3, false, true, true);
+                assert!(!game.living_add_effect(living, &denied));
+                let after = game.living_effect(living, absorption).unwrap();
+                assert_eq!((after.amplifier, after.duration), (2, 400));
+                assert_eq!(game.living_absorption(living), hearts);
+                assert_eq!(
+                    game.living_attribute_value(living, "minecraft:max_absorption"),
+                    max
+                );
+
+                let clamped = mod_api::ActiveEffect::new(poison, 100, 300, false, true, true);
+                assert!(game.living_add_effect(living, &clamped));
+                assert_eq!(game.living_effect(living, poison).unwrap().amplifier, 255);
+
+                game.spawn_creeper_cloud(
+                    [at.x, at.y, at.z],
+                    vec![("weakness", 200, 4)],
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                );
+                let mut cloud = game.breath_clouds.remove(0);
+                cloud.age = 19;
+                assert!(game.tick_potion_cloud(&mut cloud, &[]));
+                assert_eq!(cloud.potion.as_ref().unwrap().victims.len(), 1);
+
+                let mut splash = ItemStack::new("minecraft:splash_potion", 1);
+                let tag = horizon_client::item_data::command_components(
+                    r#"[minecraft:potion_contents={custom_effects:[{id:"minecraft:slowness",duration:200,amplifier:5}]}]"#,
+                ).unwrap();
+                splash.extra = horizon_client::item_data::decode_components(Some(&tag)).1;
+                game.splash(
+                    &splash,
+                    at,
+                    Some(at),
+                    None,
+                    1,
+                    &PotionOwner::default(),
+                    true,
+                    Vec3::ZERO,
+                );
+                let slowness = mod_platform::__private::part_tests::effect_key("slowness");
+                assert_eq!(game.living_effect(living, slowness).unwrap().amplifier, 5);
+                assert_eq!(*asked.lock().unwrap(), [2, 3, 255, 4, 4, 5]);
+            });
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn lifecycle_cloud_commands_and_parked_owners() {

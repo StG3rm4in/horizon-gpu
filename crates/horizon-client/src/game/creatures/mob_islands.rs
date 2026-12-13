@@ -199,8 +199,7 @@ fn mods_hook_turns() -> bool {
     option_env!("HORIZON_MOB_TURN") == Some("hooked")
 }
 
-const MOB_TURN_HOOKS: &[mod_api::HookId] =
-    include!(concat!(env!("OUT_DIR"), "/mob_turn_hooks.rs"));
+const MOB_TURN_HOOKS: &[mod_api::HookId] = include!(concat!(env!("OUT_DIR"), "/mob_turn_hooks.rs"));
 
 /// Both global subscribers and scoped parts can run in a turn.
 pub(super) fn listens_to_mob_turn() -> bool {
@@ -1192,12 +1191,7 @@ impl Cells {
             (i64::from(x1) - i64::from(x0) + 1).checked_mul(i64::from(z1) - i64::from(z0) + 1)?;
         usize::try_from(n).ok()
     }
-    fn visit(
-        b: Aabb,
-        size: f64,
-        budget: &mut usize,
-        mut f: impl FnMut((i32, i32)),
-    ) -> Option<()> {
+    fn visit(b: Aabb, size: f64, budget: &mut usize, mut f: impl FnMut((i32, i32))) -> Option<()> {
         let (x0, z0, x1, z1) = cells(b, size)?;
         *budget = budget.checked_sub(Self::count(b, size)?)?;
         for x in x0..=x1 {
@@ -1408,9 +1402,17 @@ fn connect_columns(
     min_range: usize,
 ) -> std::result::Result<(), Verdict> {
     if workers < 2 {
-        return scan_columns(columns, bodies, claims, claiming, 0..columns.len(), budget, |a, b| {
-            sets.join(a, b);
-        });
+        return scan_columns(
+            columns,
+            bodies,
+            claims,
+            claiming,
+            0..columns.len(),
+            budget,
+            |a, b| {
+                sets.join(a, b);
+            },
+        );
     }
 
     let size = columns.len().div_ceil(workers).max(min_range);
@@ -1424,7 +1426,13 @@ fn connect_columns(
             let mut left = cap;
             let mut edges = Vec::new();
             let result = scan_columns(
-                columns, bodies, claims, claiming, range.clone(), &mut left, |a, b| {
+                columns,
+                bodies,
+                claims,
+                claiming,
+                range.clone(),
+                &mut left,
+                |a, b| {
                     if a != b {
                         edges.push((a, b));
                     }
@@ -1480,8 +1488,7 @@ fn islands_in_cells(
     let mut columns: Vec<Column> = Vec::with_capacity(n);
     let mut column_of: FxHashMap<(i32, i32), u32> =
         FxHashMap::with_capacity_and_hasher(n, Default::default());
-    let mut index: FxHashMap<u32, u32> =
-        FxHashMap::with_capacity_and_hasher(n, Default::default());
+    let mut index: FxHashMap<u32, u32> = FxHashMap::with_capacity_and_hasher(n, Default::default());
     for (i, r) in reaches.iter().enumerate() {
         index.entry(r.id).or_insert(i as u32);
         // Where it stands, then where a teleport can take it, each in its own column.
@@ -1533,7 +1540,16 @@ fn islands_in_cells(
         } else {
             1
         };
-        connect_columns(&columns, &bodies, &claims, &claiming, &mut sets, &mut budget, workers, 1)
+        connect_columns(
+            &columns,
+            &bodies,
+            &claims,
+            &claiming,
+            &mut sets,
+            &mut budget,
+            workers,
+            1,
+        )
     })?;
     let mut raids = FxHashMap::<i32, u32>::default();
     for (i, r) in reaches.iter().enumerate() {
@@ -1830,12 +1846,17 @@ mod tests {
             (&[Some(HookId::FarmlandTrample)], true),
         ];
         for &(subscriptions, expected) in cases {
-            let entry = mod_api::ModEntry::new("turn-probe", Box::new(TurnSubscriptions(subscriptions)));
+            let entry =
+                mod_api::ModEntry::new("turn-probe", Box::new(TurnSubscriptions(subscriptions)));
             mod_platform::testing::with_mods(vec![entry].into(), || {
                 assert_eq!(listens_to_mob_turn(), expected);
             });
         }
-        assert!(MOB_TURN_HOOKS.iter().any(|id| matches!(id, HookId::EntityInside)));
+        assert!(
+            MOB_TURN_HOOKS
+                .iter()
+                .any(|id| matches!(id, HookId::EntityInside))
+        );
     }
 
     #[test]
@@ -2298,12 +2319,19 @@ mod tests {
                     let plan = plan_before_index_cells(&list, lanes, &mut census);
                     (plan.map(|p| p.groups), census_of(census))
                 };
-                assert_ne!(expected.0, Err(Verdict::OverBudget), "seed {seed}: too big a scene");
+                assert_ne!(
+                    expected.0,
+                    Err(Verdict::OverBudget),
+                    "seed {seed}: too big a scene"
+                );
                 cases += 1;
                 grouped += usize::from(expected.0.is_ok());
                 for cell in [CELL, 24.0, INDEX_CELL, 64.0, 128.0] {
                     let found = plan(cell);
-                    assert_eq!(found, expected, "seed {seed}, {lanes} lanes, cells of {cell}");
+                    assert_eq!(
+                        found, expected,
+                        "seed {seed}, {lanes} lanes, cells of {cell}"
+                    );
                 }
                 let tick = {
                     let mut census = Census::default();
@@ -2313,7 +2341,10 @@ mod tests {
                 assert_eq!(tick, expected, "seed {seed}, {lanes} lanes: islands_why");
             }
         }
-        assert!(grouped * 4 > cases, "too few scenes split ({grouped} of {cases})");
+        assert!(
+            grouped * 4 > cases,
+            "too few scenes split ({grouped} of {cases})"
+        );
     }
 
     #[test]
@@ -2355,9 +2386,17 @@ mod tests {
             }
         }
         let run = |workers, mut left| {
-            let mut sets = Sets { parent: (0..columns.len() as u32).collect() };
+            let mut sets = Sets {
+                parent: (0..columns.len() as u32).collect(),
+            };
             connect_columns(
-                &columns, &bodies, &claims, &claiming, &mut sets, &mut left, workers,
+                &columns,
+                &bodies,
+                &claims,
+                &claiming,
+                &mut sets,
+                &mut left,
+                workers,
                 TEST_MIN_RANGE,
             )?;
             let roots: Vec<_> = (0..columns.len() as u32).map(|i| sets.find(i)).collect();
@@ -2488,8 +2527,13 @@ mod tests {
     #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
     fn actual_reaches_cover_links_villages_and_bounded_moves() {
         let mut game = super::super::super::native_machines::tests::server_game();
-        game.spawn_mob("minecraft:enderman", [0.5, 180.0, 0.5], true, SpawnSite::Plain)
-            .unwrap();
+        game.spawn_mob(
+            "minecraft:enderman",
+            [0.5, 180.0, 0.5],
+            true,
+            SpawnSite::Plain,
+        )
+        .unwrap();
         let enderman = game.mobs.pop().unwrap();
         game.spawn_mob("minecraft:cow", [0.5, 65.0, 0.5], true, SpawnSite::Plain)
             .unwrap();
@@ -2868,7 +2912,10 @@ mod tests {
         assert_eq!(grouped.ticked, expected);
         // The mobs are back in the rows, in the list's order; the result holds none.
         assert!(grouped.mobs.is_empty());
-        assert_eq!(mobs.iter().map(|m| m.id).collect::<Vec<_>>(), [10, 11, 12, 13]);
+        assert_eq!(
+            mobs.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [10, 11, 12, 13]
+        );
         assert_eq!(difference(&serial, &grouped, &mobs), None);
     }
 
@@ -3094,8 +3141,10 @@ mod tests {
                 // Cloned rows are detached. Restore them through the live owner
                 // so the residency journal sees the removals and installations.
                 game.mobs.clear();
-                game.mobs
-                    .restore(mobs.clone(), horizon_client::join_seq::RestoreOrder::SpawnsFirst);
+                game.mobs.restore(
+                    mobs.clone(),
+                    horizon_client::join_seq::RestoreOrder::SpawnsFirst,
+                );
                 game.world.random = random.clone();
                 game.died = died.clone();
                 game.world.path_writes = path_writes.clone();
@@ -3134,7 +3183,12 @@ mod tests {
                     .collect();
                 let mut died: Vec<u32> = game.died.iter().copied().collect();
                 died.sort_unstable();
-                let result = (left, format!("{:?}", game.world.random), died, capture.finish());
+                let result = (
+                    left,
+                    format!("{:?}", game.world.random),
+                    died,
+                    capture.finish(),
+                );
                 match &expected {
                     Some(expected) => assert_eq!(&result, expected, "{what}: grouped as serial"),
                     None => expected = Some(result),
@@ -3158,7 +3212,10 @@ mod tests {
                 let start = Vec3::new(f64::from(x) + 0.5, 65.0, 16.5);
                 let destination = [x + 15, 65, 16];
                 assert!(game.run_command(&format!("summon cow {x}.5 65 16.5")));
-                assert!(game.entity_ticking_area()(x, 16), "walker at {x} cannot tick");
+                assert!(
+                    game.entity_ticking_area()(x, 16),
+                    "walker at {x} cannot tick"
+                );
                 let m = game.mobs.last_mut().unwrap();
                 assert_eq!(m.position, start);
                 m.on_ground = true;
@@ -3236,7 +3293,10 @@ mod tests {
             for (id, _, _, _) in walkers {
                 let m = game.mobs.iter().find(|m| m.id == id).unwrap();
                 assert_eq!(m.age, 16, "walker {id}: creature turns after clear");
-                assert!(!m.ai.goals.is_running("walk_to"), "walker {id}: goal still running");
+                assert!(
+                    !m.ai.goals.is_running("walk_to"),
+                    "walker {id}: goal still running"
+                );
                 assert!(m.ai.nav.is_done(), "walker {id}: route still active");
                 assert_eq!(m.ai.nav.target_pos, None, "walker {id}: route can reappear");
                 assert_eq!(m.ai.zza, 0.0, "walker {id}: still driving forward");
@@ -3266,7 +3326,11 @@ mod tests {
                 [m.width().to_bits(), m.height().to_bits()],
             );
             m.extra.static_env_stamp = Some((
-                if stale { revision.wrapping_sub(1) } else { revision },
+                if stale {
+                    revision.wrapping_sub(1)
+                } else {
+                    revision
+                },
                 stamp.1,
                 stamp.2,
             ));
@@ -3385,7 +3449,11 @@ mod tests {
         };
         assert_eq!(groups("zombie", "noon"), groups_for(3), "zombies by day");
         assert_eq!(groups("husk", "noon"), groups_for(3), "husks by day");
-        assert_eq!(groups("zombie", "midnight"), groups_for(2), "zombies by night");
+        assert_eq!(
+            groups("zombie", "midnight"),
+            groups_for(2),
+            "zombies by night"
+        );
         assert_eq!(groups("drowned", "midnight"), groups_for(3), "drowned");
         assert_eq!(
             groups("zombified_piglin", "midnight"),
@@ -3514,7 +3582,10 @@ mod tests {
             &game.mob_world_base(&[]),
         ));
         let groups = grouped_as_serial(&mut game, 1, "fox with a target", |_| {});
-        assert_eq!(groups, 0, "a fox that may reach its meal keeps the tick serial");
+        assert_eq!(
+            groups, 0,
+            "a fox that may reach its meal keeps the tick serial"
+        );
 
         game.mobs[0] = hungry_fox.clone();
         let groups = grouped_as_serial(&mut game, 1, "hungry fox", |_| {});
@@ -3527,12 +3598,19 @@ mod tests {
 
         for (item, label) in [
             (None, "hungry fox with an empty mouth"),
-            (Some("minecraft:feather".into()), "hungry fox holding a feather"),
+            (
+                Some("minecraft:feather".into()),
+                "hungry fox holding a feather",
+            ),
         ] {
             game.mobs[0] = hungry_fox.clone();
             game.mobs[0].extra.set_main_hand(item);
             let groups = grouped_as_serial(&mut game, 1, label, |_| {});
-            assert_eq!(groups > 0, lanes_here(3) > 1, "{label}: use available helpers");
+            assert_eq!(
+                groups > 0,
+                lanes_here(3) > 1,
+                "{label}: use available helpers"
+            );
         }
         game.mobs[0] = hungry_fox;
         // Fed, the same fox ticks in the island of the herd its fruit could take it to.

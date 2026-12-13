@@ -5163,7 +5163,21 @@ impl Mob {
         // LivingEntity.addEffect: an effect the mob refuses is never added, so it
         // never joins the list the client draws or an effect tick reads.
         // WitherBoss.addEffect returns false for every effect.
-        if self.species() == Species::Wither || !self.can_be_affected(effect) {
+        if !self.can_be_affected(effect) {
+            return;
+        }
+        self.add_effect_past_applicability(effect, ticks, amplifier);
+    }
+
+    /// The basic overload after an applicability answer, with the original flag handling.
+    pub fn add_effect_past_applicability(
+        &mut self,
+        effect: &'static str,
+        ticks: i32,
+        amplifier: i32,
+    ) {
+        // WitherBoss.addEffect has a separate unconditional refusal.
+        if self.species() == Species::Wither {
             return;
         }
         let had = self

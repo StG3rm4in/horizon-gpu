@@ -4,7 +4,29 @@ use horizon_core::geometry::Vec3;
 #[test]
 #[ignore = "daily"]
 fn guest_replay_synchronizes_worn_boots() {
-    mod_platform::testing::with_mods(Default::default(), || {
+    use mod_api::{
+        CanWalkOnPowderSnowEvent, Hooks, ItemPart, ModEntry, Registrar, RegistrationContext,
+    };
+
+    struct Boots;
+    #[mod_api::horizon_part]
+    impl ItemPart for Boots {
+        fn can_walk_on_powder_snow(&self, event: &mut CanWalkOnPowderSnowEvent<'_>) {
+            event.can_walk = event.stack.damage() == 1;
+        }
+    }
+
+    struct Snow;
+    #[mod_api::__subscriptions]
+    impl Hooks for Snow {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let item = r.item_key("minecraft:iron_boots");
+            r.item_part(item, Boots);
+        }
+    }
+
+    let mods: mod_api::Mods = vec![ModEntry::new("snow-boots-test", Box::new(Snow))].into();
+    mod_platform::testing::with_mods(mods, || {
         crate::game::native_guest_turn_tests::with_guests(|game| {
             let mut config = horizon_anticheat::Config::default();
             config.log.clear();
@@ -21,17 +43,22 @@ fn guest_replay_synchronizes_worn_boots() {
                     guest.motion = Some(Box::new(body));
                 })
                 .unwrap();
-            for (item, count, expected) in [
-                ("minecraft:leather_boots", 1, true),
-                ("minecraft:iron_boots", 1, false),
-                ("minecraft:leather_boots", 0, false),
+            for (item, count, damage, expected) in [
+                ("minecraft:leather_boots", 1, 0, true),
+                ("minecraft:golden_boots", 1, 0, false),
+                ("minecraft:iron_boots", 1, 1, true),
+                ("minecraft:iron_boots", 1, 2, false),
+                ("minecraft:iron_boots", 0, 1, false),
+                ("minecraft:leather_boots", 0, 0, false),
             ] {
                 game.lan
                     .as_mut()
                     .unwrap()
                     .hub
                     .update_guest(12, |guest| {
-                        guest.armor[3] = Some(crate::game::ItemStack::new(item, count));
+                        let mut stack = crate::game::ItemStack::new(item, count);
+                        stack.damage = damage;
+                        guest.armor[3] = Some(stack);
                         guest.motion.as_deref_mut().unwrap().leather_boots = !expected;
                     })
                     .unwrap();

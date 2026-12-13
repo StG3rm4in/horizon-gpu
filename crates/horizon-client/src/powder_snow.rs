@@ -5,6 +5,25 @@ use horizon_core::{
     random::RandomSource,
 };
 
+/// Resolve the feet stack's powder-snow walking capability.
+pub fn can_walk_on_powder_snow(stack: &crate::items::ItemStack) -> bool {
+    if stack.count == 0 || stack.item.as_ref() == "minecraft:air" {
+        return false;
+    }
+    let mut can_walk = stack.item.as_ref() == "minecraft:leather_boots";
+    if mod_api::__private::item_listens(mod_api::HookId::CanWalkOnPowderSnow, &stack.item)
+        && let Some(stack) = crate::crafting::mod_kinds::to_api(stack)
+    {
+        native_can_walk_on_powder_snow(&stack, &mut can_walk);
+    }
+    can_walk
+}
+
+#[inline(never)]
+pub fn native_can_walk_on_powder_snow(stack: &mod_api::ItemStack, can_walk: &mut bool) {
+    mod_api::dispatch_can_walk_on_powder_snow(stack, can_walk);
+}
+
 /// Living entities must have their feet in snow; other entities only need
 /// their swept box to touch it. Preserve callback order and visit each cell once.
 pub fn contacts(

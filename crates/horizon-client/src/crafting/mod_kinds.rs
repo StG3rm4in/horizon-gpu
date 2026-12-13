@@ -127,7 +127,10 @@ fn snapshot_dimensions(
     CraftingGrid::new(width as u32, height as u32, cells).ok()
 }
 
-fn to_api(stack: &ItemStack) -> Option<mod_api::ItemStack> {
+/// The mod API's stack for an engine stack: item, count, damage and the extra components.
+/// Shared with the lib's item-part queries (powder snow, gliding), which cannot use the game's
+/// conversion.
+pub(crate) fn to_api(stack: &ItemStack) -> Option<mod_api::ItemStack> {
     let key = mod_api::__private::item_key(&stack.item)?;
     let mut out = mod_api::ItemStack::new(key, stack.count)?;
     if stack.carries_component(None, "minecraft:damage") {

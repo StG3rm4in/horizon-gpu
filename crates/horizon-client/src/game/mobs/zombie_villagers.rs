@@ -165,8 +165,12 @@ impl Game<'_> {
         };
         // The villager's `addEffect(CONFUSION, 200)` asks `canBeAffected`
         // first, as in vanilla, on the fresh villager.
-        let nausea =
-            self.can_be_affected(Some(vid as i32), "minecraft:villager", "minecraft:nausea");
+        let nausea = self.can_be_affected(
+            Some(vid as i32),
+            "minecraft:villager",
+            "minecraft:nausea",
+            0,
+        );
         let Some(v) = self.mobs.iter_mut().find(|m| m.id == vid) else {
             return;
         };
@@ -209,7 +213,7 @@ impl Game<'_> {
             });
         }
         // The nausea comes after the advancement criterion (finishConversion).
-        if let Some(v) = self.mobs.iter_mut().find(|m| m.id == vid) {
+        if nausea && let Some(v) = self.mobs.iter_mut().find(|m| m.id == vid && !m.removed) {
             v.add_effect("minecraft:nausea", 200, 0);
         }
         if !old.silent {

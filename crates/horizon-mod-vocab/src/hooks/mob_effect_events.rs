@@ -1,13 +1,14 @@
 //! The `mob_effect_events` hooks and helpers: declarations the mod API generator reads (see `hooks/mod.rs`).
 
 pub trait Hooks {
-    /// NeoForge's `MobEffectEvent.Applicable`, vanilla's `LivingEntity.canBeAffected`: asked wherever the game checks whether the resolved `EffectKey` `effect` (`minecraft:poison`) can land on the living entity `entity` (a [`LivingRef`], the player's own included), before `addEffect` accepts it. Unlike the effect hooks above this fires for every effect, vanilla's included, and only when an add is in flight. The first mod to answer decides: `Allow` or `Deny` overrides the vanilla tag check; an unanswered hook falls back to it. Server-side.
+    /// NeoForge's `MobEffectEvent.Applicable`: asks on the server whether the resolved `effect` can land on `entity`, including when a potion cloud selects candidates. `amplifier` is the incoming zero-based amplifier (0 means level I). The first `Allow` or `Deny` decides, and an unanswered check uses the ordinary eligibility rule for that route.
     #[hook(
         side = "server",
         contract = "replace",
         out = "applicable",
         neoforge = "MobEffectEvent.Applicable",
-        cancellable = false
+        cancellable = false,
+        version = 2
     )]
     fn mob_effect_applicable();
     /// NeoForge's `MobEffectEvent.Expired`, vanilla `LivingEntity.tickEffects`: the resolved `EffectKey` `effect` (`minecraft:speed`, amplifier `amplifier`) on the living entity `entity` (a [`LivingRef`], the player's own included) counted down to nothing and is about to leave. Cancel and the effect stays, kept at no ticks and asked again next tick; unanswered, the expiry runs. Fires only on the tick an effect actually expires, never per tick. Server-side.

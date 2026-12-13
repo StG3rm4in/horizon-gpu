@@ -216,7 +216,7 @@ impl Game<'_> {
             })
             .collect();
         for (id, kind) in reached {
-            if self.can_be_affected(Some(id as i32), &kind, "nausea")
+            if self.can_be_affected(Some(id as i32), &kind, "nausea", 0)
                 && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
             {
                 apply_nausea_effect_to_mob(m);
@@ -632,6 +632,7 @@ mod pass_tests {
                 host: &mut dyn ServerHost,
                 event: &mut MobEffectApplicableEvent,
             ) -> Option<mod_api::EffectApplicable> {
+                assert_eq!(event.amplifier, 0);
                 if event.entity.entity().id() == 1 {
                     assert!(self.0.teleport_to(host, [33.5, 64.0, 1.5], None));
                 }

@@ -1627,9 +1627,9 @@ one, where vanilla gives the `by` one.
   A mob is its `Entity.getId`; a player is None, with their state swapped in (`host.players().acting_player`). Vanilla's effects
   never reach them.
   The three moments around them cover every effect, vanilla's included: `mob_effect_applicable`
-  (NeoForge's `MobEffectEvent.Applicable`, vanilla's `canBeAffected`) answers whether an effect can land — the first
-  mod to answer `Allow` or `Deny` overrides the vanilla tag check, and an unanswered hook falls
-  back to it; `mob_effect_expired` (`.Expired`) hears one count down to nothing — cancelling
+  (NeoForge's `MobEffectEvent.Applicable`, vanilla's `canBeAffected`) answers whether an effect can land.
+  Version 2 includes the incoming zero-based `amplifier` (level I is 0), including on cloud candidate checks.
+  The first `Allow` or `Deny` decides. An unanswered hook keeps the route's ordinary eligibility rule; `mob_effect_expired` (`.Expired`) hears one count down to nothing — cancelling
   refuses the expiry, and the effect stays, kept at no ticks and asked again next tick;
   `mob_effect_remove` (`.Remove`) hears one about to be removed by any path — a command, milk or a
   mod's removal helper — and cancelling keeps it. All three name their entity as a `LivingRef`, the player's own included.

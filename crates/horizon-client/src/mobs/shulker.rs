@@ -199,12 +199,10 @@ impl<'w, 'r> BlockSpace<'w, 'r> {
             binding: self.binding,
             subject: Some(crate::collisions::PowderSnowSubject {
                 fall_distance: m.fall_distance,
-                leather_boots: m
-                    .extra
-                    .slot_stack(horizon_items::equipment::FEET)
-                    .is_some_and(|stack| {
-                        stack.item.as_ref() == "minecraft:leather_boots" && stack.count > 0
-                    }),
+                leather_boots: !self.powder_walkable
+                    && m.extra
+                        .slot_stack(horizon_items::equipment::FEET)
+                        .is_some_and(crate::powder_snow::can_walk_on_powder_snow),
                 walkable_type: self.powder_walkable,
                 ..Default::default()
             }),

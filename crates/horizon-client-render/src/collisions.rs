@@ -46,7 +46,7 @@ pub struct PowderSnowSubject<'a> {
     pub fall_distance: f64,
     /// `FallingBlockEntity`.
     pub falling_block: bool,
-    /// A living entity with leather boots on its feet.
+    /// Resolved powder-snow walking capability of a living entity's feet stack.
     pub leather_boots: bool,
     /// `EntityTypeTags.POWDER_SNOW_WALKABLE_MOBS`.
     pub walkable_type: bool,

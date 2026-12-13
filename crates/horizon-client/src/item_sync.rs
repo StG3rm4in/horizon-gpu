@@ -50,23 +50,63 @@ pub fn from_network(s: &Stack, builtin: &Builtin, synced: &Dynamic) -> ItemStack
 
 /// `LivingEntity.canGlideUsing`: `stack`, worn in equipment slot `slot`
 /// (`EquipmentSlot`'s serialized name), has `glider`, its `equippable` slot is
-/// that one, and its next damage won't break it. Any item can glide this way:
+/// that one, and the remaining durability permits flight. Any item can glide this way:
 /// a server or a command may give a chestplate both components.
 pub fn can_glide_using(stack: &ItemStack, slot: &str, items: &crate::items::Items) -> bool {
     let Some(info) = items.get(&stack.item) else {
         return false;
     };
     let max_damage = items.stack_max_damage(stack);
-    if max_damage != 0 && stack.damage.saturating_add(1) >= max_damage {
+    let needs_permission = max_damage != 0 && stack.damage.saturating_add(1) >= max_damage;
+    if needs_permission
+        && (max_damage.checked_sub(1) != Some(stack.damage)
+            || !mod_api::__private::item_listens(
+                mod_api::HookId::CanUseLastGliderDurability,
+                &stack.item,
+            ))
+    {
         return false;
     }
     // Asked every tick for each slot: a stack with no components of its own
     // answers from its item, with nothing to copy or decode.
-    if stack.data().is_none() {
-        return info.glider && info.equip_slot.as_deref() == Some(slot);
-    }
-    let (glider, equip_slot) = glider_and_slot(stack, info.glider, info.equip_slot.clone());
-    glider && equip_slot.as_deref() == Some(slot)
+    let matches = if stack.data().is_none() {
+        info.glider && info.equip_slot.as_deref() == Some(slot)
+    } else {
+        let (glider, equip_slot) = glider_and_slot(stack, info.glider, info.equip_slot.clone());
+        glider && equip_slot.as_deref() == Some(slot)
+    };
+    matches && (!needs_permission || last_glider_answer(stack, slot))
+}
+
+fn last_glider_answer(stack: &ItemStack, slot: &str) -> bool {
+    use mod_api::EquipmentSlot;
+
+    let slot = match slot {
+        "mainhand" => EquipmentSlot::MainHand,
+        "offhand" => EquipmentSlot::OffHand,
+        "feet" => EquipmentSlot::Feet,
+        "legs" => EquipmentSlot::Legs,
+        "chest" => EquipmentSlot::Chest,
+        "head" => EquipmentSlot::Head,
+        "body" => EquipmentSlot::Body,
+        "saddle" => EquipmentSlot::Saddle,
+        _ => return false,
+    };
+    let Some(stack) = crate::crafting::mod_kinds::to_api(stack) else {
+        return false;
+    };
+    let mut usable = false;
+    native_can_use_last_glider_durability(&stack, slot, &mut usable);
+    usable
+}
+
+#[inline(never)]
+pub fn native_can_use_last_glider_durability(
+    stack: &mod_api::ItemStack,
+    slot: mod_api::EquipmentSlot,
+    usable: &mut bool,
+) {
+    mod_api::dispatch_can_use_last_glider_durability(stack, slot, usable);
 }
 
 /// The effective equippable slot after the stack's component patch.

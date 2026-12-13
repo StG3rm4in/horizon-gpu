@@ -4,12 +4,11 @@ impl super::Mob {
         crate::collisions::PowderSnowSubject {
             fall_distance: self.fall_distance,
             walkable_type: self.kind.flags.powder_snow_walkable,
-            leather_boots: self
-                .extra
-                .slot_stack(horizon_items::equipment::FEET)
-                .is_some_and(|stack| {
-                    stack.count > 0 && stack.item.as_ref() == "minecraft:leather_boots"
-                }),
+            leather_boots: !self.kind.flags.powder_snow_walkable
+                && self
+                    .extra
+                    .slot_stack(horizon_items::equipment::FEET)
+                    .is_some_and(crate::powder_snow::can_walk_on_powder_snow),
             main_hand: Some(
                 self.extra
                     .main_hand_stack()

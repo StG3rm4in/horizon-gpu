@@ -4,17 +4,18 @@ use super::*;
 impl Game<'_> {
     /// NeoForge's `MobEffectEvent.Applicable`, vanilla's
     /// `LivingEntity.canBeAffected`: asked wherever the game checks whether
-    /// the effect `effect` can land on the living entity `entity` (a
-    /// `LivingRef`, the player's own included), before `addEffect`
-    /// accepts it. `applicable` starts unanswered: leave it and the vanilla
+    /// `effect` at the incoming zero-based `amplifier` can land on
+    /// `entity` (a `LivingRef`, the player's own included), before
+    /// `addEffect` accepts it. `applicable` starts unanswered: leave it and the vanilla
     /// tag check decides; `Allow` or `Deny` overrides it. Server-side.
     pub(in crate::game) fn native_mob_effect_applicable(
         &mut self,
         entity: LivingRef,
         effect: EffectKey,
+        amplifier: i32,
         applicable: &mut Option<mod_api::EffectApplicable>,
     ) {
-        self.fire_mob_effect_applicable(entity, effect, applicable);
+        self.fire_mob_effect_applicable(entity, effect, amplifier, applicable);
     }
     /// `LivingEntity.hurtServer`, past its guards (invulnerable, dead, fire
     /// with fire resistance), is about to hurt entity `entity` of type `kind`

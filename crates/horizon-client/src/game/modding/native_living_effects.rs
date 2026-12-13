@@ -127,7 +127,13 @@ impl Game<'_> {
                     .any(|e| e.registry_index == Some(def.index));
                 // `LivingEntity.addEffect` refuses what the mob cannot be
                 // affected by, the `mob_effect_applicable` hook asked first.
-                if !self.can_be_affected_resolved(Some(id as i32), &kind, name, Some(effect.id)) {
+                if !self.can_be_affected_resolved(
+                    Some(id as i32),
+                    &kind,
+                    name,
+                    Some(effect.id),
+                    instance.amplifier,
+                ) {
                     return false;
                 }
                 let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && !m.removed) else {
@@ -338,11 +344,14 @@ impl Game<'_> {
                     .map(|(name, _)| *name)
                     .collect();
                 // The refused removals keep their effects; the rest go.
-                self.mobs.iter_mut().find(|m| m.id == id && !m.removed).is_some_and(|m| {
-                    m.retain_effects(|e| {
-                        e.registry_index.is_some_and(|index| keep.contains(&index))
+                self.mobs
+                    .iter_mut()
+                    .find(|m| m.id == id && !m.removed)
+                    .is_some_and(|m| {
+                        m.retain_effects(|e| {
+                            e.registry_index.is_some_and(|index| keep.contains(&index))
+                        })
                     })
-                })
             }
             _ => false,
         }

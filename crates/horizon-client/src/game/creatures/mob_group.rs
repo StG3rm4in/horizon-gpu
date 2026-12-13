@@ -379,9 +379,10 @@ impl Group {
             dx * dx + dy * dy + dz * dz < reach
         };
         if turns.nearest.at(at, position).is_some_and(near)
-            || self.player.as_ref().is_some_and(|p| {
-                p.alive && !p.spectator && near(p.position)
-            })
+            || self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.alive && !p.spectator && near(p.position))
         {
             return false;
         }

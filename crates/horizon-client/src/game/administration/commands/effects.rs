@@ -84,7 +84,7 @@ impl Game<'_> {
                     let name = namespaced(effect.id);
                     // `LivingEntity.addEffect` refuses what the mob cannot
                     // be affected by.
-                    if !self.can_be_affected(Some(id as i32), &kind, name) {
+                    if !self.can_be_affected(Some(id as i32), &kind, name, amplifier) {
                         false
                     } else {
                         match self.mobs.iter_mut().find(|m| m.id == id) {
