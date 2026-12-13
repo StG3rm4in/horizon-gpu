@@ -730,7 +730,8 @@ pub trait EntitiesBackendMut {
     /// by kind: the player's and mobs' for the living, the item, vehicle,
     /// dragon and crystal branches for the damageable rest. True when the
     /// damage was taken. None for a stale handle, false for a kind that
-    /// cannot be hurt or an unregistered damage type. Stale direct/causing
+    /// cannot be hurt, an unregistered damage type, or a hit a
+    /// `living_incoming_damage` listener canceled. Stale direct/causing
     /// handles are treated as absent sources.
     #[access(WorldOnly)]
     fn entity_hurt(

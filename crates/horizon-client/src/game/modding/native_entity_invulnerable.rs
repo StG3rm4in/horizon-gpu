@@ -270,8 +270,9 @@ impl Game<'_> {
     /// hit already broadcasts — by kind: the player's and mobs' for the
     /// living, the item, dragon and crystal branches for the damageable
     /// rest. True when the damage was taken. None for a stale handle, false
-    /// for a kind that cannot be hurt or an unregistered damage type. Stale
-    /// direct/causing handles are treated as absent sources.
+    /// for a kind that cannot be hurt, an unregistered damage type, or a hit
+    /// a `living_incoming_damage` listener canceled. Stale direct/causing
+    /// handles are treated as absent sources.
     pub(super) fn entity_hurt(
         &mut self,
         entity: EntityRef,
@@ -531,6 +532,59 @@ mod tests {
             })
         });
         assert_eq!(*heard.lock().unwrap(), vec![(300002, 300003); 4]);
+    }
+
+    /// A listener canceling every incoming hit (`LivingIncomingDamageEvent`).
+    struct CancelEveryHit;
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for CancelEveryHit {
+        fn living_incoming_damage(
+            &self,
+            _: &mut dyn mod_api::LevelRandomHost,
+            _: &mut mod_api::LivingIncomingDamageEvent<'_>,
+        ) -> mod_api::Flow {
+            mod_api::Flow::Cancel
+        }
+    }
+
+    /// `LivingEntity.hurtServer` returns false once its incoming damage event
+    /// is canceled: a mod hurting a mob or a player through `entity_hurt`
+    /// learns that a hit another mod canceled was not taken, and no health
+    /// is lost.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hit_a_listener_cancels_is_not_taken() {
+        let mods: mod_api::Mods =
+            vec![mod_api::ModEntry::new("cancel", Box::new(CancelEveryHit))].into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+                game.mobs.push(Mob::new(300001, pig, Vec3::ZERO, 0.0));
+                let victim = game.entity(300001).unwrap();
+                assert_eq!(
+                    victim.hurt(game, "minecraft:generic", 5.0, None, None),
+                    Some(false)
+                );
+                assert_eq!(game.mobs[0].health, 10.0, "the pig kept its health");
+                let mut player =
+                    horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                player.entity_id = 7;
+                game.player = Some(player);
+                crate::game::native_entity_refs::tests::bind_local_player(game, 7, 1);
+                game.set_game_mode(horizon_client::command::args::GameMode::Survival);
+                let before = game.player.as_ref().unwrap().health.health();
+                let victim = game.entity(7).unwrap();
+                assert_eq!(
+                    victim.hurt(game, "minecraft:generic", 5.0, None, None),
+                    Some(false)
+                );
+                assert_eq!(
+                    game.player.as_ref().unwrap().health.health(),
+                    before,
+                    "the player kept their health"
+                );
+            })
+        });
     }
 
     /// A listening probe counting the incoming-damage hooks a hit fires.
@@ -956,9 +1010,23 @@ mod tests {
         use horizon_core::nbt::Tag;
         super::super::native_entity_refs::tests::with_game(|game| {
             let shapes: Vec<Option<Tag>> = {
-                let mut v = vec![None, Some(Tag::Int(3)), Some(Tag::Compound(Default::default()))];
-                for flag in [None, Some(Tag::Byte(1)), Some(Tag::Byte(0)), Some(Tag::Int(1))] {
-                    for window in [None, Some(Tag::Int(7)), Some(Tag::Int(-2)), Some(Tag::Byte(5))] {
+                let mut v = vec![
+                    None,
+                    Some(Tag::Int(3)),
+                    Some(Tag::Compound(Default::default())),
+                ];
+                for flag in [
+                    None,
+                    Some(Tag::Byte(1)),
+                    Some(Tag::Byte(0)),
+                    Some(Tag::Int(1)),
+                ] {
+                    for window in [
+                        None,
+                        Some(Tag::Int(7)),
+                        Some(Tag::Int(-2)),
+                        Some(Tag::Byte(5)),
+                    ] {
                         let mut map = std::collections::BTreeMap::new();
                         if let Some(f) = &flag {
                             map.insert("Invulnerable".into(), f.clone());

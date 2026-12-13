@@ -670,7 +670,13 @@ impl Game<'_> {
     /// is the overlay's key, `<kind>/<namespace>:<path>` without `.json`, over
     /// the kinds the tables read: `recipe/mymod:thing`,
     /// `tags/mymod:block/thing`, `loot_table/…`, `advancement/…`,
-    /// `trade_set/…`, `villager_trade/…`, `dialog/…`. A file that isn't JSON
+    /// `trade_set/…`, `villager_trade/…`, `dialog/…`, and `damage_type/…`:
+    /// a damage type joins the world's damage registry when the world first
+    /// opens and is sent to its clients; the registry is then frozen, so
+    /// `/reload` re-reads the damage tags but not the types. The tables built
+    /// before a world opens do not have it, so a tag entry naming it is best
+    /// optional (`{"id": "mymod:cut", "required": false}`): a missing
+    /// required entry drops the whole tag there. A file that isn't JSON
     /// is skipped with a warning. Asked once per load on both paths, so this
     /// is where a mod recomputes them.
     /// Contributed files sit below the world's own data packs: a pack's file
