@@ -1035,6 +1035,15 @@ pub trait PlayersBackendMut {
         places: Vec<MenuSlotPlace>,
     ) -> Result<(), MenuSlotBackRefusal>;
     /// Side: server.
+    /// Reads the player's survival inventory slots the mods added (`Registrar::inventory_slot`)
+    /// from their storage now, after a change made there outside a click (a piece given back, a
+    /// death's drops): what changed reaches the client with the inventory menu's next sync. The
+    /// game reads them before each click on the inventory menu and once a second anyway. False for
+    /// a player not online here, or without such slots (a client whose slots are not the
+    /// server's).
+    #[access(WorldOnly)]
+    fn player_refresh_inventory_slots(&mut self, player: PlayerRef) -> bool;
+    /// Side: server.
     /// Sends the player `uuid` the whole picture of map `map_id`: 128 x 128
     /// colours (`MapColor` ids times 4 plus the shade, row by row), scale 0,
     /// locked, no decorations, as `ClientboundMapItemDataPacket`. A filled

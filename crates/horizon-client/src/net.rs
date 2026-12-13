@@ -1545,6 +1545,13 @@ fn configure(
                 reply(crate::menu_extra_net::answer(&p.data).map_err(Reason::plain)?)?;
                 registries.menu_extra_revision = horizon_protocol::menu_extra::REVISION;
             }
+            // The slots the mods added to the inventory menu: used when the server's are ours.
+            cfg::Clientbound::CustomPayload(p) if crate::menu::extra::asked(&p) => {
+                let (answer, agreed) =
+                    crate::menu::extra::answer(&p.data).map_err(Reason::plain)?;
+                reply(answer)?;
+                registries.inventory_slots = agreed;
+            }
             cfg::Clientbound::CustomPayload(p) if p.channel == crate::datapack_net::CHANNEL => {
                 crate::datapack_net::accept_chunk(&p.data).map_err(Reason::plain)?;
             }

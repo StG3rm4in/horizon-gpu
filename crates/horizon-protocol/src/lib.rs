@@ -16,6 +16,7 @@ pub mod entity_data;
 pub mod frame;
 pub mod hash_ops;
 pub mod ids;
+pub mod inventory_slots;
 pub mod item;
 pub mod level_precipitation;
 pub mod main_arm;

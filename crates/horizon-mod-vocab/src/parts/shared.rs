@@ -101,6 +101,8 @@ pub struct Parts {
     pub(crate) place_providers: HashMap<&'static str, PlaceProviderPart>,
     /// The tooltip appenders, in registration order.
     pub(crate) tooltip_appenders: Vec<TooltipAppenderPart>,
+    /// The survival inventory's slots the mods added, in the menu's order (`parts/menus.rs`).
+    pub(crate) inventory_slots: Vec<InventorySlotPart>,
     /// The crash report lines, in registration order.
     pub(crate) crash_sections: Vec<CrashSectionPart>,
     /// Command argument types the mods registered, by namespaced id, in registration order.

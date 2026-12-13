@@ -358,7 +358,7 @@ impl Game<'_> {
             f64::from(self.cursor.1),
             image,
             book,
-        )
+        ) && !self.inventory_extra_contains(batch, self.cursor)
     }
     /// The open container screen's window: its place and size.
     pub(super) fn container_image(

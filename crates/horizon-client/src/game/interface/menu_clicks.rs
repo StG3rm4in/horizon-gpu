@@ -459,7 +459,13 @@ impl Game<'_> {
             };
             let total = Menu::new(kind).slot_count();
             plain_map = Some(map);
-            (kind, (0..total).map(|i| map.to_game(i)).collect())
+            let mut game_of: Vec<Option<usize>> = (0..total).map(|i| map.to_game(i)).collect();
+            // The slots the mods added to the survival inventory, after its 46
+            // (`native_inventory_slots`).
+            if kind == Kind::Inventory {
+                game_of.extend(self.inventory_extra_game_slots().into_iter().map(Some));
+            }
+            (kind, game_of)
         };
         let equipment = if matches!(kind, Kind::Mod(_)) {
             game_of.extend(self.native_equipment_screen_slots().map(Some));
@@ -469,10 +475,21 @@ impl Game<'_> {
         };
         // The plain map also takes the crafting result slot (a shift-click on it).
         let to_menu = |g: usize| match plain_map {
-            Some(map) if equipment.count() == 0 || !matches!(g, 500..=504) => map.to_menu(g),
+            Some(map)
+                if (equipment.count() == 0 || !matches!(g, 500..=504))
+                    && g < native_inventory_slots::EXTRA_SLOT_BASE =>
+            {
+                map.to_menu(g)
+            }
             _ => game_of.iter().position(|x| *x == Some(g)),
         };
-        let mut menu = Menu::with_equipment(kind, equipment);
+        let mut menu = match self
+            .inventory_extra_rules()
+            .filter(|_| kind == Kind::Inventory)
+        {
+            Some(rules) => Menu::inventory(rules),
+            None => Menu::with_equipment(kind, equipment),
+        };
         if let Kind::Mod(t) = kind
             && self.native_screen_shown()
         {
@@ -500,6 +517,7 @@ impl Game<'_> {
             .map(|g| g.and_then(|g| self.slot_mut(g).clone()))
             .collect();
         let carried = self.carried.clone();
+        let carried_before = carried.clone();
         let creative = self.creative;
         // CreativeModeInventoryScreen clicks the menu itself and sends every
         // changed slot, which the server sets by player.
@@ -689,6 +707,12 @@ impl Game<'_> {
             }
         }
         self.carried = carried;
+        // The survival inventory's slots the mods added keep their stacks in the mods' storage:
+        // in a world of the window's own, what the click changed there is written through it,
+        // or the whole click is undone (`native_inventory_slots`).
+        if !predicting && kind == Kind::Inventory {
+            self.commit_local_inventory_slots(&game_of, &before, carried_before);
+        }
         if !offhand_mapped {
             self.offhand = menu.player_item(40).cloned();
         }

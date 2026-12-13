@@ -1123,7 +1123,7 @@ impl Hub {
         let total = if in_menu {
             self.guests[i].menu.as_ref().map_or(36, Menu::slot_count)
         } else {
-            46
+            self.guests[i].menu_slot_count()
         };
         // The claim is compared by item and count: a slot whose components a stack hook
         // rewrote would pass and never be sent, so with a listener every slot the click

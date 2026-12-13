@@ -222,4 +222,7 @@ pub struct State {
     /// the player's inventory (`native_recipe_sources`): the caller fills
     /// them before and reads them back after.
     pub sources: Vec<Vec<Option<ItemStack>>>,
+    /// The rules of the slots the mods added to an inventory menu after its 46
+    /// (`super::extra`), by their index in the main container; empty otherwise.
+    pub(super) extra: Arc<[super::extra::ExtraSlot]>,
 }

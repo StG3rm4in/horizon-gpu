@@ -33,6 +33,7 @@ mod bundle;
 pub mod container_items;
 pub use container_items::fits_inside_container_items;
 mod click;
+pub mod extra;
 mod storage;
 pub use storage::{MutationStamp, Snapshot};
 mod equip_movement;
@@ -333,6 +334,9 @@ enum Role {
     Mod,
     /// A mod menu type's result (`results`): players only take from it.
     ModResult,
+    /// A slot a mod added to the inventory menu after its 46 (`extra`): its rule is
+    /// `State::extra` at the slot's index in the main container.
+    Extra,
 }
 
 #[derive(Clone, Copy)]
@@ -956,6 +960,7 @@ impl Menu {
                 may_build: true,
                 mount: None,
                 sources: Vec::new(),
+                extra: Arc::from(Vec::new()),
             },
         }
         .with_initial_data()
@@ -1736,6 +1741,9 @@ impl Menu {
             Role::MountEquip(slot) => self.mount_may_place(env, slot, stack),
             Role::Shulker => fits_inside_container_items(env.loop_context, stack),
             Role::Mod | Role::ModResult => self.state.slots[s].role == Role::Mod,
+            Role::Extra => self
+                .extra_rule(s)
+                .is_some_and(|rule| rule.takes(env.items, stack)),
             Role::Fuel => Self::is_fuel(env, stack) || Self::is_bucket(stack),
             Role::Output | Role::CraftResult | Role::Inert => false,
             Role::CrafterIn => self.state.data.get(self.state.slots[s].index) != Some(&1),
@@ -1953,6 +1961,7 @@ impl Menu {
             }
             Role::Fuel if Self::is_bucket(stack) => 1,
             Role::Mod | Role::ModResult => CONTAINER_MAX,
+            Role::Extra => self.extra_rule(s).map_or(1, |rule| rule.max_stack),
             // `Container.getMaxStackSize` is vanilla's 99, which no data pack's
             // item reaches; a native mod's item may, and its own size is the cap.
             _ => u32::MAX,
@@ -3024,7 +3033,14 @@ impl Menu {
                 after_take = true;
                 let equip = Self::equip(env, &clicked);
                 let armor_free = |m: &Self, eq: usize| !m.has_item(8 - eq);
-                if index == 0 {
+                if index >= extra::FIRST {
+                    // A slot a mod added gives its stack back to the inventory and the hotbar.
+                    if !self.move_to(env, &mut stack, 9, 45, false) {
+                        return None;
+                    }
+                } else if (9..45).contains(&index) && self.move_to_extra(env, &mut stack) {
+                    // The first empty slot a mod added that takes it, before vanilla's places.
+                } else if index == 0 {
                     if !self.move_to(env, &mut stack, 9, 45, true) {
                         return None;
                     }

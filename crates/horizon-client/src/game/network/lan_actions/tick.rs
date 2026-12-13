@@ -19,6 +19,7 @@ impl Game<'_> {
         self.lan_mod_crafting_tick();
         self.lan_menu_links_tick();
         self.lan_containers_tick();
+        self.lan_inventory_slots_tick();
         self.tick_lan_mount_menus();
         self.native_players_equipment();
         self.announce_guest_advancements();

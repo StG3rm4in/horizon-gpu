@@ -25,6 +25,7 @@ pub mod item_stack;
 #[doc(hidden)]
 pub mod item_tooltip;
 // hidden: a module of game-side types; mods use their re-exports
+pub(crate) mod inventory_slot;
 #[doc(hidden)]
 pub mod menu;
 pub(crate) mod menu_slot;

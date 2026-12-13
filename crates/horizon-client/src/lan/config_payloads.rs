@@ -51,6 +51,8 @@ pub(super) struct EngineChannels {
     pub viewed_levels: super::viewed_levels::capability::Capability,
     /// Its `horizon:menu_extra` revision answer.
     pub menu_extra_rev: super::menu_extra_rev::Capability,
+    /// Its `horizon:inventory_slots` answer: the slots the mods added both use.
+    pub inventory_slots: crate::menu::extra::Capability,
 }
 impl EngineChannels {
     /// Whether `payload` was one of these channels' and is taken, or the reason that closes the
@@ -74,6 +76,10 @@ impl EngineChannels {
             self.menu_extra_rev
                 .receive(&payload.data)
                 .map_err(|error| error.to_string())?;
+            return Ok(true);
+        }
+        if payload.channel == horizon_protocol::inventory_slots::CHANNEL {
+            self.inventory_slots.receive(&payload.data)?;
             return Ok(true);
         }
         Ok(false)
@@ -127,6 +133,14 @@ impl<'a> ConfigIo<'a> {
     pub fn ask_menu_extra_rev(&mut self) -> horizon_protocol::Result<()> {
         let query = self.channels.menu_extra_rev.query();
         self.send(&cfg::Clientbound::CustomPayload(query).encode())
+    }
+    /// Asks a Horizon-branded client whether it has the slots the mods added to the inventory
+    /// menu (`crate::menu::extra`); nothing is sent while no mod adds one.
+    pub fn ask_inventory_slots(&mut self) -> horizon_protocol::Result<()> {
+        match self.channels.inventory_slots.query() {
+            Some(query) => self.send(&cfg::Clientbound::CustomPayload(query).encode()),
+            None => Ok(()),
+        }
     }
     pub fn application(
         &mut self,

@@ -22,6 +22,8 @@ pub(super) struct SlotInputs {
     mount: Option<(usize, bool, bool)>,
     rows: Option<usize>,
     native: Option<(u64, Option<f32>, Option<f32>)>,
+    /// Where the mods show the survival inventory's slots they added (`native_inventory_slots`).
+    extra: u64,
 }
 
 impl Game<'_> {
@@ -132,6 +134,7 @@ impl Game<'_> {
                 mount: self.mount_layout_inputs(),
                 rows: self.chest_rows(),
                 native: self.native_slot_inputs(),
+                extra: self.inventory_extra_layout_revision(),
             },
             image,
             origin,

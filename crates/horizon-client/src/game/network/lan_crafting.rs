@@ -387,6 +387,9 @@ impl Game<'_> {
         if p.container != 0 {
             return false;
         }
+        // The slots the mods added after the 46, read from their storage first
+        // (`native_inventory_slots`); None keeps vanilla's click.
+        let extra = self.guest_slots_click_start(conn);
         let Some(host) = self.lan.as_mut() else {
             return true;
         };
@@ -401,13 +404,23 @@ impl Game<'_> {
             .crafting
             .inventory
             .take()
-            .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
+            .filter(|menu| {
+                menu.slot_count() == super::native_inventory_slots::menu_size(extra.as_ref())
+            })
+            .unwrap_or_else(|| {
+                Box::new(super::native_inventory_slots::inventory_menu(
+                    extra.as_ref(),
+                ))
+            });
         let grid = host.hub.guests[gi].craft_grid.clone();
         let filters_result = mod_api::__private::listened(mod_api::HookId::CraftResult);
         let shown = host.hub.guests[gi].craft_result.clone();
         let Some(mut changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
             for (k, s) in grid.into_iter().enumerate() {
                 menu.set_slot(env, 1 + k, s);
+            }
+            if let Some(extra) = extra.as_ref() {
+                extra.load(menu);
             }
             if filters_result && !menu.craft_result_filtered() {
                 // Keep the published result of the legacy fallback until the grid changes.
@@ -441,7 +454,18 @@ impl Game<'_> {
             }
             g.craft_result = menu.slot(0).cloned();
         });
+        let extra_after = extra.as_ref().map(|extra| extra.read(&menu));
         *host.menus.entry(conn).or_default().crafting.inventory = Some(menu);
+        // What the click changed in the slots the mods added goes to their storage, or the
+        // whole click is undone and the inventory menu sent again (`native_inventory_slots`).
+        if let (Some(extra), Some(after)) = (extra, extra_after)
+            && !self.guest_slots_click_end(conn, extra, after)
+        {
+            return true;
+        }
+        let Some(host) = self.lan.as_mut() else {
+            return true;
+        };
         host.hub.inventory_clicked(conn, p, &self.world, &changed);
         true
     }

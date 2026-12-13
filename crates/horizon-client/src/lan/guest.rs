@@ -434,6 +434,10 @@ pub struct Guest {
     pub ender_items: Vec<Option<ItemStack>>,
     /// What a native mod's menu shows (`Slots::Native`), while one is open.
     pub native_menu: Vec<Option<ItemStack>>,
+    /// What the inventory menu's slots 46 and on show: the slots the mods added
+    /// (`crate::menu::extra`), as the game last read them from their storage. As many as the
+    /// client agreed on in configuration (`PlayerSender::inventory_slots`), none by default.
+    pub extra_slots: Vec<Option<ItemStack>>,
     pub health: f32,
     /// The saved `AbsorptionAmount`, until the player's first body on the
     /// server takes it (the body holds the live amount).
@@ -757,6 +761,8 @@ impl Guest {
         position: [f64; 3],
         view_distance: i32,
     ) -> Self {
+        // The slots the mods added that the client agreed on, after the inventory menu's 46.
+        let extra = usize::from(j.sender.inventory_slots);
         Self {
             residency: Default::default(),
             kind,
@@ -884,6 +890,7 @@ impl Guest {
             craft_result: None,
             ender_items: vec![None; 27],
             native_menu: Vec::new(),
+            extra_slots: vec![None; extra],
             health: 20.0,
             saved_absorption: None,
             food: 20,
@@ -896,7 +903,7 @@ impl Guest {
             effects: Default::default(),
             modified_effect_particles: None,
             sent_effects: Vec::new(),
-            menu_sent: vec![None; 46],
+            menu_sent: vec![None; 46 + extra],
             menu_state: 0,
             sent_health: None,
             sent_xp: None,
@@ -1361,12 +1368,18 @@ impl Guest {
             9..=35 => self.inventory.get(slot).and_then(|s| s.as_ref()),
             36..=44 => self.inventory.get(slot - 36).and_then(|s| s.as_ref()),
             45 => self.offhand.as_ref(),
-            _ => None,
+            // The slots the mods added (`crate::menu::extra`).
+            _ => self.extra_slots.get(slot - 46).and_then(Option::as_ref),
         }
     }
     /// [`Self::menu_slot_ref`], copied: the slot's stack as it is now.
     pub fn menu_slot(&self, slot: usize) -> Option<ItemStack> {
         self.menu_slot_ref(slot).cloned()
+    }
+    /// How many slots the guest's inventory menu has: vanilla's 46, then the slots the mods
+    /// added that the client agreed on (`crate::menu::extra`).
+    pub fn menu_slot_count(&self) -> usize {
+        46 + self.extra_slots.len()
     }
     /// The open menu's packets told the client every inventory slot: the
     /// inventory menu's own sync has nothing to add. Sent again, it could land
@@ -1400,7 +1413,11 @@ impl Guest {
             9..=35 => self.inventory[slot] = item,
             36..=44 => self.inventory[slot - 36] = item,
             45 => self.offhand = item,
-            _ => {}
+            _ => {
+                if let Some(extra) = self.extra_slots.get_mut(slot - 46) {
+                    *extra = item;
+                }
+            }
         }
     }
 }

@@ -170,6 +170,9 @@ pub struct Dynamic {
     /// The `horizon:menu_extra` payload layout the peer serves: the revision its
     /// configuration query carried, 0 when it never asked (the legacy layout).
     pub menu_extra_revision: u8,
+    /// How many slots the mods added to the inventory menu after its 46 the peers agreed on
+    /// (`horizon:inventory_slots`), 0 when the server asked nothing or lists other slots.
+    pub inventory_slots: u16,
 }
 /// The most registries whose tags one connection keeps. Vanilla names well under a hundred; a
 /// server naming more is not a registry list, and the bound keeps a hostile one from growing the
@@ -193,6 +196,7 @@ impl Dynamic {
             tags,
             custom_components: _,
             menu_extra_revision: _,
+            inventory_slots: _,
         } = self;
         let registry_bytes = registries.iter().fold(
             fresh_hash_table_bytes::<(String, Vec<(String, Option<Tag>)>)>(registries.capacity()),

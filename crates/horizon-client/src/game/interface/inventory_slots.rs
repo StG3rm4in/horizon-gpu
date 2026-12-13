@@ -220,6 +220,7 @@ impl Game<'_> {
                     18.0 + ((i - 300) / 9) as f32 * 18.0,
                 ),
             },
+            i if i >= native_inventory_slots::EXTRA_SLOT_BASE => self.inventory_extra_position(i),
             200 => {
                 if table {
                     (124.0, 35.0)
@@ -327,6 +328,9 @@ impl Game<'_> {
         self.draw_slot_highlight(batch, front, ox + sx, oy + sy);
     }
     pub(super) fn slot_mut(&mut self, i: usize) -> &mut Option<ItemStack> {
+        if i >= native_inventory_slots::EXTRA_SLOT_BASE {
+            return self.inventory_extra_stack_mut(i);
+        }
         if i >= mount_menu::SADDLE {
             return self.mount_slot_mut(i);
         }
@@ -355,6 +359,7 @@ impl Game<'_> {
             309 if matches!(self.container_kind(), Some(BlockEntity::Crafter(_))) => {
                 self.crafter_result()
             }
+            i if i >= native_inventory_slots::EXTRA_SLOT_BASE => self.inventory_extra_stack(i),
             i if i >= mount_menu::SADDLE => self.mount_slot(i).clone(),
             i if i >= stations::INPUT => self.station_slot(i).clone(),
             500..=503 => self.armor[i - 500].clone(),
@@ -685,7 +690,13 @@ impl Game<'_> {
                 | BlockEntity::TestInstanceBlock(_),
             ) => 0,
             None => {
-                self.craft_size * self.craft_size + 1 + if self.craft_size == 2 { 5 } else { 0 }
+                self.craft_size * self.craft_size
+                    + 1
+                    + if self.craft_size == 2 {
+                        5 + self.inventory_extra_shown_count()
+                    } else {
+                        0
+                    }
             }
         };
         inventory + container
@@ -751,6 +762,8 @@ impl Game<'_> {
                 v.push(200);
                 if self.craft_size == 2 {
                     v.extend(500..505);
+                    // The slots the mods added, where their mods show them.
+                    v.extend(self.inventory_extra_shown());
                 }
             }
         }

@@ -114,6 +114,34 @@ pub trait ScreensClientHost {
     #[access(WorldOnly)]
     fn open_inventory(&mut self) -> bool;
     /// Side: client.
+    /// Shows the survival inventory's slot `key` a mod added (`Registrar::inventory_slot`) with
+    /// the top left of its 16 x 16 box at `at`, from the inventory panel's top left corner
+    /// (`ScreenView::rect` of the inventory), or hides it (None): a hidden slot is neither drawn,
+    /// hovered nor clicked. `panel`, `[x, y, width, height]` from the same corner, is the mod's own
+    /// panel around its slots, which it draws itself: a click there is inside the window, so it
+    /// never throws the stack carried. Kept until set again: set it each frame the panel is drawn
+    /// (`screen_render_background`). False, and nothing kept, for a key no slot of this game has
+    /// (a server whose slots are not the client's) or non-finite numbers. Interior screen state, so
+    /// the shared host of the screen hooks may set it.
+    #[access(ClientSetup)]
+    fn set_inventory_slot_layout(
+        &self,
+        key: &str,
+        at: Option<[f32; 2]>,
+        panel: Option<[f32; 4]>,
+    ) -> bool;
+    /// Side: client.
+    /// Whether the open screen's vanilla recipe book (the survival inventory's, a crafting
+    /// table's, a furnace's) is open; None for a screen with none.
+    #[access(ClientSetup)]
+    fn recipe_book_open(&self) -> Option<bool>;
+    /// Side: client.
+    /// Opens or folds the open screen's vanilla recipe book as its button does: the menu moves
+    /// beside it and the setting is sent to the server. False for a screen with none, or a book
+    /// already so.
+    #[access(WorldOnly)]
+    fn set_recipe_book_open(&mut self, open: bool) -> bool;
+    /// Side: client.
     /// The sign the sign editor is on, its block position and side; None when
     /// no sign editor is open or outside a world.
     #[access(ClientSetup)]

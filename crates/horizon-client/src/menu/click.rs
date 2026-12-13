@@ -165,6 +165,10 @@ impl Menu {
         if in_range(slot_index) && self.slot_hidden(slot_index as usize) {
             return Ok(());
         }
+        // A slot a mod added to the inventory takes a click and a shift-click only (`extra`).
+        if in_range(slot_index) && self.extra_refuses(slot_index as usize, input) {
+            return Ok(());
+        }
         // A prepared result can depend on server time even when the grid has not moved.
         if self.craft_result_filtered()
             && env.tells_stack_hooks()
@@ -478,6 +482,7 @@ impl Menu {
         self.state.kind != Kind::Merchant
             && !self.slot_hidden(t)
             && self.state.slots[t].role != Role::CreativeDisplay
+            && self.state.slots[t].role != Role::Extra
             && (self.state.slots[t].container != RESULT
                 || matches!(self.state.kind, Kind::Loom | Kind::Grindstone | Kind::Anvil))
     }
@@ -576,9 +581,13 @@ impl Menu {
         Some((shown, left.max(0) as u32))
     }
 
-    /// `canDragTo`: ItemPickerMenu keeps drags off its display slots.
+    /// `canDragTo`: ItemPickerMenu keeps drags off its display slots, and no drag lands in a
+    /// slot a mod added to the inventory (`extra`).
     pub(super) fn can_drag_to(&self, s: usize) -> bool {
-        self.state.slots[s].role != Role::CreativeDisplay
+        !matches!(
+            self.state.slots[s].role,
+            Role::CreativeDisplay | Role::Extra
+        )
     }
 
     pub(super) fn pickup_all(&mut self, env: &Env, s: usize, button: i32) {

@@ -245,6 +245,29 @@ impl Game<'_> {
     fn book_filtering(&self, book: BookType) -> bool {
         self.level.recipe_book.filtering[book.index()]
     }
+    /// `recipe_book_open`: whether the open screen's vanilla book is open; None for a screen
+    /// with none (`active_book`).
+    pub(in crate::game) fn recipe_book_open(&self) -> Option<bool> {
+        Some(self.book_open(self.active_book()?))
+    }
+    /// `set_recipe_book_open`: the open screen's vanilla book opened or folded as its button
+    /// does (`recipe_book_click`), the setting sent to the server. False with no book, or one
+    /// already so.
+    pub(in crate::game) fn set_recipe_book_open(&mut self, open: bool) -> bool {
+        let Some(book) = self.active_book() else {
+            return false;
+        };
+        if self.book_open(book) == open {
+            return false;
+        }
+        self.level.recipe_book.open[book.index()] = open;
+        self.build_screen();
+        self.send_book_settings(book);
+        if !open {
+            self.recipe_ui.overlay = None;
+        }
+        true
+    }
     /// How far the open book pushes the menu to the right
     /// (`RecipeBookComponent.updateScreenPosition`).
     pub(super) fn recipe_book_shift(&self, width: f32) -> f32 {

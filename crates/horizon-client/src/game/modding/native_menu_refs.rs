@@ -261,12 +261,10 @@ impl Game<'_> {
             );
         }
         let guest = self.native_menu_guest(menu)?;
-        Some(
-            guest
-                .menu
-                .as_ref()
-                .map_or(46, horizon_client::lan::menu::Menu::slot_count),
-        )
+        Some(guest.menu.as_ref().map_or(
+            guest.menu_slot_count(),
+            horizon_client::lan::menu::Menu::slot_count,
+        ))
     }
 
     /// The storage menu slot `slot` shows (`Slot.container` and `getContainerSlot`): the
@@ -283,7 +281,8 @@ impl Game<'_> {
                 9..=35 => Some(MenuSlotBacking::Player(slot)),
                 36..=44 => Some(MenuSlotBacking::Player(slot - 36)),
                 45 => Some(MenuSlotBacking::Player(40)),
-                _ => None,
+                // The slots the mods added: the storage each shows (`native_inventory_slots`).
+                _ => Self::inventory_slot_backing(guest, slot),
             };
         };
         // A block menu whose block entities no longer show its slots (a chest's, over a
@@ -342,6 +341,11 @@ impl Game<'_> {
             MenuSlotBacking::CraftResult => guest.craft_result.clone(),
             MenuSlotBacking::Ender(n) => guest.ender_items.get(n)?.clone(),
             MenuSlotBacking::Native(n) => guest.native_menu.get(n)?.clone(),
+            // A slot a mod added to the inventory menu: the guest's mirror of its storage.
+            MenuSlotBacking::Place(_) if guest.menu.is_none() => guest
+                .extra_slots
+                .get(slot.checked_sub(horizon_client::menu::extra::FIRST)?)?
+                .clone(),
             // The place's mirror, refreshed after each click and each tick.
             MenuSlotBacking::Place(_) => guest.native_menu.get(slot)?.clone(),
             _ => unreachable!("MenuSlotBacking: unhandled variant"),
@@ -408,6 +412,14 @@ impl Game<'_> {
             .as_ref()
             .map_or_else(Default::default, |m| m.equipment);
         let mut rules = Box::new(Menu::with_equipment(kind, equipment));
+        // The inventory menu with the slots the mods added, their stacks the guest's mirror.
+        if guest.menu.is_none() && !guest.extra_slots.is_empty() {
+            let count = guest.extra_slots.len();
+            rules = Box::new(Menu::inventory(horizon_client::menu::extra::rules(count)));
+            for (k, stack) in guest.extra_slots.iter().enumerate() {
+                rules.load_slot(horizon_client::menu::extra::FIRST + k, stack.clone());
+            }
+        }
         rules.set_registry_id(menu_id);
         if let Some(open) = guest.menu.as_ref() {
             let world = self.native_level_world(self.level(&guest.dimension)?)?;

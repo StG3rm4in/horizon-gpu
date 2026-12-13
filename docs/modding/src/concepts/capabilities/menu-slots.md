@@ -360,3 +360,60 @@ or outside a world. Creative returns the underlying inventory menu's 46 slots,
 never creative tab wrappers; read the screen type to distinguish them.
 The answer is stable for one open menu. Cache it: each read builds one Vec
 from the layout table and content declaration, with one allocation.
+
+## Slots a mod adds to the survival inventory
+
+A mod can add slots to the player's own inventory menu (window 0), after vanilla's 46: clothing
+under the armour, a quiver, an amulet (Curios' slots, seen in the inventory). Each is an
+`InventorySlot`, registered once at startup with an `InventorySlotSource` that names, for each
+player, the storage the slot shows. In this version that is a `MenuSlotPlace::ModItem`: slot
+`slot` of the `ITEM_ITEMS` handler of the stack at the mod place `ItemPlace::Mod { provider, key }`,
+as a backed mod menu's slot (above).
+
+```rust,ignore
+// In Hooks::register: four clothing slots, 46 to 49, each kept in the player's wardrobe.
+for (index, part) in ["head", "chest", "legs", "feet"].into_iter().enumerate() {
+    let tag = format!("mymod:clothing/{part}");
+    let slot = mod_api::InventorySlot::new(tag.clone()).with_tag(tag);
+    registrar.inventory_slot(slot, move |player: u128| {
+        Some(mod_api::MenuSlotPlace::ModItem { provider: "mymod:wardrobe", key: key_of(player), slot: index })
+    })?;
+}
+```
+
+- **Indices.** The slots are 46 and on, in registration order (the mods in their dispatch order).
+  Vanilla's 46 indices never move. `MenuRef::slot_count`, `slot`, `slot_backing`
+  (`MenuSlotBacking::Place`) and `ItemPlace::MenuSlot` reach them on the server; `slot_count` and
+  `slot` on the client. `MenuRef::click` does not reach them in this version.
+- **Contract.** A server and its Horizon client agree on the list in configuration
+  (`horizon:inventory_slots`: each slot's key, tag, size and shift-click choice, in order). Both use
+  the slots only when the lists are the same; with any difference, a vanilla client or an older
+  Horizon, both keep vanilla's 46 (`ContainerSetContent` of 46 items, no new payload). A server whose
+  mods add no slot sends nothing.
+- **Rules.** A slot takes the items of its tag (as each side's tags have it, all items without a
+  tag), up to `max_stack`. The client predicts with these rules; on the server the storage's own
+  handler has the last word (`is_valid`, `insert`), so a refusal the tag can't see (a body that can't
+  wear the piece) is the server's correction.
+- **Clicks.** A click and a shift-click only. A shift-click on a stack of the inventory or the hotbar
+  tries the first empty slot that takes it and has `quick_move`, then vanilla's places; a full slot is
+  never replaced. A shift-click on a slot sends its stack to the inventory and the hotbar. Number keys,
+  drags, double clicks, throws and creative copies do nothing on the slots.
+- **Atomicity.** The server reads the slots from their storage before each click on the inventory
+  menu, runs the click on the menu engine with the inventory and the cursor, then writes what changed
+  in the slots through the storage in one transaction. When the storage refuses, the whole click is
+  undone and the client is sent the inventory menu again (`ContainerSetContent`).
+- **Freshness.** The server reads each player's slots once a second, and at once when its mod calls
+  `player.refresh_inventory_slots(host)` after a change of its own (a piece given back, a death's
+  drops); what changed goes out with the inventory menu's sync (`ContainerSetSlot`).
+- **Screen.** The game draws, hovers and clicks a slot where the client mod shows it:
+  `host.set_inventory_slot_layout(key, Some([x, y]), panel)` from the inventory panel's top left (the
+  survival inventory's `ScreenView::rect`), `None` to hide it. `panel` is the mod's own panel around
+  its slots, which it draws in `screen_render_background`: a click there never throws the stack
+  carried. Set it each frame the panel is drawn, and declare the panel in `screen_exclusion_areas`.
+  `host.recipe_book_open()` and `host.set_recipe_book_open(open)` let a panel on the left take turns
+  with the recipe book. The creative inventory does not show the slots.
+- **Single player and a LAN host's own player.** The window's own world reads the slots each tick its
+  survival inventory is open and writes a click's changes the same way, in one transaction or not at
+  all.
+
+Wasm mods cannot register inventory slots in this version.

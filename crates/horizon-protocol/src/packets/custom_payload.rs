@@ -92,6 +92,8 @@ fn uses_registered_payload_codec(channel: &str, play: bool, clientbound: bool) -
         crate::custom_book::CHANNEL => play || clientbound,
         // Configuration both ways (the capability), play clientbound only.
         crate::viewed_levels::CHANNEL => !play || clientbound,
+        // Configuration both ways (the slots' contract), never in play.
+        crate::inventory_slots::CHANNEL => !play,
         _ => false,
     }
 }
@@ -247,6 +249,7 @@ mod tests {
             ("horizon:recipe_transfer", [false, false, true, true]),
             ("horizon:recipe_book_settings", [false, true, true, true]),
             ("horizon:levels", [true, true, false, true]),
+            ("horizon:inventory_slots", [true, true, false, false]),
         ] {
             for ((play, clientbound), registered) in
                 [(false, false), (false, true), (true, false), (true, true)]

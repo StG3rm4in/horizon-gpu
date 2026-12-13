@@ -306,6 +306,9 @@ pub struct PlayerSender {
     /// The `horizon:menu_extra` payload layout the client reads: its revision answer,
     /// 0 for one that did not answer (the legacy layout, a menu of a block only).
     pub menu_extra_rev: u8,
+    /// How many slots the mods added to the inventory menu the client agreed on in
+    /// configuration (`crate::menu::extra`): 0 keeps vanilla's 46.
+    pub inventory_slots: u16,
     /// The play packets sent and received, by id, while a mod counts them; shared with the
     /// connection's network thread, which counts what it receives.
     pub packet_counts: Arc<super::packet_counts::PacketCounts>,
@@ -384,6 +387,7 @@ impl PlayerSender {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            inventory_slots: 0,
             packet_counts: Arc::default(),
             connect: None,
         }
@@ -424,6 +428,7 @@ impl PlayerSender {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            inventory_slots: 0,
             packet_counts: Arc::default(),
             connect: None,
         };
@@ -443,6 +448,7 @@ impl PlayerSender {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            inventory_slots: 0,
             packet_counts: Arc::default(),
             connect: None,
         }
@@ -1669,6 +1675,7 @@ fn login_and_configure(
         )?;
         c.ask_viewed_levels().map_err(e)?;
         c.ask_menu_extra_rev().map_err(e)?;
+        c.ask_inventory_slots().map_err(e)?;
     }
     // And how far it samples far terrain for it (crate::lod_net).
     if brand == "horizon" && shared.config.lod_distance > 0 {
@@ -2267,6 +2274,7 @@ fn play(
         announced: parts.channels.announced.clone().unwrap_or_default(),
         viewed_levels: parts.channels.viewed_levels.answer(),
         menu_extra_rev: parts.channels.menu_extra_rev.revision(),
+        inventory_slots: parts.channels.inventory_slots.agreed(),
         packet_counts: packet_counts.clone(),
         connect: typed,
     };
@@ -4353,6 +4361,7 @@ mod outgoing_budget_tests {
             announced: Arc::default(),
             viewed_levels: Default::default(),
             menu_extra_rev: 0,
+            inventory_slots: 0,
             packet_counts: Arc::default(),
             connect: None,
         }

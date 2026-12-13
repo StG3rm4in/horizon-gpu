@@ -98,11 +98,14 @@ impl Game<'_> {
         menu: &str,
         slot: i32,
     ) -> Option<usize> {
-        Self::inventory_screen_slot(menu, slot).or_else(|| {
-            let start = horizon_client::containers::mod_menu_type(menu)?.slots + 36;
-            let offset = usize::try_from(slot).ok()?.checked_sub(start)?;
-            self.native_equipment_screen_slots().nth(offset)
-        })
+        Self::inventory_screen_slot(menu, slot)
+            .or_else(|| {
+                let start = horizon_client::containers::mod_menu_type(menu)?.slots + 36;
+                let offset = usize::try_from(slot).ok()?.checked_sub(start)?;
+                self.native_equipment_screen_slots().nth(offset)
+            })
+            // The slots the mods added to the inventory menu, 46 on (`native_inventory_slots`).
+            .or_else(|| self.inventory_extra_screen_slot(menu, slot))
     }
 
     /// Map a game slot back to the open menu's wire index.
@@ -111,12 +114,14 @@ impl Game<'_> {
         menu: &str,
         slot: usize,
     ) -> Option<usize> {
-        Self::menu_slot_index(menu, slot).or_else(|| {
-            let start = horizon_client::containers::mod_menu_type(menu)?.slots + 36;
-            self.native_equipment_screen_slots()
-                .position(|id| id == slot)
-                .map(|offset| start + offset)
-        })
+        Self::menu_slot_index(menu, slot)
+            .or_else(|| {
+                let start = horizon_client::containers::mod_menu_type(menu)?.slots + 36;
+                self.native_equipment_screen_slots()
+                    .position(|id| id == slot)
+                    .map(|offset| start + offset)
+            })
+            .or_else(|| self.inventory_extra_slot_index(menu, slot))
     }
 
     /// Find a game slot in the menu's complete, contiguous slot mapping.
