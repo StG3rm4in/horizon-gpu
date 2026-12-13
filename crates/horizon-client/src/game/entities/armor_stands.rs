@@ -543,6 +543,12 @@ impl Game<'_> {
             &mut self.gui.atlas,
             &mut self.map_patches,
         );
+        self.model_part_trims.get_mut().prepare(
+            &assets.trims,
+            &assets.root,
+            &self.gui.atlas,
+            &mut self.map_patches,
+        );
     }
     /// An armor stand is living too: its `minecraft:scale` attribute sizes its box and its
     /// model. False when `id` is no armor stand.
@@ -1852,11 +1858,20 @@ impl Game<'_> {
         alpha: f64,
         out: &mut Vec<Vertex>,
     ) {
+        self.armor_stand_geometry_with_skin(camera, alpha, self.skinning(), out);
+    }
+
+    pub(in crate::game) fn armor_stand_geometry_with_skin(
+        &self,
+        camera: glam::DVec3,
+        alpha: f64,
+        skinning: bool,
+        out: &mut Vec<Vertex>,
+    ) {
         if self.armor_stands.is_empty() {
             return;
         }
-        // The stands' models posed on the GPU path (`mobs::skin`), when it runs this frame.
-        let skinning = self.skinning();
+        let layers = self.stand_mod_layers();
         for a in self
             .armor_stands
             .iter()
@@ -1904,12 +1919,11 @@ impl Game<'_> {
             } else {
                 0.0
             };
+            let yaw = a.render_yaw(alpha as f32);
             // LivingEntityRenderer.submit scales by `state.scale` before setupRotations.
             let base = glam::Mat4::from_translation(p.as_vec3())
                 * glam::Mat4::from_scale(glam::Vec3::splat(a.scale))
-                * glam::Mat4::from_rotation_y(
-                    (180.0 - a.render_yaw(alpha as f32) + wobble).to_radians(),
-                )
+                * glam::Mat4::from_rotation_y((180.0 - yaw + wobble).to_radians())
                 * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0))
                 * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0));
             // `EntityRenderer.getPackedLightCoords`: the block
@@ -1919,17 +1933,72 @@ impl Game<'_> {
             let probe = a.light_probe(alpha, |x, y, z| self.world.light(x, y, z));
             let light = self.world.light(probe[0], probe[1], probe[2]);
             let packed = a.render_light(light);
+            let mut parts = None;
             let skinned = if skinning {
                 let mut models = self.skin_models.borrow_mut();
                 let mut frame = self.skin_frame.borrow_mut();
                 let mark = frame.mark();
                 let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
-                self.armor_stand_vertices(a, base, packed, Some(&mut skin), out);
+                self.armor_stand_vertices(
+                    a,
+                    base,
+                    packed,
+                    Some(&mut skin),
+                    layers.as_ref().map(|_| &mut parts),
+                    out,
+                );
                 Some((mark, skin.bounds))
             } else {
-                self.armor_stand_vertices(a, base, packed, None, out);
+                self.armor_stand_vertices(
+                    a,
+                    base,
+                    packed,
+                    None,
+                    layers.as_ref().map(|_| &mut parts),
+                    out,
+                );
                 None
             };
+            if let Some(layers) = &layers {
+                let partial = alpha as f32;
+                let body_rot = yaw - wobble;
+                let living = mod_api::__private::built::LivingRenderState {
+                    body_rot,
+                    y_rot: a.pose[0][1],
+                    x_rot: a.pose[0][0],
+                    death_time: 0.0,
+                    walk_animation_pos: 0.0,
+                    walk_animation_speed: 0.0,
+                    scale: a.scale,
+                    age_scale: if a.small { 0.5 } else { 1.0 },
+                    is_upside_down: false,
+                    is_baby: a.small,
+                    is_in_water: false,
+                    has_red_overlay: false,
+                    pose: mod_api::Pose::Standing,
+                    bed_orientation: None,
+                };
+                let entity = mod_api::__private::built::EntityRenderState {
+                    id: a.id,
+                    partial,
+                    age: partial,
+                    yaw,
+                    pitch: a.pose[0][0],
+                    living: Some(living.into()),
+                }
+                .into();
+                let source = super::host::draw::EquipmentSource::Stored(&a.equipment);
+                self.submit_entity_layers(
+                    &entity,
+                    layers,
+                    parts.as_ref(),
+                    Some(source),
+                    super::entity_culling::at(at),
+                    super::native_mob_draw::mob_pose(p, body_rot),
+                    packed,
+                    out,
+                );
+            }
             if culling.rays_only() {
                 self.ray_only(out, entity_start);
             } else if !self.tracked_entity_glowing(a.id) {
@@ -1941,12 +2010,14 @@ impl Game<'_> {
     /// `setupRotations`): the body, the hand and head items, the armour and
     /// the wings, at packed light `packed`. With `skin`, the stand's own models
     /// (body and armour) are posed on the GPU; items and wings stay here.
+    #[allow(clippy::too_many_arguments)]
     fn armor_stand_vertices(
         &self,
         a: &ArmorStand,
         base: glam::Mat4,
         packed: u32,
         mut skin: Option<&mut horizon_client::mobs::skin::Skin>,
+        parts: Option<&mut Option<mod_api::PosedParts>>,
         out: &mut Vec<Vertex>,
     ) {
         use horizon_client::mobs::render::put;
@@ -1974,6 +2045,11 @@ impl Game<'_> {
         poses.reset(model);
         // ArmorStandModel.setupAnim: the stand's pose and part visibility.
         apply_pose(&mut poses, &a.pose);
+        if let Some(parts) = parts {
+            // The small model carries its own offsets and scales. Capture both
+            // arms before the wooden model's visibility zeros their scales.
+            *parts = horizon_client::mobs::render::posed_parts(&poses);
+        }
         // Item layers pose from the hidden arms too (`visible` only skips drawing).
         let need_items =
             a.equipment[0].is_some() || a.equipment[1].is_some() || a.equipment[5].is_some();
@@ -2179,7 +2255,7 @@ impl Game<'_> {
             * glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0))
             * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0));
         let mut verts = Vec::new();
-        self.armor_stand_vertices(&stand, base, 240 | 240 << 8, None, &mut verts);
+        self.armor_stand_vertices(&stand, base, 240 | 240 << 8, None, None, &mut verts);
         // ARMOR_STAND_ANGLE: rotationXYZ(0.43633232, 0, PI).
         let gui =
             glam::Mat4::from_translation(glam::Vec3::new((x0 + x1) / 2.0, (y0 + y1) / 2.0, 0.0))

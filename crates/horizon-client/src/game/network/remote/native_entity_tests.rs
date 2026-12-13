@@ -10,6 +10,121 @@ use horizon_protocol::item::{Component, Stack, component};
 use horizon_protocol::packets::play::{self, Clientbound as C};
 use mod_api::EquipmentSlot;
 
+// Use a real SetEquipment byte round trip with the standard outbound stack codec.
+fn check_tracked_equipment(game: &mut Game<'_>, add: impl Fn(i32, u128, &str, [f64; 3]) -> C) {
+    use horizon_client::{items::ItemStack, lan::guest::stack_to_network};
+    use horizon_protocol::{buf::Reader, registry::Ids};
+
+    const ITEM: &str = "tconstruct:plate_chestplate";
+    let registry = std::sync::Arc::make_mut(&mut game.remote.as_mut().unwrap().builtin);
+    let items = registry.registries.get_mut("minecraft:item").unwrap();
+    // Simulate the prepared content registry's appended mod item.
+    let mut names = items.names.clone();
+    if items.id(ITEM).is_none() {
+        names.push(ITEM.into());
+        *items = Ids::from_names(names);
+    }
+    let item_id = items.id(ITEM).unwrap();
+    let data = |color: i32| {
+        Tag::compound([
+            (
+                "tic_materials",
+                Tag::List(vec![Tag::String("tconstruct:iron".into())]),
+            ),
+            (
+                "tic_modifiers",
+                Tag::List(vec![Tag::compound([
+                    ("name", Tag::String("tconstruct:trim".into())),
+                    ("level", Tag::Int(1)),
+                ])]),
+            ),
+            (
+                "tic_persistent",
+                Tag::compound([
+                    ("tconstruct:dyed", Tag::Int(color)),
+                    (
+                        "tconstruct:trim_pattern",
+                        Tag::String("minecraft:coast".into()),
+                    ),
+                    (
+                        "tconstruct:trim_material",
+                        Tag::String("tconstruct:cobalt".into()),
+                    ),
+                ]),
+            ),
+            (
+                "tic_volatile_data",
+                Tag::compound([("tconstruct:shiny", Tag::Byte(1))]),
+            ),
+        ])
+    };
+    let send = |game: &mut Game<'_>, id, appearance: Option<Tag>| {
+        let source = appearance.map(|data| {
+            let mut item = ItemStack::new(ITEM, 1);
+            item.data_mut()
+                .set_other("minecraft:custom_data", Some(data));
+            item
+        });
+        let wire = stack_to_network(|_| item_id, |_, _| None, &source);
+        let body = C::SetEquipment(play::SetEquipment {
+            id,
+            slots: vec![(4, wire)],
+        })
+        .encode();
+        let mut reader = Reader::new(&body);
+        let id = reader.varint().unwrap();
+        game.handle_packet(C::decode(id, reader.rest()).unwrap())
+            .unwrap();
+    };
+    for (id, kind) in [
+        (61, "minecraft:player"),
+        (62, "minecraft:zombie"),
+        (63, "minecraft:armor_stand"),
+    ] {
+        let spawn = |uuid| add(id, uuid, kind, [2.5, 65.0, 2.5]);
+        game.handle_packet(spawn(id as u128)).unwrap();
+        let worn = |game: &Game<'_>| {
+            if kind == "minecraft:armor_stand" {
+                game.armor_stands
+                    .iter()
+                    .find(|a| a.id == id as u32)
+                    .unwrap()
+                    .equipment
+                    .get(4)
+                    .cloned()
+            } else {
+                game.mobs
+                    .iter()
+                    .find(|m| m.id == id as u32)
+                    .unwrap()
+                    .extra
+                    .equipment
+                    .get(4)
+                    .cloned()
+            }
+        };
+        for color in [0x123456, 0xabcdef] {
+            send(game, id, Some(data(color)));
+            let stack = worn(game).expect(kind);
+            assert_eq!(&*stack.item, ITEM, "{kind}");
+            assert_eq!(
+                stack.data().and_then(|d| d.other("minecraft:custom_data")),
+                Some(&data(color)),
+                "{kind}",
+            );
+        }
+        send(game, id, None);
+        assert!(worn(game).is_none(), "{kind}");
+        send(game, id, Some(data(0)));
+        game.handle_packet(C::RemoveEntities(play::RemoveEntities { ids: vec![id] }))
+            .unwrap();
+        game.handle_packet(spawn(1000 + id as u128)).unwrap();
+        assert!(worn(game).is_none(), "fresh body for {kind}");
+        send(game, id, Some(data(1)));
+        assert!(worn(game).is_some(), "pairing equipment for {kind}");
+    }
+}
+
 fn spawn(dimension: &str) -> play::SpawnInfo {
     play::SpawnInfo {
         dimension_type: 0,
@@ -169,6 +284,8 @@ fn a_client_reads_the_entities_and_menu_the_server_shows_it() {
         head.as_ref().map(|s| &*s.item),
         Some("minecraft:diamond_helmet")
     );
+    check_tracked_equipment(&mut game, add);
+
     // A client knows no saved data or tags, and changes nothing itself.
     assert_eq!(game.entity_nbt(stand), None);
     assert_eq!(game.entity_tags(stand), None);

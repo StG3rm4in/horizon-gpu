@@ -227,6 +227,7 @@ pub struct BlockEntityDraw {
     lights: (Vec3, Vec3),
     vertices: Vec<Vertex>,
     kept: bool,
+    dynamic_trim: bool,
     /// Where each turning part starts in `vertices` (`spin`), and where the
     /// parts standing still start again (`still`, none).
     spins: Vec<(usize, Option<Spin>)>,
@@ -374,6 +375,7 @@ impl BlockEntityDraw {
             lights,
             vertices,
             kept: false,
+            dynamic_trim: false,
             spins: Vec::new(),
             prepared: false,
             records: Vec::new(),
@@ -796,6 +798,7 @@ impl Game<'_> {
             lights: diffuse_lights(self.nether_lighting()),
             vertices: std::mem::take(out),
             kept: false,
+            dynamic_trim: false,
             spins: Vec::new(),
             prepared: prepared_route(
                 self.pack_ids.is_some(),
@@ -869,6 +872,7 @@ impl Game<'_> {
             draw.poses.push(Mat4::IDENTITY);
             draw.light = light;
             draw.kept = false;
+            draw.dynamic_trim = false;
             draw.spins.clear();
             draw.records.clear();
             draw.glint = false;
@@ -880,7 +884,7 @@ impl Game<'_> {
                 .drain(..)
                 .map(|(at, spin)| (at.saturating_sub(start), spin))
                 .collect();
-            if draw.kept {
+            if draw.kept && !draw.dynamic_trim {
                 kept.keep(
                     pos,
                     key,
@@ -1290,8 +1294,23 @@ impl Game<'_> {
         sprite: &str,
         tint: u32,
     ) -> bool {
-        let Some(rect) = self.gui.atlas.sprites.get(sprite).copied() else {
-            return false;
+        let (rect, tint) = if sprite.starts_with(mod_api::ARMOR_TRIM_SPRITE_PREFIX) {
+            // A pending sprite must retry, and a resident rect belongs to this frame's atlas.
+            draw.dynamic_trim = true;
+            let Some((rect, material)) = self
+                .model_part_trims
+                .borrow_mut()
+                .lookup(sprite, self.gui.atlas.revision)
+            else {
+                return false;
+            };
+            let channel = |shift: u32| ((tint >> shift) & 255) * ((material >> shift) & 255) / 255;
+            (rect, channel(16) << 16 | channel(8) << 8 | channel(0))
+        } else {
+            let Some(rect) = self.gui.atlas.sprites.get(sprite).copied() else {
+                return false;
+            };
+            (rect, tint)
         };
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
@@ -1532,6 +1551,7 @@ mod tests {
             lights: diffuse_lights(false),
             vertices: Vec::new(),
             kept: false,
+            dynamic_trim: false,
             spins: Vec::new(),
             prepared: false,
             records: Vec::new(),
@@ -2990,6 +3010,18 @@ mod tests {
                     game.drive_pack_reload();
                 }
                 assert_eq!(drawn(game), face, "the same layer after the reload");
+                let part = game.bake_layer("golem_mod:golem#main").unwrap();
+                let trim = mod_api::armor_trim_sprite(
+                    "minecraft:gold",
+                    "minecraft:coast",
+                    mod_api::ArmorTrimLayer::Humanoid,
+                );
+                let mut d = draw();
+                assert!(!game.native_draw_model_part(&mut d, &part, &trim, 0xFF_FFFF));
+                assert!(d.vertices.is_empty());
+                game.prepare_trims();
+                assert!(game.native_draw_model_part(&mut d, &part, &trim, 0xFF_FFFF));
+                assert_eq!(d.vertices.len(), 4);
             });
         });
     }

@@ -1,7 +1,7 @@
 //! The game's side of the `draw` area (`horizon-mod-api/src/host/draw.rs`).
 use crate::game::{
     Game,
-    api_values::TryIntoEngine,
+    api_values::{TryIntoApi, TryIntoEngine},
     native_scene::{SceneBlocks, SceneFrame},
 };
 use mod_api::{prelude::*, *};
@@ -194,12 +194,58 @@ impl DrawContext for GameDrawContext<'_, '_> {
             .native_widget_text_field(&mut *self.surface, field)
     }
 }
+/// The current entity layer's borrowed equipment and its lazily converted slots.
+pub(in crate::game) struct DrawEquipment<'a> {
+    source: EquipmentSource<'a>,
+    slots: [std::cell::OnceCell<Option<ItemStack>>; 8],
+}
+
+pub(in crate::game) enum EquipmentSource<'a> {
+    LocalPlayer,
+    Stored(&'a horizon_items::equipment::Equipment),
+}
+
+impl<'a> DrawEquipment<'a> {
+    pub(in crate::game) fn new(source: EquipmentSource<'a>) -> Self {
+        Self {
+            source,
+            slots: std::array::from_fn(|_| std::cell::OnceCell::new()),
+        }
+    }
+
+    fn stack(&self, game: &Game<'_>, slot: EquipmentSlot) -> Option<ItemStack> {
+        let index = slot as usize;
+        self.slots[index]
+            .get_or_init(|| {
+                let stack = match self.source {
+                    EquipmentSource::Stored(equipment) => equipment.get(index),
+                    EquipmentSource::LocalPlayer if game.player.is_some() => match slot {
+                        EquipmentSlot::MainHand => game.inventory.get(game.selected)?.as_ref(),
+                        EquipmentSlot::OffHand => game.offhand.as_ref(),
+                        EquipmentSlot::Body | EquipmentSlot::Saddle => game.equipment.get(index),
+                        _ => {
+                            let index = crate::game::native_living_refs::armor_index(slot)?;
+                            game.armor[index].as_ref()
+                        }
+                    },
+                    EquipmentSource::LocalPlayer => None,
+                }?;
+                if &*stack.item == "minecraft:air" {
+                    return None;
+                }
+                stack.try_into_api().ok()
+            })
+            .clone()
+    }
+}
+
 /// [`BlockEntityDrawContext`] on the game's `crate::game::native_block_entity_draw::BlockEntityDraw`.
 pub(crate) struct GameBlockEntityDrawContext<'a, 'g> {
     pub(crate) game: &'a Game<'g>,
     pub(crate) surface: &'a mut crate::game::native_block_entity_draw::BlockEntityDraw,
     /// The mob borrowed for a registered living renderer's submit.
     pub(crate) mob: Option<&'a horizon_client::mobs::Mob>,
+    pub(in crate::game) equipment: Option<&'a DrawEquipment<'a>>,
 }
 impl<'a, 'g> GameBlockEntityDrawContext<'a, 'g> {
     pub(crate) fn new(
@@ -210,6 +256,7 @@ impl<'a, 'g> GameBlockEntityDrawContext<'a, 'g> {
             game,
             surface,
             mob: None,
+            equipment: None,
         }
     }
 }
@@ -287,6 +334,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         };
         self.game
             .native_draw_item(&mut *self.surface, &stack, display, owner_yaw, seed)
+    }
+    fn equipment_stack(&self, slot: EquipmentSlot) -> Option<ItemStack> {
+        self.equipment?.stack(self.game, slot)
     }
     fn equipment(&mut self, slot: EquipmentSlot, display: ItemDisplayContext) -> bool {
         let Some(mob) = self.mob else {

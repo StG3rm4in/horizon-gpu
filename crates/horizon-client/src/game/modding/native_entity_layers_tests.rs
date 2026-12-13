@@ -148,10 +148,7 @@ fn a_target_that_is_no_living_entity_type_is_refused_by_name() {
         add("minecraft:player"),
         Err("the entity layer for minecraft:player is refused: a player takes layers through its model (wide or slim)".into())
     );
-    assert_eq!(
-        add("minecraft:armor_stand"),
-        Err("the entity layer for minecraft:armor_stand is refused: it draws through a route of its own, which does not run layers yet".into())
-    );
+    assert_eq!(add("minecraft:armor_stand"), Ok(()));
     assert_eq!(
         add("minecraft:ender_dragon"),
         Err("the entity layer for minecraft:ender_dragon is refused: it draws through a route of its own, which does not run layers yet".into())
@@ -164,6 +161,74 @@ fn a_target_that_is_no_living_entity_type_is_refused_by_name() {
     );
 }
 
+struct StandProbe(Arc<Raised>);
+
+impl EntityRenderLayer for StandProbe {
+    fn submit(
+        &self,
+        entity: &EntityRenderState,
+        parts: Option<&PosedParts>,
+        draw: &mut dyn BlockEntityDrawContext,
+    ) -> Result<(), String> {
+        use mod_api::{EquipmentSlot, HumanoidPart};
+        let living = entity.living.unwrap();
+        assert!(living.is_baby);
+        assert_eq!(living.scale, 1.25);
+        let arm = parts.unwrap().get(HumanoidPart::RightArm).unwrap().pose;
+        assert!((arm.x_rot - 30.0_f32.to_radians()).abs() < 1e-6);
+        assert!(arm.x_scale > 0.0 && arm.x_scale < 1.0);
+        for slot in [EquipmentSlot::Chest, EquipmentSlot::Feet] {
+            assert_eq!(draw.equipment_stack(slot).unwrap().count(), 1);
+        }
+        assert!(draw.equipment_stack(EquipmentSlot::Legs).is_none());
+        self.0.submit(entity, parts, draw)
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_small_stands_world_layers_follow_equipment_and_culling() {
+    in_scene(
+        "a_small_stands_world_layers_follow_equipment_and_culling",
+        |game, scene| {
+            use horizon_client::{entities::ArmorStand, items::ItemStack};
+            use horizon_core::geometry::Vec3;
+            let mut stand = ArmorStand::new(91, Vec3::new(FEET[0], FEET[1], FEET[2]), 37.0);
+            stand.small = true;
+            stand.scale = 1.25;
+            stand.show_arms = false;
+            stand.pose[3][0] = 30.0;
+            stand.equipment[4] = Some(ItemStack::new("minecraft:iron_chestplate", 1));
+            stand.equipment[2] = Some(ItemStack::new("minecraft:iron_boots", 1));
+            game.armor_stands.push(stand);
+            for skinning in [false, true] {
+                for invisible in [false, true] {
+                    game.armor_stands[0].invisible = invisible;
+                    game.skin_frame.get_mut().clear_draws();
+                    game.clear_entity_marks();
+                    let mut out = Vec::new();
+                    game.armor_stand_geometry_with_skin(CAMERA, 1.0, skinning, &mut out);
+                    assert!(out.len() >= 4);
+                    assert_eq!(quads(&out[out.len() - 4..]), [600.0]);
+                }
+            }
+            assert_eq!(scene.stand.calls(), 4);
+            let mut out = Vec::new();
+            game.armor_stand_geometry_with_skin(
+                CAMERA + glam::DVec3::X * 1000.0,
+                1.0,
+                false,
+                &mut out,
+            );
+            assert!(out.is_empty());
+            assert_eq!(scene.stand.calls(), 4);
+            super::model_baking_completed_tests::reload(game);
+            game.armor_stand_geometry_with_skin(CAMERA, 1.0, false, &mut out);
+            assert_eq!(scene.stand.calls(), 5);
+        },
+    );
+}
+
 /// The layers the scene's mods add on every load: the first mod `zombie` 100 blocks up, `wide`
 /// 300 up, `slim` 400 up and `pig` (refusing its first call) 500 up; the second mod `second`, on
 /// the zombie too, 200 up.
@@ -173,6 +238,7 @@ struct Scene {
     wide: Arc<Raised>,
     slim: Arc<Raised>,
     pig: Arc<Raised>,
+    stand: Arc<Raised>,
 }
 
 /// The camera, south of the entity and looking at it.
@@ -242,9 +308,10 @@ fn in_scene(test: &str, check: impl FnOnce(&mut Game<'_>, &Scene)) {
         wide: Raised::new(300.0),
         slim: Raised::new(400.0),
         pig: Raised::refusing(500.0, 1),
+        stand: Raised::new(600.0),
     };
     /// A mod adding `layers` on every load.
-    struct Layers(Vec<(LayerTarget, Arc<Raised>)>);
+    struct Layers(Vec<(LayerTarget, Arc<dyn EntityRenderLayer>)>);
     #[mod_api::__subscriptions]
     impl Hooks for Layers {
         fn register_entity_layers(
@@ -263,6 +330,10 @@ fn in_scene(test: &str, check: impl FnOnce(&mut Game<'_>, &Scene)) {
         (LayerTarget::Player(PlayerModel::Wide), scene.wide.clone()),
         (LayerTarget::Player(PlayerModel::Slim), scene.slim.clone()),
         (entity("minecraft:pig"), scene.pig.clone()),
+        (
+            entity("minecraft:armor_stand"),
+            Arc::new(StandProbe(scene.stand.clone())),
+        ),
     ]);
     let second = Layers(vec![(entity("minecraft:zombie"), scene.second.clone())]);
     let mods = vec![

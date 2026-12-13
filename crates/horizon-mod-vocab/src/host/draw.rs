@@ -392,6 +392,13 @@ pub trait BlockEntityDrawContext {
     fn equipment(&mut self, slot: EquipmentSlot, display: ItemDisplayContext) -> bool {
         false
     }
+    /// Returns an owned snapshot of the entity layer's current equipment slot.
+    /// The local player reads its inventory and worn slots. Tracked entities read
+    /// the stacks held by the client scene, including their component patches.
+    /// Empty slots and contexts without a tracked wearer return None.
+    fn equipment_stack(&self, slot: EquipmentSlot) -> Option<ItemStack> {
+        None
+    }
     /// What is drawn next turns by itself: `degrees_per_tick` degrees each tick of the
     /// animation clock (`animation_time`; a shaft at `rpm` turns `rpm * 0.3`), about `axis`
     /// through `pivot`, both in blocks from the block's corner whatever the pose,
@@ -475,7 +482,11 @@ pub trait BlockEntityDrawContext {
     /// its front towards -z, its feet 24 texels down): in `render_living_pre`,
     /// `draw.scale([1.0, -1.0, -1.0])` then `draw.translate([0.0, -1.501,
     /// 0.0])` first, as `LivingEntityRenderer` does. False for an unknown
-    /// sprite. API @API:model_layers@.
+    /// sprite. [`armor_trim_sprite`] references prepare their pixels on the next
+    /// render frame and return false until ready. If a valid pattern's palette
+    /// cannot be applied, the material description's colour multiplies `tint`.
+    /// A block entity using one of these references is submitted again each frame.
+    /// API @API:model_layers@.
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_model_part")
     }

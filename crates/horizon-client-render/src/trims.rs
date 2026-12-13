@@ -12,6 +12,9 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::path::Path;
 
+mod model_parts;
+pub use model_parts::ModelPartTrims;
+
 /// Runtime trim slots and the completed ordered requests for their current atlas.
 /// A frame with more requests than slots keeps the same final residents as the
 /// sequential LRU pass, without decoding and evicting them again every frame.
@@ -168,6 +171,7 @@ impl TrimOverride {
 pub struct TrimRegistry {
     patterns: HashMap<String, String>,
     materials: HashMap<String, String>,
+    material_colors: HashMap<String, u32>,
 }
 impl TrimRegistry {
     /// Every `data/<namespace>/trim_pattern` and `trim_material` entry.
@@ -195,7 +199,13 @@ impl TrimRegistry {
                     continue;
                 };
                 if let Some(value) = value.get(key).and_then(Value::as_str) {
-                    map.insert(format!("{namespace}:{name}"), qualified(value));
+                    let id = format!("{namespace}:{name}");
+                    map.insert(id.clone(), qualified(value));
+                    if folder == "trim_material"
+                        && let Some(color) = document_color(&file, root)
+                    {
+                        out.material_colors.insert(id, color);
+                    }
                 }
             }
         }
@@ -211,7 +221,20 @@ impl TrimRegistry {
         Self {
             patterns: map(patterns),
             materials: map(materials),
+            material_colors: HashMap::new(),
         }
+    }
+}
+
+fn document_color(file: &str, root: &ResourceSource) -> Option<u32> {
+    let doc: Value = serde_json::from_slice(&root.read(file).ok()?).ok()?;
+    let color = doc.get("description")?.get("color")?.as_str()?;
+    if let Some(hex) = color.strip_prefix('#') {
+        (hex.len() == 6)
+            .then(|| u32::from_str_radix(hex, 16).ok())
+            .flatten()
+    } else {
+        crate::text::named_color(color)
     }
 }
 
@@ -263,10 +286,14 @@ impl TrimTexture {
     /// unchanged when a palette is missing or the sizes differ). None when
     /// the texture itself is missing.
     pub fn generate(&self, root: &ResourceSource) -> Option<Image> {
+        self.generate_with_palette(root).map(|(image, _)| image)
+    }
+
+    fn generate_with_palette(&self, root: &ResourceSource) -> Option<(Image, bool)> {
         let path = asset_path("textures", &self.texture, ".png");
         let (w, h, pixels) = crate::hud::decode_bytes(&root.read(&path).ok()?).ok()?;
         let Some(palette) = &self.palette else {
-            return Some((w, h, pixels));
+            return Some(((w, h, pixels), false));
         };
         let base = root
             .read(&format!("{path}.mcmeta"))
@@ -285,10 +312,10 @@ impl TrimTexture {
                 .map(|(_, _, p)| argb(&p))
         };
         let mut mapped = argb(&pixels);
-        if let (Some(key), Some(target)) = (base.as_deref().and_then(load), load(palette)) {
-            // Different sizes: PaletteMapping.NONE, the texture as it is.
-            let _ = apply_palette(&mut mapped, &key, &target);
-        }
+        let swapped = match (base.as_deref().and_then(load), load(palette)) {
+            (Some(key), Some(target)) => apply_palette(&mut mapped, &key, &target).is_some(),
+            _ => false,
+        };
         let out = mapped
             .iter()
             .flat_map(|p| {
@@ -296,7 +323,7 @@ impl TrimTexture {
                 [r, g, b, a]
             })
             .collect();
-        Some((w, h, out))
+        Some(((w, h, out), swapped))
     }
 }
 

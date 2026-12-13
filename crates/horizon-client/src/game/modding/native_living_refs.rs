@@ -20,7 +20,7 @@ use mod_api::{
 };
 
 /// A player's armour slots (`armor`, head first) by equipment slot.
-fn armor_index(slot: EquipmentSlot) -> Option<usize> {
+pub(in crate::game) fn armor_index(slot: EquipmentSlot) -> Option<usize> {
     match slot {
         EquipmentSlot::Head => Some(0),
         EquipmentSlot::Chest => Some(1),
@@ -3151,4 +3151,3 @@ mod set_tamed_tests {
         });
     }
 }
-

@@ -81,8 +81,31 @@ pub trait EntityLayers {
     /// before, whichever mod added them. A target that can't take layers is refused: not an entity
     /// type, a type whose renderer isn't a living one, `minecraft:player` (whose layers go to a
     /// player model), and a living type that draws through a route of its own that doesn't run
-    /// layers yet (the armour stand, the ender dragon). The `Err` names it, and the game logs it
-    /// too.
+    /// layers yet (the ender dragon). The `Err` names it, and the game logs it too.
+    /// `minecraft:armor_stand` runs its layers in the world after vanilla equipment.
     fn add(&mut self, target: LayerTarget, layer: Arc<dyn EntityRenderLayer>)
     -> Result<(), String>;
+}
+
+/// The pattern texture layout requested by [`armor_trim_sprite`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// exhaustive: a closed set the game matches without a wildcard
+pub enum ArmorTrimLayer {
+    /// Helmet, chestplate and boots.
+    Humanoid,
+    /// Leggings.
+    Leggings,
+}
+
+/// The reserved prefix for requests created by [`armor_trim_sprite`].
+pub const ARMOR_TRIM_SPRITE_PREFIX: &str = "horizon:armor_trim/";
+
+/// Builds a runtime trim sprite reference for [`BlockEntityDrawContext::model_part`].
+/// `material` and `pattern` are namespaced trim registry IDs.
+pub fn armor_trim_sprite(material: &str, pattern: &str, layer: ArmorTrimLayer) -> String {
+    let layer = match layer {
+        ArmorTrimLayer::Humanoid => "humanoid",
+        ArmorTrimLayer::Leggings => "humanoid_leggings",
+    };
+    format!("{ARMOR_TRIM_SPRITE_PREFIX}{layer}#{material}#{pattern}")
 }

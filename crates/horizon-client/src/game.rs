@@ -1601,6 +1601,7 @@ struct Game<'a> {
     skin_3d: RefCell<skin_models::SkinModels>,
     /// Runtime trim slots and the last completed preparation for this atlas.
     trim_slots: horizon_client::trims::TrimSlots,
+    model_part_trims: RefCell<horizon_client::trims::ModelPartTrims>,
     cart_models: minecarts::CartModels,
     /// The boat the player rides.
     riding: Option<u32>,
@@ -11238,6 +11239,7 @@ impl<'a> Game<'a> {
             cosmetics: Default::default(),
             skin_3d: Default::default(),
             trim_slots: Default::default(),
+            model_part_trims: Default::default(),
             cart_models: prepared.cart_models,
             riding: None,
             started_riding: Vec::new(),

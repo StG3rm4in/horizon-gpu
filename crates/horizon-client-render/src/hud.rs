@@ -172,6 +172,8 @@ pub const PACK_ICON_SIZE: u32 = 128;
 /// Atlas slots for armour trim textures made at run time (`trims`), each the
 /// size of the largest trim texture.
 pub const TRIM_SLOTS: usize = 32;
+/// Separate runtime armour trim slots for model-part requests.
+pub const MOD_TRIM_SLOTS: usize = 16;
 pub fn decode(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     decode_bytes(&horizon_core::prepared_files::read(path)?)
 }
@@ -1056,6 +1058,11 @@ impl HudAtlas {
         }
         for i in 0..TRIM_SLOTS {
             images.push((format!("horizon/trim{i}"), trim.0, trim.1, Vec::new()));
+        }
+        if mod_image {
+            for i in 0..MOD_TRIM_SLOTS {
+                images.push((format!("horizon/mod_trim{i}"), trim.0, trim.1, Vec::new()));
+            }
         }
         for i in 0..WORLD_ICON_SLOTS {
             images.push((format!("horizon/world-icon{i}"), 64, 64, Vec::new()));

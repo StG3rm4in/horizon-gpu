@@ -38,8 +38,17 @@ The pose stack starts in the entity's frame: at its feet, turned with its body, 
 `entity.pitch` the head's; `parts` has a humanoid model's parts as vanilla posed them this frame, to
 attach to an arm or the head (None for a model that isn't humanoid). `draw` also has the partial tick,
 the game time and the entity's light. Every entity of a target shares the one layer, so keep
-per-entity values out of it. A layer has no `Host`; one that needs the world reads it in a hook and
-keeps what it read.
+per-entity values out of it. `draw.equipment_stack(EquipmentSlot::Chest)` reads the rendered
+wearer's current chest stack with its component patch. It returns an owned snapshot or `None`
+for an empty slot or a context without tracked equipment.
+
+`armor_trim_sprite("minecraft:gold", "minecraft:coast", ArmorTrimLayer::Humanoid)` gives
+`model_part` a runtime trim sprite. Use `ArmorTrimLayer::Leggings` on leggings. The client
+resolves the registry IDs against the pack and prepares new sprites on the next render frame.
+A missing pattern draws nothing. When the palette is unavailable, the pattern draws in the
+material description's colour. Pattern files go under `assets/<namespace>/textures/trims/entity/`
+in `humanoid` or `humanoid_leggings`. Their `.png.mcmeta` names `palette.base_palette`.
+Material palettes go under `assets/<namespace>/textures/palettes/`.
 
 ## 2. Add it
 
@@ -74,8 +83,8 @@ carry over, so add them each time. The event also tells what renderers this load
 - A layer attaches only to a living renderer, a mod's own included. `add` refuses a target that is no
   entity type, a type whose renderer isn't a living one (a boat, a display, a projectile),
   `minecraft:player`, whose layers go to a player model, and a living type that draws through a route
-  of its own which doesn't run layers yet (the armour stand, the ender dragon): the `Err` names the
-  target, and the game logs it too.
+  of its own which doesn't run layers yet (the ender dragon). The `Err` names the target and the
+  game logs it too.
 - Several mods may add to one target: the layers draw in the order they were added, after the
   entity's model and its vanilla layers. On a type a mod registered a renderer for
   ([entity renderers](entity-renderers.md)), they draw after that renderer, which replaces the model
@@ -97,8 +106,11 @@ no lookup by name and no scan over the mods; with no layer at all, it checks one
 builds nothing. A humanoid model's posed parts are kept from its draw only for a type or player model
 that has a layer (or while a mod listens to the render hook pair), so a layer on one type costs the
 other mobs nothing. The layers draw on the mobs (vanilla's and the content mods' living types) and on the players,
-this window's own in third person included. The armour stand and the ender dragon have draws of their
-own that don't run layers, so `add` refuses them.
+this window's own in third person included. `minecraft:armor_stand` runs layers after its vanilla
+equipment in the world. The stand's pitched parts come from the posed normal or small model,
+including arms whose wooden geometry is hidden. Its layer origin follows the stand's interpolated
+position, yaw and hit wobble. Use `living.scale` for the whole-model scale and the returned part
+poses for the small model's proportions. The smithing and station previews use separate routes.
 
 `render_living_post` and `render_player_post` are a different moment: they are asked for every mob
 and player in view each frame, after their layers (NeoForge's `RenderLivingEvent.Post` and

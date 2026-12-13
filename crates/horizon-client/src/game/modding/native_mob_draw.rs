@@ -181,7 +181,7 @@ pub(super) fn entity_render_state(m: &Mob, id: u32, partial: f32) -> EntityRende
 /// The pose a mod's mob model starts from: at the feet, `at` (relative to the
 /// camera), turned with the body so +z is the way it faces, +x its left and +y
 /// up, in blocks.
-pub(super) fn mob_pose(at: DVec3, body_yaw: f32) -> Mat4 {
+pub(in crate::game) fn mob_pose(at: DVec3, body_yaw: f32) -> Mat4 {
     Mat4::from_translation(at.as_vec3()) * Mat4::from_rotation_y((-body_yaw).to_radians())
 }
 
@@ -325,7 +325,9 @@ impl Game<'_> {
             let local = who.as_ref().is_some_and(|who| who.local);
             let id = render_id(mob.id, local, self.own_entity_id());
             let parts = parts.as_ref();
-            self.registered_layer_geometry(mob, id, &layers, parts, partial, camera, light, out);
+            self.registered_layer_geometry(
+                mob, id, local, &layers, parts, partial, camera, light, out,
+            );
         }
     }
     /// The mods' post hooks for `mob`, whose pre hooks weren't canceled: `render_living_post`,

@@ -153,6 +153,7 @@ impl LivingEntityDrawContext for NativeLivingDraw<'_, '_> {
             game: self.game,
             surface: self.surface,
             mob: Some(self.mob),
+            equipment: None,
         })
     }
 

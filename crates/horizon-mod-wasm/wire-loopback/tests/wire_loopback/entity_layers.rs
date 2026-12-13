@@ -16,7 +16,10 @@ impl EntityRenderLayer for Lit {
         if parts.is_some() {
             draw.scale([2.0; 3]);
         }
-        draw.set_light(self.0 + entity.id);
+        assert!(draw.equipment_stack(mod_api::EquipmentSlot::Head).is_none());
+        let chest = draw.equipment_stack(mod_api::EquipmentSlot::Chest).unwrap();
+        assert_eq!(chest.damage(), 3);
+        draw.set_light(self.0 + entity.id + chest.count());
         Ok(())
     }
 }
@@ -100,6 +103,14 @@ struct Draw {
     light: u32,
 }
 impl BlockEntityDrawContext for Draw {
+    fn equipment_stack(&self, slot: mod_api::EquipmentSlot) -> Option<mod_api::ItemStack> {
+        if slot != mod_api::EquipmentSlot::Chest {
+            return None;
+        }
+        let mut stack = mod_api::ItemStack::new(REGISTERED_ITEM.get().unwrap(), 5).unwrap();
+        stack.set_damage(3);
+        Some(stack)
+    }
     fn scale(&mut self, by: [f32; 3]) {
         self.scaled.push(by);
     }
@@ -109,6 +120,8 @@ impl BlockEntityDrawContext for Draw {
 }
 #[test]
 fn wire_loopback_entity_layers_register_and_draw_alike_for_native_and_guest_mods() {
+    mod_api::__private::initialize().unwrap();
+    install_counter();
     for guest in [false, true] {
         let hooks: Box<dyn Hooks> = if guest {
             Box::new(WasmMod {
@@ -155,21 +168,21 @@ fn wire_loopback_entity_layers_register_and_draw_alike_for_native_and_guest_mods
                         true,
                         Draw {
                             scaled: vec![[2.0; 3]],
-                            light: 107,
+                            light: 112,
                         },
                     ),
                     (
                         false,
                         Draw {
                             scaled: vec![],
-                            light: 207,
+                            light: 212,
                         },
                     ),
                     (
                         false,
                         Draw {
                             scaled: vec![],
-                            light: refused + 7,
+                            light: refused + 12,
                         },
                     ),
                 ]) {

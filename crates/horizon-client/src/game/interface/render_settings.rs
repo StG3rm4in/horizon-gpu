@@ -262,6 +262,7 @@ impl Game<'_> {
         self.skin_slots.forget();
         self.maps.slots.forget();
         self.trim_slots.forget();
+        *self.model_part_trims.get_mut() = Default::default();
         self.map_patches.clear();
         self.text_patches.get_mut().clear();
         self.kept_block_entities.get_mut().clear();

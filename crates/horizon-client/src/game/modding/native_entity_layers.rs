@@ -8,6 +8,7 @@
 use super::{
     Game,
     entity_type_rows::EntityTypeRows,
+    host::draw::{DrawEquipment, EquipmentSource, GameBlockEntityDrawContext},
     native_entity_renderers::Resolved,
     native_mob_draw::{entity_render_state, mob_pose},
 };
@@ -31,6 +32,7 @@ use std::{
 
 /// The player's entity type: its renderers are the player models', so its layers go to those.
 const PLAYER: &str = "minecraft:player";
+const ARMOR_STAND: &str = "minecraft:armor_stand";
 
 /// One target's layers, in the order they were added.
 pub(in crate::game) type Layers = Arc<[Resolved<dyn EntityRenderLayer>]>;
@@ -77,7 +79,7 @@ impl<'a> LayerRegistration<'a> {
             Some("it is no entity type")
         } else if !self.rows.is_living(id) {
             Some("its renderer is not a living entity's, and only those take layers")
-        } else if !(self.routed)(id) {
+        } else if id != ARMOR_STAND && !(self.routed)(id) {
             Some("it draws through a route of its own, which does not run layers yet")
         } else {
             None
@@ -135,18 +137,20 @@ pub(super) struct LayerTable {
     mobs: FxHashMap<usize, Layers>,
     wide: Option<Layers>,
     slim: Option<Layers>,
+    stand: Option<Layers>,
 }
 
 impl LayerTable {
     /// The table for what `registration` collected, with `mob_types` the types the game draws as
-    /// mobs (the only living types `add` accepts).
+    /// mobs. Player models and the world armour stand have their own entries.
     pub(super) fn resolve(
-        registration: LayerRegistration<'_>,
+        mut registration: LayerRegistration<'_>,
         mob_types: &HashMap<String, Arc<MobType>>,
     ) -> Self {
         let resolved = |layers: Vec<Arc<dyn EntityRenderLayer>>| -> Option<Layers> {
             (!layers.is_empty()).then(|| layers.into_iter().map(Resolved::new).collect())
         };
+        let stand = registration.entity.remove(ARMOR_STAND).and_then(resolved);
         let mobs = registration
             .entity
             .into_iter()
@@ -159,11 +163,12 @@ impl LayerTable {
             mobs,
             wide: resolved(registration.wide),
             slim: resolved(registration.slim),
+            stand,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.mobs.is_empty() && self.wide.is_none() && self.slim.is_none()
+        self.mobs.is_empty() && self.wide.is_none() && self.slim.is_none() && self.stand.is_none()
     }
 
     /// The layers of `mob`: its player model's for a player, else its type's.
@@ -187,6 +192,14 @@ impl Game<'_> {
         }
         let table = TABLE.read().unwrap_or_else(PoisonError::into_inner);
         table.as_ref()?.of(mob).cloned()
+    }
+
+    pub(in crate::game) fn stand_mod_layers(&self) -> Option<Layers> {
+        if !ANY.load(Ordering::Relaxed) {
+            return None;
+        }
+        let table = TABLE.read().unwrap_or_else(PoisonError::into_inner);
+        table.as_ref()?.stand.clone()
     }
 
     /// Asks the mods for their layers on the renderers this load built (`rows` its entity types,
@@ -214,6 +227,7 @@ impl Game<'_> {
         &self,
         mob: &Mob,
         id: u32,
+        local: bool,
         layers: &Layers,
         parts: Option<&PosedParts>,
         partial: f32,
@@ -228,12 +242,44 @@ impl Game<'_> {
             feet - camera,
             entity.living.expect("mob living state").body_rot,
         );
+        let source = if local {
+            Some(EquipmentSource::LocalPlayer)
+        } else if mob.id != u32::MAX && !mob.removed {
+            Some(EquipmentSource::Stored(&mob.extra.equipment))
+        } else {
+            None
+        };
+        self.submit_entity_layers(&entity, layers, parts, source, feet, pose, light, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::game) fn submit_entity_layers(
+        &self,
+        entity: &mod_api::EntityRenderState,
+        layers: &Layers,
+        parts: Option<&PosedParts>,
+        equipment: Option<EquipmentSource<'_>>,
+        feet: DVec3,
+        pose: glam::Mat4,
+        light: u32,
+        out: &mut Vec<Vertex>,
+    ) {
+        let equipment = equipment.map(DrawEquipment::new);
         let block = [feet.x, feet.y, feet.z].map(|c| c.floor() as i32);
         for layer in layers.iter() {
-            self.guarded_entity_draw(&layer.failed, partial, block, pose, light, out, |surface| {
-                let mut draw = super::host::draw::GameBlockEntityDrawContext::new(self, surface);
-                layer.inner.submit(&entity, parts, &mut draw)
-            });
+            self.guarded_entity_draw(
+                &layer.failed,
+                entity.partial,
+                block,
+                pose,
+                light,
+                out,
+                |surface| {
+                    let mut draw = GameBlockEntityDrawContext::new(self, surface);
+                    draw.equipment = equipment.as_ref();
+                    layer.inner.submit(entity, parts, &mut draw)
+                },
+            );
         }
     }
 }
