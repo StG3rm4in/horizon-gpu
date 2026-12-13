@@ -1065,6 +1065,12 @@ struct Game<'a> {
     /// wanting it takes it again (`MouseHandler.grabMouse`, whose grab
     /// outlives the window's focus).
     regrab_on_refocus: bool,
+    /// `client_tick_post`'s hooks are running (`defer_grabs`): a grab of the pointer waits
+    /// for them, so a mod switching screens there keeps the cursor where it is.
+    grab_deferred: bool,
+    /// A grab asked for while `grab_deferred` and not taken back by a release since: taken
+    /// after the hooks if no screen is open then (`land_deferred_grab`).
+    grab_owed: bool,
     /// Only the local player owning keyboard and mouse changes the native pointer.
     keyboard_mouse: bool,
     /// Offscreen rendering into a visible splitscreen window still accepts native input.
@@ -10891,6 +10897,8 @@ impl<'a> Game<'a> {
             captured: false,
             capture_mode: None,
             regrab_on_refocus: false,
+            grab_deferred: false,
+            grab_owed: false,
             keyboard_mouse: true,
             split_window: false,
             view_at: [0, 0],

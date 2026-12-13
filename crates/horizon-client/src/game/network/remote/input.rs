@@ -194,7 +194,10 @@ impl Game<'_> {
             {
                 self.remote_close_container();
                 self.set_screen(Screen::Playing);
-                self.capture(true);
+                // A `screen_opening` hook may have kept the inventory or opened its own screen.
+                if self.screen == Screen::Playing {
+                    self.capture(true);
+                }
                 return Ok(true);
             }
             return Ok(false);

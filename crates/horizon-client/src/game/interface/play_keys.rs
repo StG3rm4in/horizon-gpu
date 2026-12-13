@@ -60,7 +60,10 @@ impl Game<'_> {
                     self.mod_browser_closed();
                     self.carried = None;
                     self.set_screen(Screen::Playing);
-                    self.capture(true);
+                    // A `screen_opening` hook may have kept this screen or opened its own.
+                    if self.screen == Screen::Playing {
+                        self.capture(true);
+                    }
                 }
                 Screen::Paused | Screen::Inventory => {
                     // RecipeBookComponent.keyPressed: a narrow window's open
@@ -72,7 +75,9 @@ impl Game<'_> {
                     self.pause_focus = None;
                     self.set_screen(Screen::Playing);
                     self.pause_menu = true;
-                    self.capture(true);
+                    if self.screen == Screen::Playing {
+                        self.capture(true);
+                    }
                 }
                 Screen::GameModeSwitcher => self.close_gamemode_switcher(false),
                 Screen::Dead => {
@@ -227,12 +232,16 @@ impl Game<'_> {
                         let _ = self.add_stack_to_inventory(c);
                     }
                     self.set_screen(Screen::Playing);
-                    self.capture(true);
+                    if self.screen == Screen::Playing {
+                        self.capture(true);
+                    }
                 }
                 Screen::Inventory => {
                     self.close_container();
                     self.set_screen(Screen::Playing);
-                    self.capture(true);
+                    if self.screen == Screen::Playing {
+                        self.capture(true);
+                    }
                 }
                 _ => {}
             },

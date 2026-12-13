@@ -1606,7 +1606,10 @@ impl Game<'_> {
                 if !self.remote_lectern_closed() && (self.screen == Screen::Inventory || dialog) {
                     self.remote_close_local();
                     self.set_screen(Screen::Playing);
-                    self.capture(true);
+                    // A `screen_opening` hook may have kept the screen or opened its own.
+                    if self.screen == Screen::Playing {
+                        self.capture(true);
+                    }
                 }
             }
             C::TagQuery(p) => self.answer_tag_query(p.transaction, p.tag),

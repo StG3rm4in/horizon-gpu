@@ -164,6 +164,12 @@ impl Game<'_> {
         if self.lan_acting.is_some() {
             return;
         }
+        // While `client_tick_post`'s hooks run (`defer_grabs`), a grab waits for them: a mod
+        // switching screens there (a close, then the inventory or its own screen) would grab
+        // between the two and put the cursor in the middle of the window twice.
+        if grab_waits(capture, self.grab_deferred, &mut self.grab_owed) {
+            return;
+        }
         // MouseHandler.grabMouse never captures an inactive window, and vanilla
         // grabs only on `setScreen(null)`: the pack prompt and server dialogs
         // are screens over the world that keep the pointer. The title screen is
@@ -293,6 +299,24 @@ impl Game<'_> {
         }
         if !self.internal_grab() {
             window.set_cursor_visible(!self.captured);
+        }
+    }
+    /// `client_tick_post`'s hooks are about to run: until `land_deferred_grab`, a grab of the
+    /// pointer is owed instead of taken (`grab_waits`), and a release takes an owed grab back.
+    pub(super) fn defer_grabs(&mut self) {
+        self.grab_deferred = true;
+    }
+    /// The hooks are done: a grab they left owed is taken now, as `Gui.setScreen(null)` would
+    /// have taken it, if no screen is open by then. A mod that closed a screen and opened
+    /// another in the same hooks (its own tabs over the inventory) released the pointer again,
+    /// which took the grab back: the cursor stays where the player left it.
+    pub(super) fn land_deferred_grab(&mut self) {
+        self.grab_deferred = false;
+        if std::mem::take(&mut self.grab_owed)
+            && self.screen == Screen::Playing
+            && !self.screen_over_playing()
+        {
+            self.capture(true);
         }
     }
     /// The game's pointer grab leaves the system pointer where the person at the computer has
@@ -488,9 +512,19 @@ fn grab_refused(grab: Grab) -> bool {
     (!focused && !grab.unclaimed_window && !grab.scripted_run) || grab.keeps_pointer
 }
 
+/// A grab or release asked for while `client_tick_post`'s hooks run (`deferred`): a grab is
+/// owed instead of taken, and a release takes an owed grab back, then goes on as any release
+/// does. Whether `capture` stops here.
+fn grab_waits(capture: bool, deferred: bool, owed: &mut bool) -> bool {
+    if deferred {
+        *owed = capture;
+    }
+    deferred && capture
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Grab, grab_refused, studio_suppresses_focus_pause, top_screen_pauses};
+    use super::{Grab, grab_refused, grab_waits, studio_suppresses_focus_pause, top_screen_pauses};
 
     fn grab(
         capture: bool,
@@ -522,6 +556,26 @@ mod tests {
         assert!(!grab_refused(grab(true, false, true, false, true, false)));
         assert!(!grab_refused(grab(false, true, true, false, false, false)));
         assert!(grab_refused(grab(true, false, true, true, false, true)));
+    }
+
+    /// Outside `client_tick_post`'s hooks nothing waits. Inside, a grab is owed instead of
+    /// taken, and a release takes the owed grab back and goes on, as in a tab switch (a close,
+    /// then another screen): nothing is left to grab after the hooks.
+    #[test]
+    fn a_grab_asked_for_while_the_tick_hooks_run_waits_for_them() {
+        let mut owed = false;
+        assert!(!grab_waits(true, false, &mut owed));
+        assert!(!grab_waits(false, false, &mut owed));
+        assert!(!owed);
+        // A tab switch: the close's grab waits, the next screen's release takes it back.
+        assert!(grab_waits(true, true, &mut owed));
+        assert!(owed);
+        assert!(!grab_waits(false, true, &mut owed));
+        assert!(!owed);
+        // A close with nothing opened after leaves one grab owed, however often it is asked.
+        assert!(grab_waits(true, true, &mut owed));
+        assert!(grab_waits(true, true, &mut owed));
+        assert!(owed);
     }
 
     #[test]

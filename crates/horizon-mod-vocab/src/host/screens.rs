@@ -72,7 +72,8 @@ pub trait ScreensClientHost {
     /// screen, a book, a sign editor, a dialog or a prompt, while the world
     /// loads, and anywhere but the window's own client (the server thread, a
     /// dedicated server). A gamepad can close it (B, Start) but not click on
-    /// it: its clicks don't reach the mouse hooks.
+    /// it: its clicks don't reach the mouse hooks. Opened in `client_tick_post` right after
+    /// `close_screen` (a tab switch), it keeps the cursor where it is.
     #[access(WorldOnly)]
     fn mod_screen_open(&mut self, mod_id: &str) -> bool;
     /// Side: client.
@@ -87,7 +88,9 @@ pub trait ScreensClientHost {
     /// sends its sign update (`ServerboundSignUpdatePacket`), as Escape does.
     /// The screen hooks fire as for Escape. The death screen does not close
     /// this way. False when no screen is open (or, outside a world, when it
-    /// cannot act).
+    /// cannot act). A switch made in `client_tick_post` (this close, then `open_inventory` or
+    /// `mod_screen_open` in the same hook) keeps the cursor where it is: the pointer is not
+    /// grabbed in between. With nothing opened after, the grab comes once the hooks are done.
     #[access(WorldOnly)]
     fn close_screen(&mut self) -> bool;
     /// Queues the primary window's normal Quit Game action after the current
