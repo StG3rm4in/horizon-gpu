@@ -202,8 +202,9 @@ serial: `unbounded_state` (a mob's position or velocity is not finite), `unbound
 
 What a mod can run in a mob's turn: the hooks of its tick, `native_living_change_target`,
 `native_living_heal`, `native_living_breathe`, `native_living_drown`, `native_living_fall`,
-`native_living_death_message`, `native_living_incoming_damage`, `native_living_damage_pre` and
-`native_living_knockback`; the hooks of its move, `native_trample` (farmland it falls on),
+`native_living_death_message`, `native_living_incoming_damage`, `native_living_damage_protection`,
+`native_living_damage_pre`, `native_living_damage_after_absorption` and `native_living_knockback`;
+the hooks of its move, `native_trample` (farmland it falls on),
 `native_block_step_on` (a content mod's block it touches), and the block parts it asks there,
 `native_fall_on`, `native_bounce_on` and `native_entity_inside` (the block it lands on, the one it
 bounces off, and the ones its sweep crosses); the physics of that move,

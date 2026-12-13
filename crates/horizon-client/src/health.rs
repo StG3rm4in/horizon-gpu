@@ -62,6 +62,13 @@ pub struct DamageHooks {
     /// share of a hit, before the absorption hearts (`LivingDamageEvent.Pre`). It may change
     /// the new damage.
     pub pre: Option<fn(DamageLevel<'_>, Hurting<'_>, &mut DamageContainer)>,
+    /// `native_living_damage_protection`: `getDamageAfterMagicAbsorb`'s enchantment step took its
+    /// share of the damage that entered it (the `f32`, above 0), the protection enchantments' raw
+    /// total beside it (none when vanilla skipped the step). Points it returns replace the step.
+    pub protection: Option<fn(DamageLevel<'_>, Hurting<'_>, f32, Option<f32>) -> Option<f32>>,
+    /// `native_living_damage_after_absorption`: the absorption hearts took the first `f32` and
+    /// the second is left for the health. A value it returns is what the health loses instead.
+    pub after_absorption: Option<fn(DamageLevel<'_>, Hurting<'_>, f32, f32) -> Option<f32>>,
     /// `native_living_damage_post`: the end of `hurtServer` for a hit that passed the incoming
     /// check and the cooldown, with the health damage it took, 0 included
     /// (`LivingDamageEvent.Post`).
@@ -87,6 +94,8 @@ impl DamageHooks {
         invulnerable: None,
         incoming: None,
         pre: None,
+        protection: None,
+        after_absorption: None,
         post: None,
         knockback: None,
         totem: None,
@@ -319,6 +328,34 @@ impl<'a> DamageLevel<'a> {
     ) -> bool {
         let hook = self.hooks.incoming;
         hook.is_some_and(|hook| hook(self.reborrow(), hurting, victim, container))
+    }
+    /// `living_damage_protection` of the hit on `hurting` ([`DamageHooks::protection`]): the
+    /// points a listener answered for the enchantment step `damage_before` entered, with
+    /// `vanilla_points` the protection enchantments' raw total (none when vanilla skipped the
+    /// step). None without the hook, without an answer, or for one that is not finite.
+    pub fn damage_protection(
+        &mut self,
+        hurting: Hurting<'_>,
+        damage_before: f32,
+        vanilla_points: Option<f32>,
+    ) -> Option<f32> {
+        let hook = self.hooks.protection?;
+        hook(self.reborrow(), hurting, damage_before, vanilla_points)
+            .filter(|points| points.is_finite())
+    }
+    /// `living_damage_after_absorption` of the hit on `hurting`
+    /// ([`DamageHooks::after_absorption`]): the health damage a listener left in place of
+    /// `health_damage`, what the hearts (`absorbed`) did not take, at least 0. None without the
+    /// hook, without a change, or for a value that is not finite.
+    pub fn damage_after_absorption(
+        &mut self,
+        hurting: Hurting<'_>,
+        absorbed: f32,
+        health_damage: f32,
+    ) -> Option<f32> {
+        let hook = self.hooks.after_absorption?;
+        hook(self.reborrow(), hurting, absorbed, health_damage)
+            .and_then(horizon_world::living_damage::health_damage_answer)
     }
     /// `LivingDamageEvent.Pre` of the hit on `hurting` ([`DamageHooks::pre`]; nothing without it).
     pub fn damage_pre(&mut self, hurting: Hurting<'_>, container: &mut DamageContainer) {
@@ -1653,6 +1690,32 @@ impl ServerDamageEnvironment<Attributes> for Environment<'_> {
             .damage_pre(Hurting::Player(self.entity, source), container);
         Ok(())
     }
+    fn protection_points(
+        &mut self,
+        damage: f32,
+        vanilla_points: Option<f32>,
+    ) -> io::Result<Option<f32>> {
+        let source = self
+            .level
+            .attack()
+            .player_source(&self.source.definition().name, self.causing);
+        Ok(self.level.damage_protection(
+            Hurting::Player(self.entity, source),
+            damage,
+            vanilla_points,
+        ))
+    }
+    fn after_absorption(&mut self, absorbed: f32, health_damage: f32) -> io::Result<Option<f32>> {
+        let source = self
+            .level
+            .attack()
+            .player_source(&self.source.definition().name, self.causing);
+        Ok(self.level.damage_after_absorption(
+            Hurting::Player(self.entity, source),
+            absorbed,
+            health_damage,
+        ))
+    }
 }
 impl CombatEnvironment<Attributes> for Environment<'_> {
     fn dead_flag(&self) -> bool {
@@ -2198,6 +2261,82 @@ mod tests {
             assert_eq!(hit.health_damage(), 2.0);
             assert_eq!(hit.post_attack_invulnerability_ticks(), 20);
         }
+    }
+
+    /// `living_damage_protection` and `living_damage_after_absorption` on a player's hit: the
+    /// question sees the damage armor and Resistance left with the raw enchantment total, its
+    /// points replace the step, and the health answer is what the health loses and Post reports.
+    #[test]
+    fn player_protection_and_health_answers_take_their_places() {
+        type Asked = (&'static str, f32, Option<f32>);
+        static ASKED: std::sync::Mutex<Vec<Asked>> = std::sync::Mutex::new(Vec::new());
+        fn protection(
+            _: super::DamageLevel<'_>,
+            _: super::Hurting<'_>,
+            damage: f32,
+            vanilla: Option<f32>,
+        ) -> Option<f32> {
+            ASKED.lock().unwrap().push(("protection", damage, vanilla));
+            Some(12.5)
+        }
+        fn after_absorption(
+            _: super::DamageLevel<'_>,
+            _: super::Hurting<'_>,
+            absorbed: f32,
+            health: f32,
+        ) -> Option<f32> {
+            ASKED
+                .lock()
+                .unwrap()
+                .push(("health", absorbed, Some(health)));
+            Some(health * 2.0)
+        }
+        fn post(
+            _: super::DamageLevel<'_>,
+            _: super::Hurting<'_>,
+            container: &super::DamageContainer,
+        ) {
+            let enchantments = container.reduction(super::Reduction::Enchantments);
+            let health = container.health_damage();
+            ASKED
+                .lock()
+                .unwrap()
+                .push(("post", health, Some(enchantments)));
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("movement-properties.nbt").exists() {
+            return;
+        }
+        let assets = crate::assets::Assets::load(&root).unwrap();
+        let resources = crate::motion::MotionResources::load(&root, &assets).unwrap();
+        let mut player = crate::motion::PlayerMotion::new(&resources, Default::default()).unwrap();
+        let hooks = super::DamageHooks {
+            protection: Some(protection),
+            after_absorption: Some(after_absorption),
+            post: Some(post),
+            ..super::DamageHooks::NONE
+        };
+        let mut level = super::TestLevel::with_hooks(0, hooks);
+        let health = &resources.health;
+        let rules = super::HealthRules::default();
+        let attack = health.damage.id("minecraft:mob_attack").unwrap();
+        assert!(
+            player
+                .hurt(&mut level.level(), health, rules, attack, 2.0)
+                .unwrap()
+        );
+        // 2 entering the step at 12.5 points leaves 1, which the health answer doubles.
+        assert_eq!(player.health.health(), 18.0);
+        assert_eq!(
+            *ASKED.lock().unwrap(),
+            [
+                ("protection", 2.0, Some(0.0)),
+                ("health", 0.0, Some(1.0)),
+                ("post", 2.0, Some(1.0)),
+            ]
+        );
     }
 
     /// #2800: on Easy a mob's 4 is scaled to 3 before `applyItemBlocking`,

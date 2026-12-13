@@ -6,7 +6,8 @@ pub trait Hooks {
     /// `native_living_incoming_damage` names it) has taken armor and magic, and the absorption
     /// hearts are next: `container` holds the damage it started with, what it is now
     /// (`new_damage`, which may be 0) and each reduction so far (armor, enchantments, mob
-    /// effects). Change its
+    /// effects; the enchantments' is the signed one a `living_damage_protection` answer left,
+    /// below 0 when it raised the damage). Change its
     /// `new_damage` and the health takes that; set its post-attack invulnerability ticks and the
     /// entity keeps them instead of vanilla's. A value that is not a number is put back as it
     /// was. It fires for players, mobs and the ender dragon; a wolf whose armor takes the hit and
@@ -14,7 +15,7 @@ pub trait Hooks {
     /// attachments; the hurt entity is in the middle of its hit.
     #[notes = r#"## Combat hook ownership
 
-The six combat hooks (`living_incoming_damage`, `damage_pre`, `damage_post`, `living_knockback`, `living_use_totem`, `living_shield_block`) are lent to each hit by the game that runs it, not installed once per process. A mod sees no difference: order, arguments and cancel rules are unchanged.
+The eight combat hooks (`living_incoming_damage`, `damage_pre`, `damage_post`, `living_knockback`, `living_use_totem`, `living_shield_block`, `living_damage_protection`, `living_damage_after_absorption`) are lent to each hit by the game that runs it, not installed once per process. A mod sees no difference: order, arguments and cancel rules are unchanged.
 
 **Migration (`living_use_totem`, `living_shield_block`, now version 2):** both now take the hit's level host as their first argument, as `living_incoming_damage` does: its blocks, random and own attachments, with no writes beyond them. Add the parameter (`level: &mut dyn LevelRandomHost`); the event, its fields, its order and its cancel rules are unchanged. `living_shield_block` fires inside `hurtServer` before the armor and enchantment reductions and sees the hit's `damage` as it came in; `living_use_totem` fires after health reached 0 and before `die`. Tick-time effect: one extra pointer in the hit and the same `listened` early-outs. Diverges from upstream: the two hooks gain the level host that upstream's catalog rows did not have.
 

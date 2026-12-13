@@ -2,7 +2,8 @@
 
 pub trait Hooks {
     /// NeoForge's `LivingDamageEvent.Post`: entity `entity` of type `kind` has been hurt by the
-    /// hit `container` describes, with its final values (health damage, the reductions, the
+    /// hit `container` describes, with its final values (health damage, which a
+    /// `living_damage_after_absorption` answer sets, the reductions, the
     /// post-attack invulnerability ticks). It fires once for every hit that passed
     /// `living_incoming_damage` and the invulnerability cooldown, at the very end of
     /// `hurtServer`: after a totem and the hurt sounds. The death hooks come after it, which is

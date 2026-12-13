@@ -45,6 +45,9 @@ const MOB_TURN: &[&str] = &[
     "living_shield_block",
     "living_use_totem",
     "living_damage_pre",
+    // Both answer inside the mob's own hit.
+    "living_damage_protection",
+    "living_damage_after_absorption",
     "living_knockback",
     // Called from a mob's move: farmland it falls on, a content mod's blocks it touches, the block
     // it lands on, the one it bounces off, and the ones its sweep crosses.

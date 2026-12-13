@@ -1563,6 +1563,23 @@ mod mixin or use it replaces in its design or PR."#]
   listener changing those leaves it. Native and wasm listeners get it beside the reductions and damages; it describes
   the decision to cause fresh-hit effects, not whether every effect occurred.
 
+- `living_damage_protection(entity, kind, source, damage_before, vanilla_points, protection_points)` fires at the
+  protection enchantment step of `getDamageAfterMagicAbsorb`, once armor and Resistance (with their reduction
+  modifiers) have taken their shares: `damage_before` is what entered the step and `vanilla_points` the protection
+  enchantments' raw total, before vanilla's cap of 20, or `None` when vanilla skips the step (`#bypasses_effects`,
+  `#bypasses_enchantments`, the ender dragon). It is asked for every `damage_before` above 0. Finite
+  `protection_points` replace the step, its `Enchantments` reduction modifiers included, with
+  `damage_before * (1 - points / 25)`, the points kept within -25 and 25, and the container records the signed
+  reduction. Players, mobs (before a witch's own resistance) and the ender dragon fire it; a wolf whose armor takes
+  the hit does not. `living_damage_pre` starts from its result; the damage cooldown and armor wear do not move.
+
+- `living_damage_after_absorption(entity, kind, source, absorbed, health_damage, new_health_damage)` fires once the
+  absorption hearts have taken their share of what `living_damage_pre` left, and their statistic is counted, before
+  the health. `new_health_damage` starts at `health_damage`; a finite answer, 0 for one below 0, is what the health
+  loses, the combat tracker records, the `taken` statistic and food exhaustion follow, a totem and death see and
+  `living_damage_post` reports. It fires for a hit the hearts take whole (`health_damage` 0). The hearts spent,
+  Pre's values and the damage cooldown are unchanged; the ender dragon has no hearts (`absorbed` 0).
+
 A player's damage type is the source's own. A mob's and the dragon's come from the kind of damage Horizon keeps for
 the hit, which doesn't tell every vanilla type apart yet:
 

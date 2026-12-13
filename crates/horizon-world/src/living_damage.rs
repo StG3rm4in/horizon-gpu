@@ -273,6 +273,17 @@ impl DamageContainer {
             }
         }
     }
+    /// The damage sequence: a `living_damage_protection` answer of `points` replaces the
+    /// enchantment step `before` entered, the modifiers registered for that step included. The
+    /// step leaves `before * (1 - points / 25)`, the points kept within -25 and 25, and records
+    /// what it took, below 0 when it raised the damage. Returns the damage the sequence goes on
+    /// with.
+    #[doc(hidden)]
+    pub fn replace_protection(&mut self, before: f32, points: f32) -> f32 {
+        let after = before * (1.0 - points.clamp(-25.0, 25.0) / 25.0);
+        self.record_reduction(Reduction::Enchantments, before - after);
+        after
+    }
     /// The damage sequence, before `LivingDamageEvent.Pre`: the damage it is told.
     #[doc(hidden)]
     pub fn enter_pre(&mut self, damage: f32) {
@@ -356,6 +367,35 @@ pub trait DamageWorld {
     fn damage_pre(&mut self, _container: &mut DamageContainer) -> Result<(), Self::Error> {
         Ok(())
     }
+    /// `living_damage_protection`: the protection enchantment step of `getDamageAfterMagicAbsorb`
+    /// took its share of `damage` (above 0), what armor and Resistance left. `vanilla_points` is
+    /// the protection enchantments' raw total, before `CombatRules`' cap of 20; none when the
+    /// step was skipped (`#bypasses_effects`, `#bypasses_enchantments`). Finite points replace
+    /// the step ([`DamageContainer::replace_protection`]). The default answers nothing.
+    fn protection_points(
+        &mut self,
+        _damage: f32,
+        _vanilla_points: Option<f32>,
+    ) -> Result<Option<f32>, Self::Error> {
+        Ok(None)
+    }
+    /// `living_damage_after_absorption`: the absorption hearts took `absorbed` of what
+    /// `living_damage_pre` left, and `health_damage` is left for the health. A finite answer
+    /// replaces it, at least 0 ([`health_damage_answer`]). The default answers nothing.
+    fn after_absorption(
+        &mut self,
+        _absorbed: f32,
+        _health_damage: f32,
+    ) -> Result<Option<f32>, Self::Error> {
+        Ok(None)
+    }
+}
+/// A `living_damage_after_absorption` answer as a hit applies it: a finite value, 0 for one
+/// below 0; none for one that is not finite, which leaves the health damage as it was.
+pub fn health_damage_answer(answer: f32) -> Option<f32> {
+    answer
+        .is_finite()
+        .then_some(if answer > 0.0 { answer } else { 0.0 })
 }
 pub(crate) fn positive(value: f32) -> f32 {
     if value.is_nan() {
@@ -412,12 +452,13 @@ pub(crate) fn actually_hurt_after_immunity_check<W: DamageWorld>(
     actually_hurt_after_armor(world, container, after_armor, player)
 }
 /// What the damage is once the Resistance and enchantment reductions (and the modifiers
-/// registered for them) have taken their shares of `after_armor`.
+/// registered for them) have taken their shares of `after_armor`, and the damage that entered
+/// the enchantment step (what Resistance and its modifiers left).
 fn after_magic_reductions(
     container: &mut DamageContainer,
     after_armor: f32,
     magic: MagicAbsorb,
-) -> f32 {
+) -> (f32, f32) {
     let modified = |reduction| container.has_reduction_modifier(reduction);
     if !(magic.resisted && modified(Reduction::MobEffects)
         || magic.protection.is_some() && modified(Reduction::Enchantments))
@@ -427,7 +468,7 @@ fn after_magic_reductions(
             Reduction::Enchantments,
             after_armor - magic.mob_effects - magic.damage,
         );
-        return magic.damage;
+        return (magic.damage, magic.after_effects);
     }
     let after_effects = container.reduce(
         Reduction::MobEffects,
@@ -438,20 +479,40 @@ fn after_magic_reductions(
     );
     let Some(protection) = magic.protection else {
         container.record_reduction(Reduction::Enchantments, 0.0);
-        return after_effects;
+        return (after_effects, after_effects);
     };
     let enchanted = if after_effects > 0.0 && protection > 0.0 {
         combat_rules::after_magic(after_effects, protection)
     } else {
         after_effects
     };
-    container.reduce(
+    let damage = container.reduce(
         Reduction::Enchantments,
         after_effects,
         after_effects - enchanted,
         enchanted,
         true,
-    )
+    );
+    (damage, after_effects)
+}
+/// `living_damage_protection` on the enchantment step `entered` went into, `damage` being what
+/// the step left: finite points replace the step, its modifiers included
+/// ([`DamageContainer::replace_protection`]); without them `damage` stands. Asked only for
+/// damage above 0, a skipped step included (`vanilla` none).
+fn protection_step<W: DamageWorld>(
+    world: &mut W,
+    container: &mut DamageContainer,
+    damage: f32,
+    entered: f32,
+    vanilla: Option<f32>,
+) -> Result<f32, W::Error> {
+    if entered > 0.0
+        && let Some(points) = world.protection_points(entered, vanilla)?
+        && points.is_finite()
+    {
+        return Ok(container.replace_protection(entered, points));
+    }
+    Ok(damage)
 }
 pub(crate) fn actually_hurt_after_armor<W: DamageWorld>(
     world: &mut W,
@@ -460,7 +521,8 @@ pub(crate) fn actually_hurt_after_armor<W: DamageWorld>(
     player: bool,
 ) -> Result<(), W::Error> {
     let magic = world.after_magic(after_armor)?;
-    let magic_damage = after_magic_reductions(container, after_armor, magic);
+    let (magic_damage, entered) = after_magic_reductions(container, after_armor, magic);
+    let magic_damage = protection_step(world, container, magic_damage, entered, magic.protection)?;
     container.enter_pre(magic_damage);
     world.damage_pre(container)?;
     let damage = container.capture_inflicted();
@@ -487,26 +549,40 @@ pub(crate) fn actually_hurt_after_armor<W: DamageWorld>(
             world.award_attacker(attacker, DamageStat::DealtAbsorbed, stat_amount(absorbed))?;
         }
     }
-    if remaining == 0.0 {
+    // `living_damage_after_absorption`: the hearts have taken their share and been counted; an
+    // answer is what the health loses, records and counts instead.
+    let health_damage = world
+        .after_absorption(absorbed, remaining)?
+        .and_then(health_damage_answer)
+        .unwrap_or(remaining);
+    if health_damage == 0.0 {
+        // The second absorption write below follows vanilla's remainder, which an answer of 0
+        // does not change.
+        if !player && remaining != 0.0 {
+            let absorption = world.absorption()?;
+            world.set_absorption(absorption - remaining)?;
+        }
         return Ok(());
     }
     if player {
         let exhaustion = world.source_food_exhaustion()?;
         world.cause_food_exhaustion(exhaustion)?;
     }
-    world.record_damage(remaining)?;
+    world.record_damage(health_damage)?;
     let health = world.health()?;
-    world.set_health(health - remaining)?;
+    world.set_health(health - health_damage)?;
     if player {
-        if remaining < STAT_LIMIT {
-            world.award_self(DamageStat::Taken, stat_amount(remaining))?;
+        if health_damage < STAT_LIMIT {
+            world.award_self(DamageStat::Taken, stat_amount(health_damage))?;
         }
-    } else {
+    } else if remaining != 0.0 {
+        // `setAbsorptionAmount(getAbsorptionAmount() - amount)` with vanilla's amount: an answer
+        // changes the health, never the absorption.
         let absorption = world.absorption()?;
         world.set_absorption(absorption - remaining)?;
     }
     world.damage_event()?;
-    container.record_health_damage(remaining);
+    container.record_health_damage(health_damage);
     Ok(())
 }
 #[cfg(test)]
@@ -519,6 +595,19 @@ mod tests {
         absorption: f32,
         bypass_armor: bool,
         pre_damage: Vec<f32>,
+        /// The protection enchantments' raw total, and whether the source skips their step.
+        protection: f32,
+        bypass_enchantments: bool,
+        /// `living_damage_protection`'s answer, and what it was asked.
+        protection_answer: Option<f32>,
+        protection_asked: Vec<(f32, Option<f32>)>,
+        /// `living_damage_after_absorption`'s answer, and what it was asked.
+        health_answer: Option<f32>,
+        health_asked: Vec<(f32, f32)>,
+        /// The statistics awarded, the food exhaustions caused and the damage recorded.
+        stats: Vec<(DamageStat, i32)>,
+        exhausted: u32,
+        recorded: Vec<f32>,
     }
     impl Target {
         fn new(absorption: f32) -> Self {
@@ -527,6 +616,15 @@ mod tests {
                 absorption,
                 bypass_armor: false,
                 pre_damage: Vec::new(),
+                protection: 12.5,
+                bypass_enchantments: false,
+                protection_answer: None,
+                protection_asked: Vec::new(),
+                health_answer: None,
+                health_asked: Vec::new(),
+                stats: Vec::new(),
+                exhausted: 0,
+                recorded: Vec::new(),
             }
         }
     }
@@ -548,13 +646,20 @@ mod tests {
         }
         fn after_magic(&mut self, damage: f32) -> Result<MagicAbsorb, ()> {
             let after_effects = damage * 0.75;
+            // `combat_rules::after_magic`, which caps the total at 20: 1 - 12.5 / 25 is one half.
+            let protection = (!self.bypass_enchantments).then_some(self.protection);
+            let left = match protection {
+                Some(points) if after_effects > 0.0 && points > 0.0 => {
+                    combat_rules::after_magic(after_effects, points)
+                }
+                _ => after_effects,
+            };
             Ok(MagicAbsorb {
-                damage: after_effects * 0.5,
+                damage: left,
                 mob_effects: damage - after_effects,
                 resisted: true,
                 after_effects,
-                // `combat_rules::after_magic`: 1 - 12.5 / 25 is one half.
-                protection: Some(12.5),
+                protection,
             })
         }
         fn absorption(&mut self) -> Result<f32, ()> {
@@ -570,16 +675,19 @@ mod tests {
         fn award_attacker(&mut self, _: (), _: DamageStat, _: i32) -> Result<(), ()> {
             Ok(())
         }
-        fn award_self(&mut self, _: DamageStat, _: i32) -> Result<(), ()> {
+        fn award_self(&mut self, stat: DamageStat, amount: i32) -> Result<(), ()> {
+            self.stats.push((stat, amount));
             Ok(())
         }
         fn source_food_exhaustion(&mut self) -> Result<f32, ()> {
             Ok(0.0)
         }
         fn cause_food_exhaustion(&mut self, _: f32) -> Result<(), ()> {
+            self.exhausted += 1;
             Ok(())
         }
-        fn record_damage(&mut self, _: f32) -> Result<(), ()> {
+        fn record_damage(&mut self, amount: f32) -> Result<(), ()> {
+            self.recorded.push(amount);
             Ok(())
         }
         fn health(&mut self) -> Result<f32, ()> {
@@ -595,6 +703,22 @@ mod tests {
         fn damage_pre(&mut self, container: &mut DamageContainer) -> Result<(), ()> {
             self.pre_damage.push(container.new_damage());
             Ok(())
+        }
+        fn protection_points(
+            &mut self,
+            damage: f32,
+            vanilla_points: Option<f32>,
+        ) -> Result<Option<f32>, ()> {
+            self.protection_asked.push((damage, vanilla_points));
+            Ok(self.protection_answer)
+        }
+        fn after_absorption(
+            &mut self,
+            absorbed: f32,
+            health_damage: f32,
+        ) -> Result<Option<f32>, ()> {
+            self.health_asked.push((absorbed, health_damage));
+            Ok(self.health_answer)
         }
     }
     fn hit(target: &mut Target, container: &mut DamageContainer, damage: f32) {
@@ -729,5 +853,185 @@ mod tests {
             ]
         );
         assert_eq!(DamageContainer::from(values), c);
+    }
+    /// 20: armor leaves 10 and Resistance 7.5, which enters the enchantment step.
+    #[test]
+    fn the_protection_question_names_the_raw_total_and_keeps_vanilla_unanswered() {
+        let mut target = Target::new(0.0);
+        target.protection = 24.0;
+        let mut c = DamageContainer::new(20.0);
+        hit(&mut target, &mut c, 20.0);
+        // Asked once, with the total above vanilla's cap; unanswered, the cap of 20 stands.
+        assert_eq!(target.protection_asked, [(7.5, Some(24.0))]);
+        let capped = combat_rules::after_magic(7.5, 24.0);
+        assert_eq!(capped, combat_rules::after_magic(7.5, 20.0));
+        assert_eq!(c.reduction(Reduction::Enchantments), 7.5 - capped);
+        assert_eq!(target.pre_damage, [capped]);
+        assert_eq!(c.health_damage(), capped);
+    }
+    #[test]
+    fn an_answer_replaces_the_enchantment_step_before_pre() {
+        for (points, kept) in [
+            // Boundless III's 95 % of a raw 24.
+            (23.75, 7.5 * (1.0 - 23.75 / 25.0)),
+            // A cap below vanilla's total.
+            (10.0, 7.5 * (1.0 - 10.0 / 25.0)),
+            // Below 0 raises the damage, down to -25 (twice the damage); 25 takes it all.
+            (-10.0, 7.5 * (1.0 - -10.0 / 25.0)),
+            (-40.0, 15.0),
+            (40.0, 0.0),
+        ] {
+            let mut target = Target::new(0.0);
+            target.protection = 24.0;
+            target.protection_answer = Some(points);
+            let mut c = DamageContainer::new(20.0);
+            hit(&mut target, &mut c, 20.0);
+            assert_eq!(target.pre_damage, [kept], "{points}");
+            // The signed share the step took, below 0 when it raised the damage.
+            assert_eq!(c.reduction(Reduction::Enchantments), 7.5 - kept, "{points}");
+            assert_eq!(c.health_damage(), kept, "{points}");
+            // The cooldown's delta is Pre's own change: none here.
+            assert_eq!(c.pre_change(), 0.0, "{points}");
+        }
+    }
+    #[test]
+    fn a_skipped_step_is_asked_without_vanilla_points() {
+        let mut target = Target::new(0.0);
+        target.bypass_enchantments = true;
+        let mut c = DamageContainer::new(20.0);
+        hit(&mut target, &mut c, 20.0);
+        assert_eq!(target.protection_asked, [(7.5, None)]);
+        assert_eq!(c.reduction(Reduction::Enchantments), 0.0);
+        assert_eq!(c.health_damage(), 7.5);
+        // A mod's own source rule may still protect.
+        let mut target = Target::new(0.0);
+        target.bypass_enchantments = true;
+        target.protection_answer = Some(5.0);
+        let mut c = DamageContainer::new(20.0);
+        hit(&mut target, &mut c, 20.0);
+        assert_eq!(c.health_damage(), 7.5 * (1.0 - 5.0 / 25.0));
+    }
+    #[test]
+    fn no_damage_left_is_not_asked_and_a_bad_answer_keeps_vanilla() {
+        let (mut target, mut c) = (Target::new(0.0), DamageContainer::new(0.0));
+        target.protection_answer = Some(5.0);
+        hit(&mut target, &mut c, 0.0);
+        assert!(target.protection_asked.is_empty());
+        for answer in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut target = Target::new(0.0);
+            target.protection_answer = Some(answer);
+            let mut c = DamageContainer::new(20.0);
+            hit(&mut target, &mut c, 20.0);
+            assert_eq!(c.health_damage(), 3.75, "{answer}");
+            assert_eq!(c.reduction(Reduction::Enchantments), 3.75, "{answer}");
+        }
+    }
+    #[test]
+    fn an_answer_replaces_the_enchantment_modifiers_but_follows_resistances() {
+        // Resistance's share doubled: 5 enters the step; the answer replaces the step and the
+        // modifier registered on it.
+        let mut target = Target::new(0.0);
+        target.protection_answer = Some(20.0);
+        let mut c = DamageContainer::new(20.0);
+        c.add_reduction_modifier(Reduction::MobEffects, ReductionChange::Scale(2.0));
+        c.add_reduction_modifier(Reduction::Enchantments, ReductionChange::Add(1.0));
+        hit(&mut target, &mut c, 20.0);
+        assert_eq!(target.protection_asked, [(5.0, Some(12.5))]);
+        let kept = 5.0 * (1.0 - 20.0 / 25.0);
+        assert_eq!(c.reduction(Reduction::Enchantments), 5.0 - kept);
+        assert_eq!(c.health_damage(), kept);
+    }
+    /// 32: armor leaves 16, Resistance 12 and protection 6, which reaches the hearts.
+    #[test]
+    fn a_health_answer_spends_the_hearts_and_changes_only_the_health() {
+        let mut target = Target::new(4.0);
+        target.health_answer = Some(1.0);
+        let mut c = DamageContainer::new(32.0);
+        hit(&mut target, &mut c, 32.0);
+        assert_eq!(target.pre_damage, [6.0]);
+        assert_eq!(target.health_asked, [(4.0, 2.0)]);
+        assert_eq!((target.health, target.absorption), (99.0, 0.0));
+        assert_eq!(c.reduction(Reduction::Absorption), 4.0);
+        assert_eq!(c.health_damage(), 1.0);
+        assert_eq!(target.recorded, [1.0]);
+        assert_eq!(
+            target.stats,
+            [(DamageStat::Absorbed, 40), (DamageStat::Taken, 10)]
+        );
+        assert_eq!(target.exhausted, 1);
+        assert_eq!(c.pre_change(), 0.0);
+    }
+    #[test]
+    fn a_health_answer_of_zero_skips_the_health_but_not_the_hearts() {
+        let mut target = Target::new(4.0);
+        target.health_answer = Some(0.0);
+        let mut c = DamageContainer::new(32.0);
+        hit(&mut target, &mut c, 32.0);
+        assert_eq!((target.health, target.absorption), (100.0, 0.0));
+        assert_eq!(c.reduction(Reduction::Absorption), 4.0);
+        assert_eq!(c.health_damage(), 0.0);
+        assert!(target.recorded.is_empty());
+        assert_eq!(target.stats, [(DamageStat::Absorbed, 40)]);
+        assert_eq!(target.exhausted, 0);
+    }
+    #[test]
+    fn hearts_that_take_the_hit_whole_are_still_asked() {
+        let mut target = Target::new(10.0);
+        let mut c = DamageContainer::new(32.0);
+        hit(&mut target, &mut c, 32.0);
+        assert_eq!(target.health_asked, [(6.0, 0.0)]);
+        assert_eq!((target.health, target.absorption), (100.0, 4.0));
+        assert_eq!(target.exhausted, 0);
+        // An answer still reaches the health, with its exhaustion and statistic.
+        let mut target = Target::new(10.0);
+        target.health_answer = Some(3.0);
+        let mut c = DamageContainer::new(32.0);
+        hit(&mut target, &mut c, 32.0);
+        assert_eq!((target.health, target.absorption), (97.0, 4.0));
+        assert_eq!(c.health_damage(), 3.0);
+        assert_eq!(target.exhausted, 1);
+        assert_eq!(
+            target.stats,
+            [(DamageStat::Absorbed, 60), (DamageStat::Taken, 30)]
+        );
+    }
+    #[test]
+    fn a_health_answer_may_exceed_the_remainder_and_a_bad_one_is_ignored() {
+        for (answer, health) in [
+            (5.0, 95.0),
+            (-3.0, 100.0),
+            (f32::NAN, 98.0),
+            (f32::INFINITY, 98.0),
+        ] {
+            let mut target = Target::new(4.0);
+            target.health_answer = Some(answer);
+            let mut c = DamageContainer::new(32.0);
+            hit(&mut target, &mut c, 32.0);
+            assert_eq!(target.health, health, "{answer}");
+            assert_eq!(target.absorption, 0.0, "{answer}");
+        }
+    }
+    #[test]
+    fn an_absorption_modifier_decides_what_the_question_is_told() {
+        // The hearts' 4 halved: 2 spent, 4 left for the health.
+        let mut target = Target::new(4.0);
+        let mut c = DamageContainer::new(32.0);
+        c.add_reduction_modifier(Reduction::Absorption, ReductionChange::Scale(0.5));
+        hit(&mut target, &mut c, 32.0);
+        assert_eq!(target.health_asked, [(2.0, 4.0)]);
+        assert_eq!((target.health, target.absorption), (96.0, 2.0));
+    }
+    #[test]
+    fn a_non_players_second_absorption_write_keeps_the_unedited_remainder() {
+        // `setAbsorptionAmount(getAbsorptionAmount() - amount)` takes vanilla's 2 whatever the
+        // answer; this test world does not clamp it.
+        for answer in [None, Some(1.0), Some(0.0)] {
+            let mut target = Target::new(4.0);
+            target.health_answer = answer;
+            let mut c = DamageContainer::new(32.0);
+            actually_hurt(&mut target, &mut c, 32.0, false).unwrap();
+            assert_eq!(target.absorption, -2.0, "{answer:?}");
+            assert_eq!(target.health, 100.0 - answer.unwrap_or(2.0), "{answer:?}");
+        }
     }
 }

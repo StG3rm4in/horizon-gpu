@@ -517,6 +517,7 @@ fn a_game_built_level_has_every_damage_hook() {
         let hooks = &game.damage_hooks;
         assert!(hooks.incoming.is_some() && hooks.pre.is_some() && hooks.post.is_some());
         assert!(hooks.knockback.is_some() && hooks.totem.is_some() && hooks.shield.is_some());
+        assert!(hooks.protection.is_some() && hooks.after_absorption.is_some());
     });
 }
 

@@ -1134,6 +1134,77 @@ fn dragon_as(entity: u32) -> Dragon {
     d
 }
 
+/// `living_damage_protection` and `living_damage_after_absorption` on the dragon: the question
+/// names no vanilla step, its points replace it, and the health answer is what the dragon loses;
+/// the cooldown keeps the hit that came in.
+#[test]
+fn the_dragon_asks_protection_and_its_health_damage() {
+    use horizon_client::health::{DamageHooks, DamageLevel, Hurting};
+    type Asked = (i32, &'static str, f32, f32);
+    static ASKED: std::sync::Mutex<Vec<Asked>> = std::sync::Mutex::new(Vec::new());
+    fn protection(
+        _: DamageLevel<'_>,
+        hurting: Hurting<'_>,
+        damage: f32,
+        vanilla: Option<f32>,
+    ) -> Option<f32> {
+        let Hurting::Dragon(entity @ 9201..=9202, _) = hurting else {
+            return None;
+        };
+        assert_eq!(vanilla, None);
+        ASKED
+            .lock()
+            .unwrap()
+            .push((entity, "protection", damage, 0.0));
+        (entity == 9201).then_some(12.5)
+    }
+    fn after_absorption(
+        _: DamageLevel<'_>,
+        hurting: Hurting<'_>,
+        absorbed: f32,
+        health: f32,
+    ) -> Option<f32> {
+        let Hurting::Dragon(entity @ 9201..=9202, _) = hurting else {
+            return None;
+        };
+        ASKED
+            .lock()
+            .unwrap()
+            .push((entity, "health", absorbed, health));
+        (entity == 9202).then_some(1.0)
+    }
+    let hooks = DamageHooks {
+        protection: Some(protection),
+        after_absorption: Some(after_absorption),
+        ..DamageHooks::NONE
+    };
+    let mut test_level = horizon_client::health::TestLevel::with_hooks(0, hooks);
+    let level = &mut test_level.level();
+    let mut d = dragon_as(9201);
+    assert_eq!(
+        d.hurt(level, 0, 8.0, HIT, false),
+        Hurt::Landed { full: true }
+    );
+    // 8 entering the step at 12.5 points: half of it reaches the health.
+    assert_eq!(d.health, MAX_HEALTH - 4.0);
+    let mut d = dragon_as(9202);
+    assert_eq!(
+        d.hurt(level, 0, 8.0, HIT, false),
+        Hurt::Landed { full: true }
+    );
+    assert_eq!(d.health, MAX_HEALTH - 1.0);
+    assert_eq!(d.last_hurt, 8.0);
+    assert_eq!(
+        *ASKED.lock().unwrap(),
+        [
+            (9201, "protection", 8.0, 0.0),
+            (9201, "health", 0.0, 4.0),
+            (9202, "protection", 8.0, 0.0),
+            (9202, "health", 0.0, 8.0),
+        ]
+    );
+}
+
 #[test]
 fn dragon_invulnerability_hook_blocks_the_matching_damage_type() {
     use horizon_client::health::{DamageHooks, DamageLevel, Hurting};

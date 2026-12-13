@@ -871,11 +871,26 @@ impl Dragon {
             container.set_post_attack_invulnerability_ticks(self.invulnerable);
         }
         // LivingEntity.actuallyHurt: the dragon wears no armor and takes no effects, so
-        // nothing reduces the hit before Pre.
+        // nothing reduces the hit before Pre but a mod's `living_damage_protection` answer,
+        // asked with no vanilla points.
+        if dealt > 0.0
+            && let Some(points) = level.damage_protection(
+                horizon_client::health::Hurting::Dragon(self.id as i32, source),
+                dealt,
+                None,
+            )
+        {
+            dealt = container.replace_protection(dealt, points);
+        }
         let hurting = horizon_client::health::Hurting::Dragon(self.id as i32, source);
         container.enter_pre(dealt);
         level.damage_pre(hurting, &mut container);
         dealt = container.capture_inflicted();
+        // `living_damage_after_absorption`: the dragon has no absorption hearts.
+        let hurting = horizon_client::health::Hurting::Dragon(self.id as i32, source);
+        if let Some(health) = level.damage_after_absorption(hurting, 0.0, dealt) {
+            dealt = health;
+        }
         self.health -= dealt;
         container.record_health_damage(dealt);
         self.last_hurt = damage + container.pre_change();

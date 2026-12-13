@@ -67,6 +67,22 @@ pub trait ServerDamageEnvironment<A: HealthAttributes = EntityAttributes>:
     fn damage_pre(&mut self, _container: &mut DamageContainer) -> Result<(), EnvError<Self>> {
         Ok(())
     }
+    /// `DamageWorld::protection_points`. The default answers nothing.
+    fn protection_points(
+        &mut self,
+        _damage: f32,
+        _vanilla_points: Option<f32>,
+    ) -> Result<Option<f32>, EnvError<Self>> {
+        Ok(None)
+    }
+    /// `DamageWorld::after_absorption`. The default answers nothing.
+    fn after_absorption(
+        &mut self,
+        _absorbed: f32,
+        _health_damage: f32,
+    ) -> Result<Option<f32>, EnvError<Self>> {
+        Ok(None)
+    }
 }
 pub struct ServerPlayerDamage<'a, E, A: HealthAttributes = EntityAttributes> {
     attributes: &'a mut A,
@@ -321,6 +337,24 @@ impl<A: HealthAttributes, E: ServerDamageEnvironment<A>> DamageWorld
     fn damage_pre(&mut self, container: &mut DamageContainer) -> Result<(), Self::Error> {
         self.environment
             .damage_pre(container)
+            .map_err(ServerDamageError::Environment)
+    }
+    fn protection_points(
+        &mut self,
+        damage: f32,
+        vanilla_points: Option<f32>,
+    ) -> Result<Option<f32>, Self::Error> {
+        self.environment
+            .protection_points(damage, vanilla_points)
+            .map_err(ServerDamageError::Environment)
+    }
+    fn after_absorption(
+        &mut self,
+        absorbed: f32,
+        health_damage: f32,
+    ) -> Result<Option<f32>, Self::Error> {
+        self.environment
+            .after_absorption(absorbed, health_damage)
             .map_err(ServerDamageError::Environment)
     }
 }

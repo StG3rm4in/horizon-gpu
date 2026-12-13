@@ -189,8 +189,13 @@ pub fn arrow_bonus(m: &Mob) -> ArrowBonus {
 /// (`damage_protection`: 1 per level of Protection, 2 for the specialist
 /// ones, 3 for Feather Falling), capped at 20.
 pub fn protection(m: &Mob, kind: DamageKind) -> f32 {
+    raw_protection(m, kind).min(20.0)
+}
+/// [`protection`] before `CombatRules`' cap of 20, which `living_damage_protection` is told:
+/// 0 with no gear.
+pub fn raw_protection(m: &Mob, kind: DamageKind) -> f32 {
     let Some(g) = gear(m) else { return 0.0 };
-    protection_points(g, kind).min(20.0)
+    protection_points(g, kind)
 }
 pub fn protection_points(g: &Gear, kind: DamageKind) -> f32 {
     // getDamageAfterMagicAbsorb returns before enchantments for #bypasses_effects;

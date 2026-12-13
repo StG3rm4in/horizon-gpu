@@ -1438,6 +1438,56 @@ pub(super) fn damage_pre(
         .expect("scalar damage snapshot");
 }
 
+/// `native_living_damage_protection` for the damage code: the points a listener answered for
+/// the enchantment step `damage_before` entered, none without a listener. The event is built only
+/// when one listens.
+pub(super) fn damage_protection(
+    level: DamageLevel<'_>,
+    hurting: Hurting<'_>,
+    damage_before: f32,
+    vanilla_points: Option<f32>,
+) -> Option<f32> {
+    if !mod_api::__private::listened(mod_api::HookId::LivingDamageProtection) {
+        return None;
+    }
+    let (entity, kind, source) = hurt_server_args(hurting, level.attack());
+    let mut points = None;
+    HitLevel::new(level).native_living_damage_protection(
+        entity,
+        kind,
+        &source,
+        damage_before,
+        vanilla_points,
+        &mut points,
+    );
+    points
+}
+
+/// `native_living_damage_after_absorption` for the damage code: the health damage a listener
+/// left in place of `health_damage`, none without a listener or a change. The event is built only
+/// when one listens.
+pub(super) fn damage_after_absorption(
+    level: DamageLevel<'_>,
+    hurting: Hurting<'_>,
+    absorbed: f32,
+    health_damage: f32,
+) -> Option<f32> {
+    if !mod_api::__private::listened(mod_api::HookId::LivingDamageAfterAbsorption) {
+        return None;
+    }
+    let (entity, kind, source) = hurt_server_args(hurting, level.attack());
+    let mut answer = health_damage;
+    HitLevel::new(level).native_living_damage_after_absorption(
+        entity,
+        kind,
+        &source,
+        absorbed,
+        health_damage,
+        &mut answer,
+    );
+    (answer.to_bits() != health_damage.to_bits()).then_some(answer)
+}
+
 /// `native_living_damage_post` for the damage code.
 pub(super) fn damage_post(
     level: DamageLevel<'_>,
@@ -1587,7 +1637,9 @@ pub(super) fn knockback(level: DamageLevel<'_>, pushed: Hurting<'_>, knock: &mut
 pub(super) const DAMAGE_HOOKS: DamageHooks = DamageHooks {
     invulnerable: Some(invulnerability_check),
     incoming: Some(incoming_damage),
+    protection: Some(damage_protection),
     pre: Some(damage_pre),
+    after_absorption: Some(damage_after_absorption),
     post: Some(damage_post),
     knockback: Some(knockback),
     totem: Some(use_totem),

@@ -4380,11 +4380,16 @@ impl Mob {
         // warden's sonic boom), CombatRules.getDamageAfterMagicAbsorb's
         // enchantment protection (#11308).
         let enchanted = amount > 0.0 && !source.kind.bypasses_enchantments();
+        // The enchantments' raw total, before `CombatRules`' cap of 20, for
+        // `living_damage_protection`.
+        let mut raw_protection = None;
         if enchanted {
-            let epf = gear::protection(self, source.kind);
+            let raw = gear::raw_protection(self, source.kind);
+            let epf = raw.min(20.0);
             if epf > 0.0 {
                 amount *= 1.0 - epf / 25.0;
             }
+            raw_protection = Some(raw);
         }
         amount = container.reduce(
             Reduction::Enchantments,
@@ -4393,6 +4398,19 @@ impl Mob {
             amount,
             enchanted,
         );
+        // `living_damage_protection`: a mod's points replace the step above, its modifiers
+        // included, before the witch's own resistance. `#bypasses_effects` skips the step in
+        // vanilla (`getDamageAfterMagicAbsorb`), and a wolf whose armor takes the hit has none.
+        if after_effects > 0.0
+            && !self.wolf_armor_absorbs(&source)
+            && let Some(points) = level.damage_protection(
+                crate::health::Hurting::Mob(self, &source),
+                after_effects,
+                raw_protection.filter(|_| !source.kind.bypasses_effects()),
+            )
+        {
+            amount = container.replace_protection(after_effects, points);
+        }
         let after_enchantments = amount;
         // Witch.getDamageAfterMagicAbsorb: none from its own doing, else
         // 85% less from `#witch_resistant_to`.
@@ -4438,11 +4456,21 @@ impl Mob {
             dealt = container.capture_inflicted();
         }
         let mut through = 0.0;
+        // A `living_damage_after_absorption` answer: what the health loses and the combat tracker
+        // records instead.
+        let mut answered = None;
         if absorbed {
             self.hurt_wolf_armor(dealt);
         } else {
             through = self.soak_hit(dealt, &source, &container);
-            container.record_reduction(Reduction::Absorption, dealt - through);
+            let soaked = dealt - through;
+            container.record_reduction(Reduction::Absorption, soaked);
+            answered = level.damage_after_absorption(
+                crate::health::Hurting::Mob(self, &source),
+                soaked,
+                through,
+            );
+            through = answered.unwrap_or(through);
             self.health -= through;
         }
         // `lastHurt` takes what Pre left: vanilla's value plus what Pre
@@ -4457,8 +4485,10 @@ impl Mob {
         // LivingEntity.actuallyHurt: a hit that reaches the health is
         // recorded (`CombatTracker.recordDamage`), with the fall it ends;
         // Wolf.actuallyHurt keeps a hit its armor takes out of it.
-        if !absorbed && dealt != 0.0 {
-            self.record_damage(source, dealt);
+        // An answered hit records its answer; otherwise the amount it always recorded.
+        let recorded = answered.unwrap_or(dealt);
+        if !absorbed && recorded != 0.0 {
+            self.record_damage(source, recorded);
         }
         container.record_health_damage(through);
         // LivingEntity.hurtArmor: `Horse` is the only mob that overrides it, and
@@ -6550,6 +6580,9 @@ mod magic_absorb_tests {
 
 #[cfg(test)]
 mod armor_hurt_tests;
+
+#[cfg(test)]
+mod damage_phase_tests;
 
 #[cfg(test)]
 mod allay_damage_identity_tests {

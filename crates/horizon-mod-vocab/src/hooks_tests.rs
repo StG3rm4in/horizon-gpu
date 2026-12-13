@@ -359,6 +359,93 @@ fn living_death_post_hears_the_entity_the_blow_and_the_attacker() {
 }
 
 #[test]
+fn damage_phases_carry_their_answers_through_every_listener() {
+    use std::sync::Mutex;
+    struct PhaseLevel;
+    impl LevelHost for PhaseLevel {}
+    impl LevelRandomHost for PhaseLevel {}
+    type PhaseLog = Arc<Mutex<Vec<(&'static str, f32, Option<f32>)>>>;
+    struct Phases(&'static str, PhaseLog);
+    #[mod_api::__subscriptions]
+    impl Hooks for Phases {
+        fn living_damage_protection(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut LivingDamageProtectionEvent<'_>,
+        ) {
+            let answer = *event.protection_points;
+            self.1
+                .lock()
+                .unwrap()
+                .push((self.0, event.damage_before, answer));
+            // The first listener holds vanilla's raw 24 at 23.75; the next sees its answer.
+            if event.vanilla_points == Some(24.0) && answer.is_none() {
+                *event.protection_points = Some(23.75);
+            }
+        }
+        fn living_damage_after_absorption(
+            &self,
+            _: &mut dyn LevelRandomHost,
+            event: &mut LivingDamageAfterAbsorptionEvent<'_>,
+        ) {
+            self.1.lock().unwrap().push((
+                self.0,
+                event.health_damage,
+                Some(event.new_health_damage),
+            ));
+            event.new_health_damage -= event.absorbed / 4.0;
+        }
+    }
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let source = HurtSource {
+        damage_type: "minecraft:mob_attack",
+        causing: 2,
+        direct: 2,
+        position: None,
+    };
+    let (mut points, mut health) = (None, 2.0);
+    testing::with_dispatch(
+        vec![
+            ModEntry::new("a", Box::new(Phases("a", heard.clone()))),
+            ModEntry::new("b", Box::new(Phases("b", heard.clone()))),
+        ]
+        .into(),
+        || {
+            dispatch_living_damage_protection(
+                &mut PhaseLevel,
+                1,
+                "minecraft:player",
+                &source,
+                6.0,
+                Some(24.0),
+                &mut points,
+            );
+            dispatch_living_damage_after_absorption(
+                &mut PhaseLevel,
+                1,
+                "minecraft:player",
+                &source,
+                4.0,
+                2.0,
+                &mut health,
+            );
+        },
+    );
+    assert_eq!(points, Some(23.75));
+    // Each listener takes a quarter of the 4 hearts off what the last one left.
+    assert_eq!(health, 0.0);
+    assert_eq!(
+        *heard.lock().unwrap(),
+        [
+            ("a", 6.0, None),
+            ("b", 6.0, Some(23.75)),
+            ("a", 2.0, Some(2.0)),
+            ("b", 2.0, Some(1.0)),
+        ]
+    );
+}
+
+#[test]
 fn render_frame_pre_and_post_hear_their_own_moment_with_the_frames_time() {
     use std::{sync::Mutex, time::Duration};
     type FrameReading = (&'static str, Duration, f32, f32);
