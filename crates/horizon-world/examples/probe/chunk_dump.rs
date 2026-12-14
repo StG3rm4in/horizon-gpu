@@ -281,9 +281,33 @@ pub fn main() -> Result<(), Error> {
         Ok(preset) => {
             OverworldGenerator::flat(data.clone(), seed, &flat_preset(&resources, &preset)?, true)?
         }
-        Err(_) => {
-            OverworldGenerator::for_dimension(data.clone(), seed, "minecraft:normal", &dimension)?
-        }
+        // HORIZON_TEST_REGIONS=CELL: the test layout of mod biome regions (`example_layout`, vanilla
+        // biomes only) over the dimension's multi-noise source, cells of CELL quarts (128 as a
+        // world records them, or smaller for more borders). Not a world's layout: a test fixture.
+        Err(_) => match std::env::var("HORIZON_TEST_REGIONS") {
+            Ok(cell) => {
+                let cell: u32 = cell.parse().map_err(|_| "HORIZON_TEST_REGIONS=CELL")?;
+                let layout = horizon_world::worldgen::biome_source::regions::example_layout(
+                    &dimension, cell,
+                )
+                .ok_or("HORIZON_TEST_REGIONS: no test regions in this dimension")?;
+                OverworldGenerator::for_world_with_settings(
+                    data.clone(),
+                    seed,
+                    "minecraft:normal",
+                    &dimension,
+                    true,
+                    None,
+                    Some(Arc::new(layout)),
+                )?
+            }
+            Err(_) => OverworldGenerator::for_dimension(
+                data.clone(),
+                seed,
+                "minecraft:normal",
+                &dimension,
+            )?,
+        },
     };
     let mut worker = generator.worker();
     let old_spec = std::env::var("HORIZON_OLD_CHUNKS").ok();

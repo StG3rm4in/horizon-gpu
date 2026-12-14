@@ -44,8 +44,92 @@ Fallback to the CPU:
 - a chunk that blends with an old world (non-empty blender);
 - an entry without a biome id (the CPU raises the error);
 - a failed region (traversal stack, search without a result, CUDA error);
-- a source that is not multi-noise;
-- legacy randomness (the Nether), as for the density.
+- a source that is not multi-noise, with or without mod biome regions (the End's, a fixed or
+  checkerboard source, a mod's registered source).
+
+Legacy randomness no longer keeps the biomes on the CPU: the Nether's multi-noise source runs on the
+GPU too (NETHER_END.md).
+
+## Mod biome regions
+
+A world whose multi-noise source (Overworld, Nether) has mod biome regions
+(`ResolvedBiomeSource::Regions`, `Registrar::declare_biome_region`, design in
+`docs/design/mod-api/mod-biome-regions.md`) keeps both stages on the GPU: the biome chunks
+(`BiomeGpu::with_regions`) and the biome searches (`LocateGpu::with_regions`, see `locate.rs`). On
+the CPU, `RegionResolver` picks the region that owns each column of quarts (`RegionSelector::owner`,
+selector version 1), then searches the quart in that region's own climate index; the GPU does both.
+
+1. `kbi_owner` (regions.cu, biome_regions.cu), one thread per column: the owner. Cells of `cell`
+   quarts (128 in selector version 1, as the world's saved layout says); the column's cell and the
+   8 around it; each cell draws from `at(cx, 0, cz)` of the stream
+   `from_hash_of("horizon:biome_region").fork_positional()` of the generator's root: Xoroshiro in
+   the Overworld (`aq_at`, `aq_next_int_bound` of random.cu), legacy in the Nether (`lg_at` and a
+   port of `LegacyRandomSource.nextInt(bound)`, power of two and rejection loop). Three draws in
+   that order: jitter x, jitter z (`next_int(cell)`), pick (`next_int(total weight)`). The owner is
+   the nearest jitter point in squared quarts (64-bit, no wrapping for cells of at most 2^30), the
+   first in (dz, dx) order on a tie, as `best.0 > distance` keeps the first. The pick's slot is the
+   first whose cumulative end is above it; the slot's tree is its index (`RegionBiomeSource::routes`:
+   a substituted region's is vanilla's). Only integers: no floating point is involved.
+2. `kbi_search_rg`: `kbi_search` below the root of the column's tree. Every tree (vanilla's index
+   first, then each resolving region's) is in one numbering (`Forest`, biomes.rs): a tree's rows,
+   links and entry ids follow the previous trees', its links moved by as much.
+3. `kbi_order_rg`: `kbi_order` with one previous leaf per tree. A chunk's resolver keeps one climate
+   search per index, each with its own previous leaf, and sends a quart to its column's: the block
+   applies, quart by quart in fill order, the previous leaf of the quart's tree, then sets it.
+
+The biome searches (`kbl_owner`, `kbl_search_rg` in locate_regions.cu) give each answer's tree
+(`LocateSamples::trees`) with its first leaf in that tree's own numbering, and the CPU replays the
+quart with that index's climate search (`/locate biome`, the map previews, the boxes and lists of
+quarts of the structures).
+
+The vanilla path does not change: the region kernels are in files of their own, appended (with
+random.cu) to the biome and search modules of a world with regions only; `generate_biomes` and
+`generate_locate` write the modules they wrote.
+
+On the CPU side, `GpuRegionTrees` (generator.rs) gives the trees, the slots' trees and the cells'
+factory (`RegionSelector::cell_stream`, the Xoroshiro state or the legacy seed). The regions stay on
+the CPU, with a `no biomes on the GPU with mod regions` line, for a selector version other than 1
+(a new version must come with its kernel), more than 64 trees (`REGION_TREES`: one previous leaf
+per tree in `kbi_order_rg`), a selector whose cells draw from another random (none in the engine),
+or a pick the kernels do not take (cell, weights, slots).
+
+Checks (14/12/2026, RTX 3080):
+
+- `the_cell_stream_rebuilds_the_cells_draws` (horizon-world): the stream `cell_stream` names gives
+  every cell's draws and owner, Xoroshiro and legacy roots, on the CPU.
+- `the_generated_stages_compile_with_nvrtc` (horizon-gpu): both region modules compile.
+- `mod_biome_regions_on_the_cpu_and_the_gpu` (horizon-world, ignored: it needs the GPU and both
+  variables): `example_layout` in the Overworld and the Nether, cells of 16 and 128 quarts. Each
+  column's tree from `kbi_owner` against `RegionSelector::owner` over 64 regions of 8 x 8 chunks
+  (around 0, at the world border, where the quarts wrap past `i32`, and 60 spread over 60,000
+  chunks); 18,688 biome chunks against `fill_biomes_cpu`, 0 differ, every index reached;
+  54 `/locate biome` searches from three origins (biomes of the regions, and `mushroom_fields`,
+  vanilla's only), a map preview of 65,536 quarts, a box of 3,200 quarts each searched on its own
+  and 24 lists of 3,249 quarts: the same answers.
+- The probe with `HORIZON_TEST_REGIONS` (16 and 128) on 3 Overworld and 2 Nether zones of 256
+  chunks: everything on the GPU and the GPU test modes byte-identical to the CPU in all 10 cases;
+  4,840 chunks compared in `HORIZON_GPU_BIOMES=test`, 0 mismatches; `HORIZON_GPU_LOCATE=test`:
+  the ocean monument boxes compared, 0 mismatches.
+- The vanilla chain on the same build: probe of `tools/gpu_worldgen.py` (10 zones, 3 dimensions)
+  identical in every mode, vanilla parity with everything on the GPU 0 differences on 785 chunks.
+
+Measurements (14/12/2026). No mod declares regions yet, so the `chunk_dump` probe with
+`HORIZON_TEST_REGIONS=128` stands in for a server: profile `fast`, full phase, one thread, every
+other stage on the GPU, 1,024 chunks a run, two fresh zones (`zone_neuve.sh`), two runs per variant
+and zone in ABBA order. CPU = user + system time of the process, its start and its text dump
+included, so the difference per chunk is the figure to read:
+
+| Zone (chunks) | World | Biomes on the CPU | Biomes on the GPU | Difference |
+|---|---|---|---|---|
+| 468750/−470000 | test regions | 6.10 ms | 5.86 ms | −0.25 ms (−4.0%) |
+| 468750/−470000 | vanilla | 6.12 ms | 5.88 ms | −0.25 ms (−4.0%) |
+| −470625/471250 | test regions | 7.32 ms | 7.06 ms | −0.26 ms (−3.5%) |
+| −470625/471250 | vanilla | 7.82 ms | 7.53 ms | −0.29 ms (−3.7%) |
+
+The regions cost the GPU what vanilla does: 840 to 968 us per region of 8 x 8 chunks with them,
+846 to 893 us without, in the same zones. In the engine test, the biome stage alone of 8,192
+Overworld chunks takes 1,304 ms on the CPU (`fill_biomes_cpu`, 0.16 ms a chunk) and 130 ms through
+the GPU (wall time, the wait included).
 
 ## Variables
 
@@ -54,6 +138,10 @@ Fallback to the CPU:
   `GPU biomes test:` lines are written to latest.log at powers of two, with the first 16 mismatches.
 - `HORIZON_GPU_BIOMES_REGION`: side of a region in chunks (8).
 - `HORIZON_GPU_DUMP_BIOMES=file`: the generated CUDA source.
+- `HORIZON_TEST_REGIONS=CELL` (the `chunk_dump` probe only): the test layout of mod biome regions
+  (`example_layout`: the regions of `docs/modding/examples/src/biome_regions.rs` and a few more, all
+  of vanilla biomes) over the Overworld or the Nether, with cells of CELL quarts. A test fixture,
+  not a world's layout.
 
 ## Checks
 

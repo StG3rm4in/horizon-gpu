@@ -18,14 +18,16 @@ use super::{
     biome_chunk::{BiomeChunk, BiomeRegionError},
     biome_chunks::BiomeChunks,
     biome_source::{
-        BiomeSourceCatalog, BiomeSourceDefinition, ResolvedBiomeSource, regions::RegionLayout,
+        BiomeSourceCatalog, BiomeSourceDefinition, ResolvedBiomeSource,
+        region_selector::{CellStream, RegionBiomeSource},
+        regions::RegionLayout,
     },
     biome_temperature::{BiomeTemperature, BiomeTemperatureSettings},
     carver::{
         CarverCatalog, PlannedCarve, WorldCarver, generate_carving_mask, large_feature_random,
     },
     carving::{CarvedSubstance, CarvingBlocks, apply_carving_mask_shared, apply_carving_mask_with},
-    climate::{ClimateSampler, decode_parameter, quantize},
+    climate::{ClimateIndex, ClimateSampler, decode_parameter, quantize},
     decode_noise,
     density::DensityRegistry,
     generator_structures::Starts,
@@ -451,6 +453,25 @@ fn locate_batches(
         (!batch.is_empty()).then_some(batch)
     })
 }
+/// The index of each answer of a GPU biome search batch among `indices` climate indices
+/// ([`horizon_gpu::LocateSamples::trees`], empty for a single index), checked once for the batch:
+/// Err sends the search to the CPU.
+fn sample_trees(
+    samples: &horizon_gpu::LocateSamples,
+    indices: usize,
+) -> Result<impl Fn(usize) -> usize + '_, String> {
+    let trees = &samples.trees;
+    if (indices > 1 || !trees.is_empty())
+        && (trees.len() != samples.first.len() || trees.iter().any(|&t| t as usize >= indices))
+    {
+        return Err(format!(
+            "{} region trees for {} answers among {indices} indices",
+            trees.len(),
+            samples.first.len()
+        ));
+    }
+    Ok(move |k: usize| trees.get(k).map_or(0, |&t| t as usize))
+}
 /// The planned carvers of 8 x 8 origin chunks (key: origin x >> 3, z >> 3), at (x & 7) * 8 + (z & 7).
 struct OriginBlock {
     plans: Vec<OriginCarvers>,
@@ -504,6 +525,62 @@ impl ChunkWork {
         let lock = Arc::new(Mutex::new(()));
         work.insert(key, Arc::downgrade(&lock));
         lock
+    }
+}
+
+/// What the GPU's biome stages take of a source with mod biome regions: each index's search tree
+/// and its entries' biome ids (vanilla's index first, `u32::MAX` for a name without an id), each
+/// slot's index, and the selector's cells.
+struct GpuRegionTrees<'a> {
+    trees: Vec<(Vec<[i64; 13]>, &'a [(u32, u32)], Vec<u32>)>,
+    routes: Vec<u32>,
+    source: &'a RegionBiomeSource,
+}
+impl<'a> GpuRegionTrees<'a> {
+    fn new(source: &'a RegionBiomeSource, ids: &BTreeMap<String, BiomeId>) -> Self {
+        let trees = (source.indices().iter())
+            .map(|index| {
+                let index = index.parameters();
+                let (spaces, links) = index.tree();
+                let entry_ids = (index.entries().iter())
+                    .map(|(_, name)| ids.get(name).map_or(u32::MAX, |id| id.0))
+                    .collect();
+                (spaces, links, entry_ids)
+            })
+            .collect();
+        Self {
+            trees,
+            routes: source.routes().iter().map(|&route| route as u32).collect(),
+            source,
+        }
+    }
+    fn trees(&self) -> Vec<horizon_gpu::BiomeTree<'_>> {
+        (self.trees.iter())
+            .map(|(spaces, links, entry_ids)| horizon_gpu::BiomeTree {
+                spaces,
+                links,
+                entry_ids,
+            })
+            .collect()
+    }
+    /// Err for a selector the GPU does not reproduce: another version than 1 (regions.cu), or
+    /// cells that draw from another factory than a Xoroshiro or a legacy one.
+    fn pick(&self) -> Result<horizon_gpu::RegionPick<'_>, String> {
+        let selector = self.source.selector();
+        if selector.version() != 1 {
+            return Err(format!("region selector version {}", selector.version()));
+        }
+        let stream = match selector.cell_stream() {
+            Some(CellStream::Xoroshiro { lo, hi }) => horizon_gpu::Positional::Xoroshiro(lo, hi),
+            Some(CellStream::Legacy { seed }) => horizon_gpu::Positional::Legacy(seed),
+            None => return Err("the region cells' random is not one the GPU draws".into()),
+        };
+        Ok(horizon_gpu::RegionPick {
+            stream,
+            cell: selector.cell(),
+            ends: selector.ends(),
+            routes: &self.routes,
+        })
     }
 }
 
@@ -1149,6 +1226,34 @@ where
                         }
                     }
                 }
+                // With mod biome regions: each column's region and its index's tree, on the GPU
+                // too (BiomeGpu::with_regions).
+                (Ok(v @ ("1" | "test")), ResolvedBiomeSource::Regions(layered)) if gpu_enabled => {
+                    let inputs = GpuRegionTrees::new(layered, &data.biome_ids);
+                    let region = std::env::var("HORIZON_GPU_BIOMES_REGION")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(8);
+                    let built = inputs.pick().and_then(|pick| {
+                        horizon_gpu::BiomeGpu::with_regions(
+                            library.compiler(),
+                            climate_roots,
+                            seed,
+                            &inputs.trees(),
+                            &pick,
+                            settings.level_min_y,
+                            settings.level_height,
+                            region,
+                        )
+                    });
+                    match built {
+                        Ok(g) => (Some(g), v == "test"),
+                        Err(e) => {
+                            eprintln!("GPU biomes: no biomes on the GPU with mod regions: {e}");
+                            (None, false)
+                        }
+                    }
+                }
                 _ => (None, false),
             };
         // HORIZON_GPU_LOCATE=1: the biome searches of a multi-noise source on the GPU, whatever
@@ -1167,6 +1272,29 @@ where
                         Ok(g) => (Some(g), v == "test"),
                         Err(e) => {
                             eprintln!("GPU locate: no biome searches on the GPU: {e}");
+                            (None, false)
+                        }
+                    }
+                }
+                // With mod biome regions: each answer comes with its index, whose climate
+                // search replays it (LocateGpu::with_regions).
+                (Ok(v @ ("1" | "test")), ResolvedBiomeSource::Regions(layered)) if gpu_enabled => {
+                    let inputs = GpuRegionTrees::new(layered, &data.biome_ids);
+                    let built = inputs.pick().and_then(|pick| {
+                        horizon_gpu::LocateGpu::with_regions(
+                            library.compiler(),
+                            climate_roots,
+                            seed,
+                            &inputs.trees(),
+                            &pick,
+                        )
+                    });
+                    match built {
+                        Ok(g) => (Some(g), v == "test"),
+                        Err(e) => {
+                            eprintln!(
+                                "GPU locate: no biome searches on the GPU with mod regions: {e}"
+                            );
                             (None, false)
                         }
                     }
@@ -4155,15 +4283,14 @@ where
         search: &BiomeSearch<'_>,
         candidates: &BTreeSet<&str>,
     ) -> Result<Option<(String, [i32; 3])>, String> {
-        let ResolvedBiomeSource::MultiNoise(multi) = &self.source else {
-            return Err("not a multi-noise source".into());
-        };
-        let index = multi.parameters();
+        let indices = self.locate_indices()?;
         // Whether each entry's biome is a candidate, asked once per entry instead of per quart.
-        let allowed: Vec<bool> = index
-            .entries()
-            .iter()
-            .map(|(_, name)| candidates.contains(name.as_str()))
+        let allowed: Vec<Vec<bool>> = (indices.iter())
+            .map(|index| {
+                (index.entries().iter())
+                    .map(|(_, name)| candidates.contains(name.as_str()))
+                    .collect()
+            })
             .collect();
         let ys = out_from_origin(
             search.origin[1],
@@ -4173,7 +4300,7 @@ where
         );
         let layers: Vec<i32> = ys.iter().map(|&y| y >> 2).collect();
         let radius = search.radius.div_euclid(search.horizontal);
-        let mut searcher = index.searcher();
+        let mut searchers: Vec<_> = indices.iter().map(|index| index.searcher()).collect();
         let mut samples = horizon_gpu::LocateSamples::default();
         let (mut columns, mut blocks) = (Vec::new(), Vec::new());
         for offsets in locate_batches(spiral_around(radius), layers.len()) {
@@ -4190,17 +4317,20 @@ where
                 columns.push([x >> 2, z >> 2]);
             }
             gpu.sample_columns(&columns, &layers, &mut samples)?;
+            let trees = sample_trees(&samples, indices.len())?;
             for (c, &[x, z]) in blocks.iter().enumerate() {
                 for (j, &y) in ys.iter().enumerate() {
                     let k = c * ys.len() + j;
                     let target = super::climate::TargetPoint::from_values(samples.fields[k]);
+                    let t = trees(k);
                     // The CPU's resolver passes a quart its search fails on, keeping its leaf.
-                    let Ok(entry) = searcher.find_entry_from_first(target, samples.first[k]) else {
+                    let Ok(entry) = searchers[t].find_entry_from_first(target, samples.first[k])
+                    else {
                         continue;
                     };
-                    if allowed[entry] {
+                    if allowed[t][entry] {
                         gpu.note_search();
-                        return Ok(Some((index.entries()[entry].1.clone(), [x, y, z])));
+                        return Ok(Some((indices[t].entries()[entry].1.clone(), [x, y, z])));
                     }
                 }
             }
@@ -4218,13 +4348,11 @@ where
         gpu: &horizon_gpu::LocateGpu,
         quarts: &[[i32; 3]],
     ) -> Result<Vec<BiomeId>, String> {
-        let ResolvedBiomeSource::MultiNoise(multi) = &self.source else {
-            return Err("not a multi-noise source".into());
-        };
-        let index = multi.parameters();
-        let entries = index.entries();
+        let indices = self.locate_indices()?;
         // Each entry's biome, looked up once.
-        let mut ids: Vec<Option<BiomeId>> = vec![None; entries.len()];
+        let mut ids: Vec<Vec<Option<BiomeId>>> = (indices.iter())
+            .map(|index| vec![None; index.entries().len()])
+            .collect();
         let mut samples = horizon_gpu::LocateSamples::default();
         let mut biomes = Vec::with_capacity(quarts.len());
         for batch in quarts.chunks(horizon_gpu::LOCATE_BATCH) {
@@ -4236,12 +4364,14 @@ where
                     batch.len()
                 ));
             }
-            for (&fields, &first) in samples.fields.iter().zip(&samples.first) {
+            let trees = sample_trees(&samples, indices.len())?;
+            for (k, (&fields, &first)) in samples.fields.iter().zip(&samples.first).enumerate() {
                 let target = super::climate::TargetPoint::from_values(fields);
+                let (t, index) = (trees(k), indices[trees(k)]);
                 biomes.push(
                     match index.searcher().find_entry_from_first(target, first) {
-                        Ok(entry) => *ids[entry].get_or_insert_with(|| {
-                            self.data.biome_id(&entries[entry].1).unwrap_or(BiomeId(0))
+                        Ok(entry) => *ids[t][entry].get_or_insert_with(|| {
+                            (self.data.biome_id(&index.entries()[entry].1)).unwrap_or(BiomeId(0))
                         }),
                         Err(_) => BiomeId(0),
                     },
@@ -4250,6 +4380,18 @@ where
         }
         gpu.note_search();
         Ok(biomes)
+    }
+    /// The climate indices the GPU's biome searches are replayed in, numbered as
+    /// [`horizon_gpu::LocateSamples::trees`]: a multi-noise source's own, or a source with mod
+    /// regions' (vanilla's first, then each resolving region's, as `RegionResolver` routes them).
+    fn locate_indices(&self) -> Result<Vec<&ClimateIndex<String>>, String> {
+        match &self.source {
+            ResolvedBiomeSource::MultiNoise(multi) => Ok(vec![multi.parameters()]),
+            ResolvedBiomeSource::Regions(layered) => Ok((layered.indices().iter())
+                .map(|index| index.parameters())
+                .collect()),
+            _ => Err("not a multi-noise source".into()),
+        }
     }
     /// `noise_biomes` on the CPU, as it always ran: one fresh resolver, the quarts in order.
     fn noise_biomes_cpu(
@@ -4278,22 +4420,21 @@ where
         gpu: &horizon_gpu::LocateGpu,
         quarts: &[[i32; 3]],
     ) -> Result<Vec<Option<String>>, String> {
-        let ResolvedBiomeSource::MultiNoise(multi) = &self.source else {
-            return Err("not a multi-noise source".into());
-        };
-        let index = multi.parameters();
-        let mut searcher = index.searcher();
+        let indices = self.locate_indices()?;
+        let mut searchers: Vec<_> = indices.iter().map(|index| index.searcher()).collect();
         let mut samples = horizon_gpu::LocateSamples::default();
         let mut biomes = Vec::with_capacity(quarts.len());
         for batch in quarts.chunks(horizon_gpu::LOCATE_BATCH) {
             gpu.sample_quarts(batch, &mut samples)?;
+            let trees = sample_trees(&samples, indices.len())?;
             for k in 0..batch.len() {
                 let target = super::climate::TargetPoint::from_values(samples.fields[k]);
+                let t = trees(k);
                 biomes.push(
-                    searcher
+                    searchers[t]
                         .find_entry_from_first(target, samples.first[k])
                         .ok()
-                        .map(|entry| index.entries()[entry].1.clone()),
+                        .map(|entry| indices[t].entries()[entry].1.clone()),
                 );
             }
         }
@@ -4310,13 +4451,11 @@ where
         gpu: &horizon_gpu::LocateGpu,
         lists: &[Vec<[i32; 3]>],
     ) -> Result<Vec<Vec<BiomeId>>, String> {
-        let ResolvedBiomeSource::MultiNoise(multi) = &self.source else {
-            return Err("not a multi-noise source".into());
-        };
-        let index = multi.parameters();
-        let entries = index.entries();
+        let indices = self.locate_indices()?;
         // Each entry's biome, looked up once.
-        let mut ids: Vec<Option<BiomeId>> = vec![None; entries.len()];
+        let mut ids: Vec<Vec<Option<BiomeId>>> = (indices.iter())
+            .map(|index| vec![None; index.entries().len()])
+            .collect();
         let mut samples = horizon_gpu::LocateSamples::default();
         let mut quarts: Vec<[i32; 3]> = Vec::new();
         let mut out = Vec::with_capacity(lists.len());
@@ -4338,15 +4477,18 @@ where
             if samples.fields.len() != n || samples.first.len() != n {
                 return Err(format!("{} answers for {n} quarts", samples.first.len()));
             }
-            let mut answers = samples.fields.iter().zip(&samples.first);
+            let trees = sample_trees(&samples, indices.len())?;
+            let mut answers = (samples.fields.iter().zip(&samples.first)).enumerate();
             for list in group {
-                let mut searcher = index.searcher();
+                let mut searchers: Vec<_> = indices.iter().map(|index| index.searcher()).collect();
                 let biomes: Vec<BiomeId> = (answers.by_ref().take(list.len()))
-                    .map(|(&fields, &first)| {
+                    .map(|(k, (&fields, &first))| {
                         let target = super::climate::TargetPoint::from_values(fields);
-                        match searcher.find_entry_from_first(target, first) {
-                            Ok(entry) => *ids[entry].get_or_insert_with(|| {
-                                self.data.biome_id(&entries[entry].1).unwrap_or(BiomeId(0))
+                        let t = trees(k);
+                        match searchers[t].find_entry_from_first(target, first) {
+                            Ok(entry) => *ids[t][entry].get_or_insert_with(|| {
+                                (self.data.biome_id(&indices[t].entries()[entry].1))
+                                    .unwrap_or(BiomeId(0))
                             }),
                             Err(_) => BiomeId(0),
                         }
@@ -5777,6 +5919,266 @@ mod tests {
             eprintln!("map preview: CPU {cpu_ms:.1} ms, GPU {:.1} ms", ms(started));
             assert_eq!(found, cpu);
         }
+    }
+    /// A world with mod biome regions (`example_layout`, cells of 16 and of 128 quarts): the
+    /// Overworld, whose cells draw from Xoroshiro, and the Nether, from legacy randoms. With
+    /// HORIZON_GPU_BIOMES, each column's region on the GPU (`column_trees`, around 0, at the world
+    /// border and where quarts wrap) against `RegionSelector::owner`, then every biome chunk of
+    /// an area across region borders against the CPU's `fill_biomes_cpu`; with
+    /// HORIZON_GPU_LOCATE, `/locate biome` from several origins, a map preview, a box of quarts
+    /// each searched on its own and the lists of a stronghold ring's squares, against the CPU's
+    /// answers. Every index must be reached. `HORIZON_GPU_BIOMES=1 HORIZON_GPU_LOCATE=1
+    /// HORIZON_RESOURCES=... cargo test -p horizon-world --release --features cuda --lib --
+    /// --ignored --nocapture mod_biome_regions_on_the_cpu_and_the_gpu`
+    #[test]
+    #[ignore = "GPU"]
+    fn mod_biome_regions_on_the_cpu_and_the_gpu() {
+        use crate::worldgen::biome_source::regions::example_layout;
+        use crate::worldgen::structure::start::StartContext as _;
+        fn check<R>(data: &Arc<GeneratorData>, dimension: &str, random: R, cell: u32, area: i32)
+        where
+            R: RandomSource + 'static,
+            R::Positional: Clone + Send + Sync,
+        {
+            let preset: Value =
+                serde_json::from_str(&data.world_presets["minecraft:normal"]).unwrap();
+            let generator_json = &preset["dimensions"][dimension]["generator"];
+            let settings: Value =
+                serde_json::from_str(&data.settings[generator_json["settings"].as_str().unwrap()])
+                    .unwrap();
+            let level = match dimension {
+                "minecraft:the_nether" => (0, 256),
+                _ => (-64, 384),
+            };
+            let layout = example_layout(dimension, cell).expect("a test layout");
+            let pipeline = Arc::new(
+                Pipeline::new(
+                    data.clone(),
+                    12345,
+                    random,
+                    generator_json,
+                    &settings,
+                    false,
+                    Some(level),
+                    Some(&layout),
+                )
+                .expect("pipeline"),
+            );
+            let ResolvedBiomeSource::Regions(layered) = &pipeline.source else {
+                panic!("{dimension}: no regions");
+            };
+            let mut worker = OverworldGenerator {
+                pipeline: pipeline.clone(),
+                noise_clamped: None,
+            }
+            .worker();
+            let name = format!("{dimension}, cells of {cell}");
+            let ms = |started: std::time::Instant| started.elapsed().as_secs_f64() * 1e3;
+            if let Some(bg) = &pipeline.biomes_gpu {
+                let (selector, routes) = (layered.selector(), layered.routes());
+                let mut seen = vec![false; layered.indices().len()];
+                let r = bg.region_side();
+                // Around 0, the world border's chunks, chunks whose quarts wrap past i32, and 60
+                // regions spread over 60,000 chunks.
+                let spread = (0..60).map(|k| (k * 997 - 30_000, 29_000 - k * 1_013));
+                for (cx0, cz0) in [
+                    (-r, -r),
+                    (0, 0),
+                    (1_874_992, -1_875_000),
+                    (536_870_908, -536_870_916),
+                ]
+                .into_iter()
+                .chain(spread)
+                {
+                    let trees = bg.column_trees(cx0, cz0).unwrap().expect("column trees");
+                    for c in 0..r * r {
+                        for (dx, dz) in (0..4).flat_map(|dx| (0..4).map(move |dz| (dx, dz))) {
+                            let quart = |chunk: i32, d: i32| chunk.wrapping_mul(4).wrapping_add(d);
+                            let qx = quart(cx0.wrapping_add(c % r), dx);
+                            let qz = quart(cz0.wrapping_add(c / r), dz);
+                            let expected = routes[selector.owner(qx, qz)];
+                            let k = (c * 16 + dx * 4 + dz) as usize;
+                            assert_eq!(trees[k] as usize, expected, "{name}: quart {qx} {qz}");
+                            seen[expected] = true;
+                        }
+                    }
+                }
+                let (min, height) = (
+                    pipeline.settings.level_min_y,
+                    pipeline.settings.level_height,
+                );
+                let (mut chunks, mut differ) = (0, 0);
+                let (mut gpu_ms, mut cpu_ms) = (0.0, 0.0);
+                for (x0, z0) in [(-area / 2, -area / 2), (-3000, 2500)] {
+                    for z in z0..z0 + area {
+                        for x in x0..x0 + area {
+                            let pos = ChunkPos::new(x, z);
+                            let started = std::time::Instant::now();
+                            let Some(Some(gpu)) = pipeline.gpu_biome_chunk(bg, pos, true) else {
+                                panic!("{name}: no GPU biomes for {pos:?}");
+                            };
+                            gpu_ms += ms(started);
+                            let started = std::time::Instant::now();
+                            let mut cpu = BiomeChunk::new(pos, min, height, BiomeId(0)).unwrap();
+                            (pipeline.fill_biomes_cpu(
+                                &mut worker.state,
+                                pos,
+                                &mut cpu,
+                                &pipeline.blender_at(pos),
+                            ))
+                            .unwrap();
+                            cpu_ms += ms(started);
+                            chunks += 1;
+                            let sections = (height >> 4) as usize;
+                            if let Some(k) =
+                                (0..sections).find(|&k| gpu.section(k) != cpu.section(k))
+                            {
+                                differ += 1;
+                                if differ <= 8 {
+                                    eprintln!("{name}: chunk {pos:?} differs in section {k}");
+                                }
+                            }
+                            for qx in 0..4 {
+                                for qz in 0..4 {
+                                    let owner = selector.owner(x * 4 + qx, z * 4 + qz);
+                                    seen[routes[owner]] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "{name}: {chunks} biome chunks, GPU {gpu_ms:.0} ms, CPU {cpu_ms:.0} ms, \
+                     {differ} differ; indices reached {seen:?}"
+                );
+                assert_eq!(differ, 0, "{name}");
+                assert!(seen.iter().all(|&s| s), "{name}: indices reached {seen:?}");
+            } else {
+                eprintln!("{name}: no GPU biomes");
+            }
+            let Some(gpu) = &pipeline.locate_gpu else {
+                eprintln!("{name}: no GPU biome searches");
+                return;
+            };
+            let biomes: &[&str] = match dimension {
+                "minecraft:the_nether" => &[
+                    "minecraft:basalt_deltas",
+                    "minecraft:warped_forest",
+                    "minecraft:crimson_forest",
+                    "minecraft:soul_sand_valley",
+                ],
+                _ => &[
+                    "minecraft:frozen_peaks",
+                    "minecraft:badlands",
+                    "minecraft:warm_ocean",
+                    "minecraft:dripstone_caves",
+                    "minecraft:mushroom_fields",
+                ],
+            };
+            for &biome in biomes {
+                for origin in [[0, 64, 0], [5000, 40, -3000], [-20000, 100, 12000]] {
+                    let allowed = |candidate: &str| candidate == biome;
+                    let search = BiomeSearch {
+                        allowed: &allowed,
+                        origin,
+                        radius: 6400,
+                        horizontal: 32,
+                        vertical: 64,
+                        min_y: level.0,
+                        max_y: level.0 + level.1 - 1,
+                    };
+                    let candidates: BTreeSet<&str> = (pipeline.source.possible_biomes())
+                        .into_iter()
+                        .filter(|name| allowed(name))
+                        .collect();
+                    let started = std::time::Instant::now();
+                    let cpu = pipeline.closest_biome_cpu(
+                        &mut worker.state,
+                        &search,
+                        &candidates,
+                        usize::MAX,
+                    );
+                    let cpu_ms = ms(started);
+                    let started = std::time::Instant::now();
+                    let found = (pipeline.closest_biome_gpu(gpu, &search, &candidates))
+                        .expect("GPU search");
+                    eprintln!(
+                        "{name}: {biome} from {origin:?}: CPU {cpu_ms:.0} ms, GPU {:.1} ms, \
+                         {cpu:?}",
+                        ms(started)
+                    );
+                    assert_eq!(found, cpu, "{name}: {biome} from {origin:?}");
+                }
+            }
+            // A map preview of 256 x 256 quarts (1,024 blocks a side), in pixel order.
+            let y = (63 - level.0.max(0)) >> 2;
+            let quarts: Vec<[i32; 3]> = (0..256)
+                .flat_map(|row| (0..256).map(move |column| [column - 128, y, row - 128]))
+                .collect();
+            let cpu = pipeline.noise_biomes_cpu(&mut worker.state, &quarts);
+            let found = pipeline
+                .noise_biomes_gpu(gpu, &quarts)
+                .expect("GPU preview");
+            assert_eq!(found, cpu, "{name}: map preview");
+            // A box of quarts, each searched on its own (`all_noise_biomes`).
+            let quarts: Vec<[i32; 3]> = (0..40)
+                .flat_map(|z| (0..40).flat_map(move |x| [[x * 3 - 60, y, z * 3 - 60], [x, 2, -z]]))
+                .collect();
+            let found = pipeline.fresh_biomes_gpu(gpu, &quarts).expect("GPU box");
+            let mut queries = StructureQueries {
+                pipeline: &*pipeline,
+                worker: &mut worker.state,
+                valid: BTreeSet::new(),
+            };
+            let cpu: Vec<BiomeId> = (quarts.iter())
+                .map(|&quart| queries.noise_biome(quart))
+                .collect();
+            assert_eq!(found, cpu, "{name}: box");
+            // Lists of quarts, each with a search of its own (a stronghold ring's squares).
+            let lists: Vec<Vec<[i32; 3]>> = (0..24)
+                .map(|k| {
+                    let (x0, z0) = (k * 70 - 800, 600 - k * 55);
+                    (0..57)
+                        .flat_map(|z| (0..57).map(move |x| [x0 + x, 0, z0 + z]))
+                        .collect()
+                })
+                .collect();
+            let found = (pipeline.noise_biome_lists_gpu(gpu, &lists)).expect("GPU lists");
+            let cpu: Vec<Vec<BiomeId>> = lists.iter().map(|l| queries.noise_biomes(l)).collect();
+            assert_eq!(found, cpu, "{name}: lists");
+            eprintln!("{name}: map preview, box and lists identical");
+        }
+        let Some(data) = prepared_data() else {
+            return;
+        };
+        check(
+            &data,
+            "minecraft:overworld",
+            XoroshiroRandom::new(12345),
+            16,
+            24,
+        );
+        check(
+            &data,
+            "minecraft:overworld",
+            XoroshiroRandom::new(12345),
+            128,
+            64,
+        );
+        check(
+            &data,
+            "minecraft:the_nether",
+            LegacyRandom::new(12345),
+            16,
+            24,
+        );
+        check(
+            &data,
+            "minecraft:the_nether",
+            LegacyRandom::new(12345),
+            128,
+            64,
+        );
     }
     /// The stronghold rings' 128 squares of seed 1234 (3,249 quarts each) on the CPU, one
     /// `noise_biomes` call a square as the ring searches make them, and, with HORIZON_GPU_LOCATE

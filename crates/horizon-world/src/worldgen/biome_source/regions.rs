@@ -80,3 +80,112 @@ pub struct RegionLayout {
     pub selector: SelectorParams,
     pub regions: Vec<LayoutRegion>,
 }
+
+/// A test layout, not for worlds: the regions of the example mod
+/// (`docs/modding/examples/src/biome_regions.rs`) and a few more, all of vanilla biomes so that
+/// every generator knows them, for the probe (`HORIZON_TEST_REGIONS`) and the GPU's tests. In the
+/// Overworld: the example's `frostlands` (weight 5), a `drylands` (3) and a substituted region
+/// (2); in the Nether: the example's `ashlands` (5) and a `forests` region (4). `cell` is the cell
+/// width in quarts (128 in selector version 1; smaller cells put more borders in a small area).
+/// None for another dimension.
+#[doc(hidden)]
+pub fn example_layout(dimension: &str, cell: u32) -> Option<RegionLayout> {
+    let all = (-1.0, 1.0);
+    let point = |biome: &str, intervals: [(f32, f32); 6], offset: f32| RegionPoint {
+        biome: biome.to_owned(),
+        intervals,
+        offset,
+    };
+    // The example's surface point: every temperature and weirdness, at depth 0.
+    let surface = |biome: &str, humidity, continentalness, erosion| {
+        point(
+            biome,
+            [all, humidity, continentalness, erosion, (0.0, 0.0), all],
+            0.0,
+        )
+    };
+    // Vanilla's Nether point: every interval a single value.
+    let nether = |biome: &str, temperature: f32, humidity: f32, offset| {
+        let at = |v| (v, v);
+        let zero = (0.0, 0.0);
+        point(
+            biome,
+            [at(temperature), at(humidity), zero, zero, zero, zero],
+            offset,
+        )
+    };
+    let region = |id: &str, weight, points| LayoutRegion {
+        owner: "test".to_owned(),
+        id: format!("test:{id}"),
+        weight,
+        points,
+        substituted: false,
+    };
+    let inland = (-0.11, 1.0);
+    let regions = match dimension {
+        "minecraft:overworld" => vec![
+            region(
+                "frostlands",
+                5,
+                vec![
+                    surface("minecraft:frozen_ocean", all, (-1.05, -0.19), all),
+                    surface("minecraft:snowy_beach", all, (-0.19, -0.11), all),
+                    surface("minecraft:frozen_peaks", all, inland, (-1.0, -0.78)),
+                    surface("minecraft:snowy_slopes", all, inland, (-0.78, -0.375)),
+                    surface("minecraft:snowy_taiga", (0.1, 1.0), inland, (-0.375, 1.0)),
+                    surface("minecraft:snowy_plains", (-1.0, 0.1), inland, (-0.375, 1.0)),
+                ],
+            ),
+            region(
+                "drylands",
+                3,
+                vec![
+                    surface("minecraft:warm_ocean", all, (-1.2, -0.19), all),
+                    surface("minecraft:desert", (-1.0, 0.0), inland, all),
+                    surface("minecraft:badlands", (0.0, 1.0), inland, (-1.0, 0.0)),
+                    surface("minecraft:savanna", (0.0, 1.0), inland, (0.0, 1.0)),
+                    point(
+                        "minecraft:dripstone_caves",
+                        [all, all, (0.8, 1.0), all, (0.2, 0.9), all],
+                        0.0,
+                    ),
+                ],
+            ),
+            LayoutRegion {
+                substituted: true,
+                ..region(
+                    "missing",
+                    2,
+                    vec![surface("minecraft:mushroom_fields", all, all, all)],
+                )
+            },
+        ],
+        "minecraft:the_nether" => vec![
+            region(
+                "ashlands",
+                5,
+                vec![
+                    nether("minecraft:basalt_deltas", -0.5, 0.0, 0.175),
+                    nether("minecraft:soul_sand_valley", 0.0, -0.5, 0.0),
+                ],
+            ),
+            region(
+                "forests",
+                4,
+                vec![
+                    nether("minecraft:crimson_forest", 0.4, 0.0, 0.0),
+                    nether("minecraft:warped_forest", 0.0, 0.5, 0.375),
+                    nether("minecraft:nether_wastes", 0.0, 0.0, 0.1),
+                ],
+            ),
+        ],
+        _ => return None,
+    };
+    Some(RegionLayout {
+        selector: SelectorParams {
+            cell,
+            ..SelectorParams::current()
+        },
+        regions,
+    })
+}

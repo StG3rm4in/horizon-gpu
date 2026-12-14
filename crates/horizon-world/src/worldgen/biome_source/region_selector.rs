@@ -39,13 +39,28 @@ impl std::error::Error for RegionError {}
 
 type CellDraw = dyn Fn(i32, i32) -> [i32; 3] + Send + Sync;
 
+/// The positional factory the cells' randoms come from (`from_hash_of(salt).fork_positional()` of
+/// the generator's root), for another evaluator of [`RegionSelector::owner`] (the GPU's biomes):
+/// cell `(x, z)` draws from its `at(x, 0, z)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellStream {
+    /// A Xoroshiro factory's two state words.
+    Xoroshiro { lo: u64, hi: u64 },
+    /// A legacy factory's seed (`LegacyPositionalRandomFactory`).
+    Legacy { seed: i64 },
+}
+
 /// Which slot owns each column: slot 0 is vanilla, slot `i + 1` the layout's region `i`.
 pub struct RegionSelector {
+    /// The selector version the layout recorded (only 1 runs).
+    version: u32,
     cell: i32,
     /// Each slot's exclusive end on the cumulative weight line.
     ends: Vec<i32>,
     /// A cell's jitter x, jitter z and weight pick, drawn in that order.
     draw: Box<CellDraw>,
+    /// The factory `draw` reads, when it is one another evaluator can reproduce.
+    stream: Option<CellStream>,
 }
 impl std::fmt::Debug for RegionSelector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,6 +107,11 @@ impl RegionSelector {
             return Err(RegionError::Weight);
         }
         let stream = root.from_hash_of(&params.salt).fork_positional();
+        let cells = match (stream.xoroshiro_state(), stream.legacy_seed()) {
+            (Some((lo, hi)), _) => Some(CellStream::Xoroshiro { lo, hi }),
+            (None, Some(seed)) => Some(CellStream::Legacy { seed }),
+            (None, None) => None,
+        };
         let draw = move |x, z| {
             let mut random = stream.at(BlockPos::new(x, 0, z));
             let mut next = |bound| {
@@ -102,10 +122,30 @@ impl RegionSelector {
             [next(cell), next(cell), next(total)]
         };
         Ok(Self {
+            version: params.version,
             cell,
             ends,
             draw: Box::new(draw),
+            stream: cells,
         })
+    }
+    /// The selector version: another evaluator of [`Self::owner`] (the GPU's) runs only the
+    /// versions it reproduces.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+    /// The cell width in quarts.
+    pub fn cell(&self) -> i32 {
+        self.cell
+    }
+    /// Each slot's exclusive end on the cumulative weight line, vanilla's slot first: a pick's
+    /// slot is the first whose end is above it.
+    pub fn ends(&self) -> &[i32] {
+        &self.ends
+    }
+    /// The factory of the cells' randoms; None when they come from anything else (a test's).
+    pub fn cell_stream(&self) -> Option<CellStream> {
+        self.stream
     }
     /// The cell's jitter point in quarts and the slot its pick chose.
     fn seed(&self, cell_x: i64, cell_z: i64) -> (i64, i64, usize) {
@@ -185,6 +225,15 @@ impl RegionBiomeSource {
     }
     pub fn selector(&self) -> &RegionSelector {
         &self.selector
+    }
+    /// Vanilla's index first, then each resolving region's, in layout order.
+    pub fn indices(&self) -> &[MultiNoiseBiomeSource] {
+        &self.indices
+    }
+    /// Per slot (vanilla's, then the layout's regions), its index in [`Self::indices`]; a
+    /// substituted region's is vanilla's, 0.
+    pub fn routes(&self) -> &[usize] {
+        &self.routes
     }
     /// Vanilla's biomes in its parameter order, then each resolving region's.
     pub fn biomes(&self) -> impl Iterator<Item = &str> {
@@ -290,12 +339,14 @@ mod cache_tests {
             ],
             routes: vec![0],
             selector: RegionSelector {
+                version: 1,
                 cell: 8,
                 ends: vec![10],
                 draw: Box::new(move |_, _| {
                     calls.fetch_add(1, Ordering::Relaxed);
                     [0, 0, 0]
                 }),
+                stream: None,
             },
         };
         let climate = ClimateSampler::new(std::array::from_fn(|_| {
@@ -320,9 +371,11 @@ mod cache_tests {
     #[test]
     fn a_tie_keeps_the_first_cell_and_a_slot_end_belongs_to_the_next_slot() {
         let selector = RegionSelector {
+            version: 1,
             cell: 8,
             ends: vec![10, 11],
             draw: Box::new(|x, _| [0, 0, if x < 0 { 10 } else { 9 }]),
+            stream: None,
         };
         assert_eq!(selector.seed(-1, 0), (-8, 0, 1));
         assert_eq!(selector.seed(0, 0), (0, 0, 0));

@@ -1556,6 +1556,36 @@ pub(crate) fn generate_biomes(c: &DensityCompiler, roots: [FunctionId; 6], seed:
     ))
 }
 
+const REGIONS: &str = include_str!("regions.cu");
+const BIOME_REGIONS: &str = include_str!("biome_regions.cu");
+const LOCATE_REGIONS: &str = include_str!("locate_regions.cu");
+
+/// [`generate_biomes`] with the kernels of mod biome regions after it (random.cu, regions.cu,
+/// biome_regions.cu): a world without regions keeps `generate_biomes`' module as it was.
+pub(crate) fn generate_biome_regions(
+    c: &DensityCompiler,
+    roots: [FunctionId; 6],
+    seed: i64,
+) -> R<String> {
+    Ok(format!(
+        "{}\n{RANDOM}\n{REGIONS}\n{BIOME_REGIONS}",
+        generate_biomes(c, roots, seed)?
+    ))
+}
+
+/// [`generate_locate`] with the kernels of mod biome regions after it (random.cu, regions.cu,
+/// locate_regions.cu): a world without regions keeps `generate_locate`'s module as it was.
+pub(crate) fn generate_locate_regions(
+    c: &DensityCompiler,
+    roots: [FunctionId; 6],
+    seed: i64,
+) -> R<String> {
+    Ok(format!(
+        "{}\n{RANDOM}\n{REGIONS}\n{LOCATE_REGIONS}",
+        generate_locate(c, roots, seed)?
+    ))
+}
+
 const LOCATE: &str = include_str!("locate.cu");
 
 /// CUDA of the biome searches (`LocateGpu`): the six climate roots at listed Y quarts of a column

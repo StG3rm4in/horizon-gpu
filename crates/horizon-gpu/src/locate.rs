@@ -35,6 +35,24 @@ pub const LOCATE_BATCH: usize = 1 << 19;
 pub struct LocateSamples {
     pub fields: Vec<[f32; 6]>,
     pub first: Vec<u32>,
+    /// With mod biome regions ([`LocateGpu::with_regions`]): per quart, the tree of its column,
+    /// whose numbering `first` is in. Empty without.
+    pub trees: Vec<u32>,
+}
+
+/// The region kernels and the pick of a world with mod biome regions.
+struct Regions {
+    k_owner: CudaFunction,
+    k_search: CudaFunction,
+    /// Each tree's root, in the trees' common numbering.
+    tr: CudaSlice<u32>,
+    ends: CudaSlice<i32>,
+    rt: CudaSlice<u32>,
+    legacy: i32,
+    lo: u64,
+    hi: u64,
+    cell: i32,
+    slots: i32,
 }
 
 /// One batch's buffers, at the largest batch: the columns' quarts, the Y quarts, the fields and
@@ -49,6 +67,8 @@ struct Resources {
     h_qf: PinnedHostSlice<f32>,
     h_best: PinnedHostSlice<i32>,
     h_err: PinnedHostSlice<i32>,
+    /// With mod biome regions: each column's tree, each quart's on the GPU and for its readback.
+    trees: Option<(CudaSlice<i32>, CudaSlice<i32>, PinnedHostSlice<i32>)>,
 }
 
 #[derive(Default)]
@@ -77,6 +97,8 @@ pub struct LocateGpu {
     /// (a tree too deep) only sends its batch there.
     broken: AtomicBool,
     stats: Stats,
+    /// A world with mod biome regions: `e` and `l` hold every tree.
+    regions: Option<Regions>,
 }
 impl std::fmt::Debug for LocateGpu {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -161,6 +183,67 @@ impl LocateGpu {
             pool: Mutex::new(Vec::new()),
             broken: AtomicBool::new(false),
             stats: Stats::default(),
+            regions: None,
+        })
+    }
+    /// [`Self::new`] for a multi-noise source with mod biome regions: `trees`, vanilla's index
+    /// first, then each resolving region's (their entry ids are not read), and `pick`, which tree
+    /// each column searches. Each answer then comes with its tree ([`LocateSamples::trees`]),
+    /// whose climate search the caller replays it with. See locate_regions.cu.
+    pub fn with_regions(
+        compiler: &DensityCompiler,
+        roots: [FunctionId; 6],
+        seed: i64,
+        trees: &[crate::BiomeTree],
+        pick: &crate::RegionPick,
+    ) -> Result<Self, String> {
+        pick.check(trees.len())?;
+        let forest = crate::biomes::Forest::new(trees, false)?;
+        let domain = compiler.boxed_density_domain(seed)?;
+        let src =
+            codegen::generate_locate_regions(compiler, roots, seed).map_err(|e| e.to_string())?;
+        if let Some(f) = std::env::var_os("HORIZON_GPU_DUMP_LOCATE") {
+            let _ = std::fs::write(f, &src);
+        }
+        let ctx = context()?;
+        let (major, min) = ctx.compute_capability().ctx("GPU compute capability")?;
+        let arch: &'static str = Box::leak(format!("sm_{major}{min}").into_boxed_str());
+        let module = load_module(&ctx, &src, arch).ctx("locate region module")?;
+        let k_climate = module.load_function("kbl_climate").ctx("kbl_climate")?;
+        let k_search = module.load_function("kbl_search").ctx("kbl_search")?;
+        let k_owner = module.load_function("kbl_owner").ctx("kbl_owner")?;
+        let k_search_rg = module.load_function("kbl_search_rg").ctx("kbl_search_rg")?;
+        let st = ctx.new_stream().ctx("CUDA stream")?;
+        let e = st.clone_htod(&forest.e).ctx("climate trees")?;
+        let l = st.clone_htod(&forest.l).ctx("tree links")?;
+        let tr = st.clone_htod(&forest.roots).ctx("tree roots")?;
+        let ends = st.clone_htod(pick.ends).ctx("region weights")?;
+        let rt = st.clone_htod(pick.routes).ctx("region routes")?;
+        st.synchronize().ctx("climate trees")?;
+        let (legacy, lo, hi) = pick.words();
+        Ok(Self {
+            domain,
+            ctx,
+            _module: module,
+            k_climate,
+            k_search,
+            e,
+            l,
+            pool: Mutex::new(Vec::new()),
+            broken: AtomicBool::new(false),
+            stats: Stats::default(),
+            regions: Some(Regions {
+                k_owner,
+                k_search: k_search_rg,
+                tr,
+                ends,
+                rt,
+                legacy,
+                lo,
+                hi,
+                cell: pick.cell,
+                slots: pick.ends.len() as i32,
+            }),
         })
     }
     /// A search or a map preview answered from the GPU's batches.
@@ -201,6 +284,14 @@ impl LocateGpu {
                 .ctx("host buffer")?,
             h_best: pinned_i32(n)?,
             h_err: pinned_i32(1)?,
+            trees: match &self.regions {
+                Some(_) => Some((
+                    st.alloc_zeros::<i32>(n).ctx("column trees")?,
+                    st.alloc_zeros::<i32>(n).ctx("quart trees")?,
+                    pinned_i32(n)?,
+                )),
+                None => None,
+            },
             st,
         })
     }
@@ -234,6 +325,7 @@ impl LocateGpu {
     ) -> Result<(), String> {
         out.fields.clear();
         out.first.clear();
+        out.trees.clear();
         let nqy = if own { 1 } else { layers.len() };
         let n = columns.len().saturating_mul(nqy);
         if n == 0 {
@@ -278,12 +370,34 @@ impl LocateGpu {
             unsafe { b.launch(config(columns.len(), 32)) }
                 .ctx("climate")
                 .map_err(cuda)?;
-            let mut b = st.launch_builder(&self.k_search);
-            b.arg(&ni).arg(&res.qf).arg(&mut res.best);
-            b.arg(&self.e).arg(&self.l).arg(&mut res.err);
-            unsafe { b.launch(config(n, 128)) }
-                .ctx("search")
-                .map_err(cuda)?;
+            match (&self.regions, &mut res.trees) {
+                (Some(rg), Some((owners, trees, _))) => {
+                    let mut b = st.launch_builder(&rg.k_owner);
+                    b.arg(&res.xz).arg(&ncol);
+                    b.arg(&rg.legacy).arg(&rg.lo).arg(&rg.hi).arg(&rg.cell);
+                    b.arg(&rg.ends).arg(&rg.slots).arg(&rg.rt).arg(&mut *owners);
+                    unsafe { b.launch(config(columns.len(), 64)) }
+                        .ctx("column trees")
+                        .map_err(cuda)?;
+                    let mut b = st.launch_builder(&rg.k_search);
+                    b.arg(&ni).arg(&nqy).arg(&own).arg(&res.qf);
+                    b.arg(&mut res.best).arg(&mut *trees);
+                    b.arg(&self.e).arg(&self.l).arg(&*owners).arg(&rg.tr);
+                    b.arg(&mut res.err);
+                    unsafe { b.launch(config(n, 128)) }
+                        .ctx("search")
+                        .map_err(cuda)?;
+                }
+                (Some(_), None) => return Err(cuda("no tree buffers".into())),
+                (None, _) => {
+                    let mut b = st.launch_builder(&self.k_search);
+                    b.arg(&ni).arg(&res.qf).arg(&mut res.best);
+                    b.arg(&self.e).arg(&self.l).arg(&mut res.err);
+                    unsafe { b.launch(config(n, 128)) }
+                        .ctx("search")
+                        .map_err(cuda)?;
+                }
+            }
             let h = res.h_qf.as_mut_slice().ctx("host buffer").map_err(cuda)?;
             st.memcpy_dtoh(&res.qf.slice(0..6 * n), &mut h[..6 * n])
                 .ctx("field readback")
@@ -292,6 +406,12 @@ impl LocateGpu {
             st.memcpy_dtoh(&res.best.slice(0..n), &mut h[..n])
                 .ctx("leaf readback")
                 .map_err(cuda)?;
+            if let Some((_, trees, h_trees)) = &mut res.trees {
+                let h = h_trees.as_mut_slice().ctx("host buffer").map_err(cuda)?;
+                st.memcpy_dtoh(&trees.slice(0..n), &mut h[..n])
+                    .ctx("tree readback")
+                    .map_err(cuda)?;
+            }
             st.memcpy_dtoh(
                 &res.err,
                 res.h_err.as_mut_slice().ctx("host buffer").map_err(cuda)?,
@@ -307,6 +427,10 @@ impl LocateGpu {
             out.fields.extend_from_slice(fields.as_chunks::<6>().0);
             let best = &res.h_best.as_slice().ctx("host buffer").map_err(cuda)?[..n];
             out.first.extend(best.iter().map(|&b| b as u32));
+            if let Some((_, _, h_trees)) = &res.trees {
+                let trees = &h_trees.as_slice().ctx("host buffer").map_err(cuda)?[..n];
+                out.trees.extend(trees.iter().map(|&t| t as u32));
+            }
             Ok(())
         })();
         let ns = t.elapsed().as_nanos() as u64;
@@ -323,6 +447,7 @@ impl LocateGpu {
                 self.stats.errors.fetch_add(1, Relaxed);
                 out.fields.clear();
                 out.first.clear();
+                out.trees.clear();
                 let _ = res.st.synchronize();
                 if cuda {
                     self.broken.store(true, Relaxed);

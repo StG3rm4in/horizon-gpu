@@ -48,6 +48,9 @@
 //! Outside chunk generation, `locate` answers the biome searches of the tick thread
 //! (`HORIZON_GPU_LOCATE`: `/locate biome`, `findClosestBiome3d`, the map previews) with the
 //! climate of the biome stage, for the CPU to replay in each search's order.
+//!
+//! Both also take a multi-noise source with mod biome regions (`with_regions`): which region
+//! owns each column (regions.cu) and the search in that region's climate tree. See BIOMES.md.
 mod biomes;
 pub mod boxed_density;
 mod caves;
@@ -65,7 +68,7 @@ mod cuda_off;
 #[cfg(not(feature = "cuda"))]
 use cuda_off as cuda;
 
-pub use biomes::{BiomeGpu, BiomeTree};
+pub use biomes::{BiomeGpu, BiomeTree, REGION_TREES, RegionPick};
 pub use exposure::{ExposureGpu, RAY_HIT, RAY_MISS, RAY_OUTSIDE, RayCube, RayShapes};
 pub use geodes::{
     GEODE_CRACK, GEODE_EMPTY, GEODE_FILL, GEODE_INNER, GEODE_MIDDLE, GEODE_OUTER, GEODE_SIDE,
@@ -3336,6 +3339,14 @@ mod nvrtc_tests {
         codegen(
             "the biomes",
             super::codegen::generate_biomes(&compiler, [root; 6], 0),
+        );
+        codegen(
+            "the biomes with mod regions",
+            super::codegen::generate_biome_regions(&compiler, [root; 6], 0),
+        );
+        codegen(
+            "the biome searches with mod regions",
+            super::codegen::generate_locate_regions(&compiler, [root; 6], 0),
         );
         codegen(
             "the point roots",

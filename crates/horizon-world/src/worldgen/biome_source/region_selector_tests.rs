@@ -382,3 +382,64 @@ fn selector_version_one_has_literal_seeded_draws_and_owners() {
         assert_eq!(selector.owner(x, z), expected, "quart {x}, {z}");
     }
 }
+
+/// `cell_stream` names the factory the cells draw from, for both generators' roots: a cell's
+/// draws from `at(x, 0, z)` of a factory rebuilt from it give its jitter point and slot.
+#[test]
+fn the_cell_stream_rebuilds_the_cells_draws() {
+    use super::region_selector::CellStream;
+    use horizon_core::random::{LegacyPositionalRandom, LegacyRandom};
+    fn check<P>(root: &P, legacy: bool)
+    where
+        P: PositionalRandom,
+        <P::Source as RandomSource>::Positional: Send + Sync + 'static,
+    {
+        let selector = RegionSelector::new(
+            &layout(10, vec![region("a", 1), region("b", 3), region("c", 7)]),
+            root,
+        )
+        .unwrap();
+        let draw = |x: i32, z: i32| -> [i32; 3] {
+            fn three<R: RandomSource>(mut random: R) -> [i32; 3] {
+                [8, 8, 21].map(|bound| random.next_int_bound(bound).unwrap())
+            }
+            let at = BlockPos::new(x, 0, z);
+            match selector.cell_stream() {
+                Some(CellStream::Xoroshiro { lo, hi }) if !legacy => {
+                    three(XoroshiroPositionalRandom::new(lo, hi).at(at))
+                }
+                Some(CellStream::Legacy { seed }) if legacy => {
+                    three(LegacyPositionalRandom::new(seed).at(at))
+                }
+                other => panic!("legacy {legacy}: stream {other:?}"),
+            }
+        };
+        assert_eq!(selector.version(), 1);
+        assert_eq!(selector.cell(), 8);
+        assert_eq!(selector.ends(), [10, 11, 14, 21]);
+        for (x, z) in [(0, 0), (-1, 0), (2, -3), (i32::MAX, i32::MIN), (-77, 1234)] {
+            let [_, _, pick] = draw(x, z);
+            let slot = selector.ends().iter().position(|&end| pick < end).unwrap();
+            assert_eq!(selector.cell_slot(x, z), slot, "cell {x} {z}");
+        }
+        for [x, z] in columns() {
+            let (qx, qz) = (i64::from(x), i64::from(z));
+            let (cx, cz) = (qx.div_euclid(8), qz.div_euclid(8));
+            let mut best = (i64::MAX, 0);
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let [jx, jz, pick] = draw((cx + dx) as i32, (cz + dz) as i32);
+                    let (px, pz) = ((cx + dx) * 8 + i64::from(jx), (cz + dz) * 8 + i64::from(jz));
+                    let distance = (px - qx).pow(2) + (pz - qz).pow(2);
+                    if distance < best.0 {
+                        let slot = selector.ends().iter().position(|&end| pick < end).unwrap();
+                        best = (distance, slot);
+                    }
+                }
+            }
+            assert_eq!(selector.owner(x, z), best.1, "legacy {legacy}: {x} {z}");
+        }
+    }
+    check(&root(42), false);
+    check(&LegacyRandom::new(42).fork_positional(), true);
+}
