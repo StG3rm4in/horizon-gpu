@@ -903,6 +903,27 @@ impl Game<'_> {
             _ => None,
         }
     }
+    /// The entity a click names, for the mod hooks of `Player.interactOn`
+    /// (`entity_interact_specific`, `entity_interact`): `level_entity` with
+    /// the players kept (`ServerLevel.getEntity` finds them), so that a click
+    /// on another player reaches the hooks as one on a mob does. Fishing
+    /// hooks and dragon parts stay out, as in `level_entity`.
+    pub(in crate::game) fn level_entity_or_player(&self, id: i32) -> Option<Target> {
+        let id = id as u32;
+        match self.server_resident_entity(id) {
+            horizon_client::join_seq::residency::table::EntityLookup::Found { location, value }
+                if location.owner.dimension == self.dim.key()
+                    && !matches!(
+                        location.owner.kind,
+                        horizon_client::join_seq::residency::Kind::Hook
+                            | horizon_client::join_seq::residency::Kind::DragonPart
+                    ) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
     /// `ServerLevel.getEntityOrPart` for a part: the `EnderDragonPart` of the
     /// level in place with this network id. `level_entity` does not find it,
     /// as `Level.getEntity` does not: no selector or command reaches a part.

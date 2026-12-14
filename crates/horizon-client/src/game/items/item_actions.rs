@@ -105,10 +105,11 @@ impl Game<'_> {
             },
         };
         // The mod hooks hear no natural fence knot (#13036): its click
-        // keeps the knot's own path below.
+        // keeps the knot's own path below. They hear a click on another
+        // player, as NeoForge's EntityInteract does.
         if let Some(id) = named
             && let Some(entity) = self
-                .level_entity(id)
+                .level_entity_or_player(id)
                 .filter(|t| !matches!(t, commands::Target::Knot(_)))
         {
             // The point clicked, measured from the entity's position: a

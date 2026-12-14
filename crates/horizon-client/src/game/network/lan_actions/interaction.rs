@@ -204,15 +204,9 @@ impl Game<'_> {
     }
 
     pub(in crate::game) fn guest_target_box(&self, gi: usize, id: i32) -> Option<Aabb> {
-        let host = self.lan.as_ref()?;
-        let conn = host.hub.guests[gi].conn;
-        if let Some(g) = host
-            .hub
-            .guests
-            .simulation_iter()
-            .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
-        {
-            return Some(g.bounds());
+        self.lan.as_ref()?;
+        if let Some(b) = self.other_player_box(gi, id) {
+            return Some(b);
         }
         if let Some(m) = self.mobs.iter().find(|m| m.id as i32 == id) {
             return Some(m.bounds());
@@ -240,6 +234,47 @@ impl Game<'_> {
             .iter()
             .find(|p| p.id != 0 && p.id as i32 == id)
             .map(|p| p.bounds())
+    }
+
+    /// The box of the player whose entity id is `id`, another than the guest at `gi`, placed
+    /// in the level in place: what that guest's click on another player is checked against
+    /// and aimed at.
+    pub(super) fn other_player_box(&self, gi: usize, id: i32) -> Option<Aabb> {
+        let host = self.lan.as_ref()?;
+        let conn = host.hub.guests[gi].conn;
+        host.hub
+            .guests
+            .simulation_iter()
+            .find(|g| g.entity_id == id && g.conn != conn && host.hub.here(g))
+            .map(|g| g.bounds())
+    }
+
+    /// Aim the swapped-in player at another player of the level in place, as
+    /// `look_at_entity` aims at a mob (it knows no player): at a point of
+    /// their box the eyes see. `handleInteract` takes a click on any entity,
+    /// a player included. Returns where it aims and the eye; None when `id`
+    /// is no other player here.
+    pub(super) fn look_at_other_player(
+        &mut self,
+        gi: usize,
+        id: i32,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let b = self.other_player_box(gi, id)?;
+        let eye = {
+            let g = &self.lan.as_ref()?.hub.guests[gi];
+            [g.position[0], g.position[1] + g.eye_height(), g.position[2]]
+        };
+        let (lo, hi) = (b.min_position(), b.max_position());
+        let centre = visible_aim_point(eye, [lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z], |p| {
+            self.block_between(eye, p)
+        });
+        let d = [centre[0] - eye[0], centre[1] - eye[1], centre[2] - eye[2]];
+        let horizontal = (d[0] * d[0] + d[2] * d[2]).sqrt();
+        self.lan.as_mut()?.hub.guests.update(gi, |g| {
+            g.yaw = (-d[0].atan2(d[2])).to_degrees() as f32;
+            g.pitch = (-d[1].atan2(horizontal)).to_degrees() as f32;
+        });
+        Some((centre, eye))
     }
 
     /// The fence of the knot whose entity id is `id` (`lan_assign_ids`).
@@ -489,7 +524,12 @@ impl Game<'_> {
         let before = host.hub.guests[gi].vehicle;
         // Packet interactions aim the server's ray at the clicked entity. A fake already
         // supplies its own viewpoint; its explicit target must not change that rotation.
-        if !host.hub.guests[gi].is_fake() && self.look_at_entity(gi, id, Some(location)).is_none() {
+        // `look_at_entity` knows no player: a click on another player is aimed
+        // at as one on a mob, and goes on to the mods' interaction hooks.
+        if !host.hub.guests[gi].is_fake()
+            && self.look_at_entity(gi, id, Some(location)).is_none()
+            && self.look_at_other_player(gi, id).is_none()
+        {
             return Ok(false);
         }
         let target = InteractTarget { id, location };
@@ -716,3 +756,7 @@ impl Game<'_> {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/player_interact_tests.rs"]
+mod player_interact_tests;
