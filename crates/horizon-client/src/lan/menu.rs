@@ -300,16 +300,14 @@ impl Slots {
     /// Locate a container slot, including the correct half of a double chest.
     pub fn backing(self, world: &World, n: usize) -> Option<SlotBacking> {
         match self {
-            Slots::Block(pos) => {
-                (n < shown(world, pos)?.len()).then_some(SlotBacking::Block(pos, n))
-            }
+            Slots::Block(pos) => (n < shown_len(world, pos)?).then_some(SlotBacking::Block(pos, n)),
             Slots::Double(a, b) => {
-                let first = shown(world, a)?.len();
+                let first = shown_len(world, a)?;
                 if n < first {
                     Some(SlotBacking::Block(a, n))
                 } else {
                     let n = n - first;
-                    (n < shown(world, b)?.len()).then_some(SlotBacking::Block(b, n))
+                    (n < shown_len(world, b)?).then_some(SlotBacking::Block(b, n))
                 }
             }
             Slots::Ender => Some(SlotBacking::Ender(n)),
@@ -345,7 +343,7 @@ impl Slots {
             _ => Some(
                 self.halves()
                     .into_iter()
-                    .map(|k| shown(world, k).map_or(0, <[_]>::len))
+                    .map(|k| shown_len(world, k).unwrap_or(0))
                     .sum(),
             ),
         }
@@ -403,13 +401,13 @@ impl Slots {
             );
         }
         for k in self.halves() {
-            let Some(slots) = shown(world, k) else {
+            let (Some(slots), Some(len)) = (shown(world, k), shown_len(world, k)) else {
                 return SlotRef::Borrowed(None);
             };
-            if n < slots.len() {
-                return SlotRef::Borrowed(slots[n].as_ref());
+            if n < len {
+                return SlotRef::Borrowed(slots.get(n).and_then(Option::as_ref));
             }
-            n -= slots.len();
+            n -= len;
         }
         SlotRef::Borrowed(None)
     }
@@ -427,7 +425,7 @@ impl Slots {
         }
         let mut items = Vec::new();
         for k in self.halves() {
-            items.extend_from_slice(shown(world, k)?);
+            items.extend(shown_items(world, k)?);
         }
         if let Some((slot, result)) = guest.menu.as_ref().and_then(Menu::craft_result)
             && let Some(item) = items.get_mut(slot)
@@ -470,8 +468,9 @@ impl Slots {
         }
         let mut rest = items.into_iter();
         for k in self.halves() {
-            let n = shown(world, k).map_or(0, <[_]>::len);
+            let n = shown_len(world, k).unwrap_or(0);
             if let Some(e) = world.block_entities.get_mut(&k) {
+                grow_mod_items(e, n);
                 for slot in e.slots_mut().iter_mut().take(n) {
                     *slot = rest.next().flatten();
                 }
@@ -480,27 +479,74 @@ impl Slots {
     }
 }
 
-/// The slots of the block entity at `k` its menu shows: a mod container's
-/// count, though items past it stay saved.
+/// The stored slots of the block entity at `k` its menu shows: a mod
+/// container's count, though items past it stay saved. A mod's stored list can
+/// stop short of that count: a new block entity starts with none, and a load
+/// (`decode_mod_block_entity`, a mod's `merge_data` too) drops the empty slots
+/// after the last filled one. Its menu still has every declared slot:
+/// [`shown_len`] counts them and [`shown_items`] reads the missing ones as
+/// empty.
 fn shown(world: &World, k: (i32, i32, i32)) -> Option<&[Option<ItemStack>]> {
     let e = world.block_entities.get(&k)?;
     let slots = e.slots();
     if !matches!(e, BlockEntity::Mod(_)) {
         return Some(slots);
     }
+    Some(&slots[..mod_slots(world, k).min(slots.len())])
+}
+
+/// The slots the container of the mod block at `k` declares, none without one.
+fn mod_slots(world: &World, k: (i32, i32, i32)) -> usize {
     let state = world.block(k.0, k.1, k.2).0;
-    let count = world
+    world
         .block_entities
         .mod_container(state)
-        .map_or(0, |c| c.slots);
-    Some(&slots[..count.min(slots.len())])
+        .map_or(0, |c| c.slots)
+}
+
+/// How many slots the menu shows of the block entity at `k`: a mod
+/// container's declared count, however short its stored list ([`shown`]), the
+/// others' own.
+fn shown_len(world: &World, k: (i32, i32, i32)) -> Option<usize> {
+    let e = world.block_entities.get(&k)?;
+    Some(match e {
+        BlockEntity::Mod(_) => mod_slots(world, k),
+        _ => e.slots().len(),
+    })
+}
+
+/// The slots the menu shows of the block entity at `k`, in order: [`shown`],
+/// then a mod container's slots past its stored list, empty.
+fn shown_items(
+    world: &World,
+    k: (i32, i32, i32),
+) -> Option<impl Iterator<Item = Option<ItemStack>> + '_> {
+    let slots = shown(world, k)?;
+    let missing = shown_len(world, k)?.saturating_sub(slots.len());
+    Some(
+        slots
+            .iter()
+            .cloned()
+            .chain(std::iter::repeat_n(None, missing)),
+    )
+}
+
+/// Grows a mod block entity's stored list to the `n` slots its menu shows, so
+/// a write past the stored end lands in its slot. The empty slots it adds are
+/// saved as nothing.
+fn grow_mod_items(e: &mut BlockEntity, n: usize) {
+    if let BlockEntity::Mod(m) = e
+        && m.items.len() < n
+    {
+        m.items.resize(n, None);
+    }
 }
 
 /// How many slots the linked containers `links` have between them.
 pub fn linked_slot_count(world: &World, links: &[(i32, i32, i32)]) -> usize {
     links
         .iter()
-        .map(|&k| shown(world, k).map_or(0, <[_]>::len))
+        .map(|&k| shown_len(world, k).unwrap_or(0))
         .sum()
 }
 
@@ -513,7 +559,7 @@ pub fn read_links(
 ) -> Vec<Option<ItemStack>> {
     links
         .iter()
-        .flat_map(|&k| shown(world, k).unwrap_or_default().iter().cloned())
+        .flat_map(|&k| shown_items(world, k).into_iter().flatten())
         .take(count)
         .collect()
 }
@@ -529,10 +575,11 @@ pub fn write_links(
     let mut rest = stacks.into_iter();
     let mut changed = Vec::new();
     for &k in links {
-        let n = shown(world, k).map_or(0, <[_]>::len);
+        let n = shown_len(world, k).unwrap_or(0);
         let Some(e) = world.block_entities.get_mut(&k) else {
             continue;
         };
+        grow_mod_items(e, n);
         let mut moved = false;
         for slot in e.slots_mut().iter_mut().take(n) {
             let Some(stack) = rest.next() else {
@@ -2250,6 +2297,70 @@ pub(crate) mod tests {
             [2, 3, 4, 5]
         );
         assert_eq!(write_links(&mut world, &[chest], vec![stick]), []);
+    }
+
+    /// A mod container stored shorter than its declared slots (a new one holds
+    /// none, a load drops the empty slots after the last filled one): its menu
+    /// still has every declared slot. They read as empty and back the block
+    /// entity, and a write past the stored end lands in its slot, a linked
+    /// container's too.
+    #[test]
+    fn a_mod_container_stored_short_keeps_its_declared_slots() {
+        use crate::containers::{ModBlockEntity, ModBlockEntityFields, ModContainer};
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        let container = ModContainer {
+            slots: 6,
+            ..Default::default()
+        };
+        world
+            .block_entities
+            .set_mod_containers([(0, Arc::new(container))].into_iter().collect());
+        let log = Some(ItemStack::new("minecraft:oak_log", 1));
+        let stone = Some(ItemStack::new("minecraft:stone", 3));
+        let k = (0, 64, 0);
+        let linked = (1, 64, 0);
+        for (at, items) in [(k, vec![log.clone()]), (linked, Vec::new())] {
+            world.block_entities.insert(
+                at,
+                BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                    "test:station".into(),
+                    ModBlockEntityFields {
+                        items,
+                        ..Default::default()
+                    },
+                ))),
+            );
+        }
+        let mut g = guest();
+        let slots = Slots::Block(k);
+        let mut read = slots.read(&world, &g).unwrap();
+        assert_eq!(read, [log.clone(), None, None, None, None, None]);
+        assert_eq!(slots.block_slots(&world), Some(6));
+        assert_eq!(slots.backing(&world, 5), Some(SlotBacking::Block(k, 5)));
+        assert_eq!(slots.backing(&world, 6), None);
+        assert_eq!(slots.get(&world, &g, 5), None);
+        read[5] = stone.clone();
+        slots.write(&mut world, &mut g, read);
+        let Some(BlockEntity::Mod(m)) = world.block_entities.get(&k) else {
+            panic!("not a mod's");
+        };
+        assert_eq!(m.items.len(), 6);
+        assert_eq!((&m.items[0], &m.items[5]), (&log, &stone));
+        assert_eq!(slots.get(&world, &g, 5), stone);
+        // A linked mod container stored empty links all its declared slots.
+        assert_eq!(linked_slot_count(&world, &[linked]), 6);
+        assert_eq!(
+            read_links(&world, &[linked], usize::MAX),
+            vec![None::<ItemStack>; 6]
+        );
+        let mut stacks = vec![None; 6];
+        stacks[4] = stone.clone();
+        assert_eq!(write_links(&mut world, &[linked], stacks), [linked]);
+        let Some(BlockEntity::Mod(m)) = world.block_entities.get(&linked) else {
+            panic!("not a mod's");
+        };
+        assert_eq!(m.items.len(), 6);
+        assert_eq!(m.items[4], stone);
     }
 
     /// A mod container saved with more items than its menu has slots: the

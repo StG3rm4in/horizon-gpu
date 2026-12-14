@@ -411,3 +411,119 @@ fn a_vanilla_chest_click_is_answered_immediately() {
     hub.flush_native_menu_resends();
     assert!(sent_packets(&rx).is_empty());
 }
+
+/// The whole menu in `packets`.
+fn menu_content(packets: Vec<C>) -> play::ContainerSetContent {
+    packets
+        .into_iter()
+        .find_map(|packet| match packet {
+            C::ContainerSetContent(content) => Some(content),
+            _ => None,
+        })
+        .expect("the whole menu")
+}
+
+/// A mod container stored shorter than its declared slots (a new block entity
+/// holds none; a load, a mod's `merge_data` included, drops the empty slots
+/// after the last filled one) opens with every declared slot, as the client
+/// counts them from the menu type: the player's inventory comes after all of
+/// them when the menu opens, on a full resend and in the tick's slot updates.
+#[test]
+fn a_mod_container_stored_short_opens_with_its_declared_slots() {
+    use crate::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields, ModContainer};
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:menu".into(),
+        horizon_protocol::registry::Ids::from_names(vec!["test:station".into()]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+    let container = ModContainer {
+        slots: 59,
+        ..Default::default()
+    };
+    world
+        .block_entities
+        .set_mod_containers([(0, std::sync::Arc::new(container))].into_iter().collect());
+    let pos = (0, 64, 0);
+    let station = |items: Vec<Option<ItemStack>>| {
+        BlockEntity::Mod(Box::new(ModBlockEntity::new(
+            "test:station".into(),
+            ModBlockEntityFields {
+                items,
+                ..Default::default()
+            },
+        )))
+    };
+    world.block_entities.insert(pos, station(Vec::new()));
+    hub.guests.update(0, |g| {
+        g.inventory[9] = Some(ItemStack::new("minecraft:stone", 5));
+        g.inventory[0] = Some(ItemStack::new("minecraft:dirt", 2));
+    });
+    let _ = sent_packets(&rx);
+    let slots = Slots::Block(pos);
+    let items = slots.read(&world, &hub.guests[0]).unwrap();
+    assert_eq!(items.len(), 59, "every declared slot, none of them stored");
+    let equipment = crate::menu::EquipmentSlots {
+        armor: true,
+        offhand: true,
+    };
+    let window = hub
+        .open_menu_window_with_equipment(
+            1,
+            "test:station",
+            horizon_core::nbt::Tag::String("Station".into()),
+            Some(pos),
+            slots,
+            items,
+            None,
+            equipment,
+        )
+        .unwrap();
+    assert_eq!(hub.guests[0].menu.as_ref().unwrap().size, 59);
+    let count = |item: &Option<horizon_protocol::item::Stack>| item.as_ref().map(|s| s.count);
+    let opened = menu_content(sent_packets(&rx));
+    assert_eq!(opened.container, window);
+    assert_eq!(
+        opened.items.len(),
+        59 + 36 + 5,
+        "container, inventory, equipment"
+    );
+    assert!(opened.items[..59].iter().all(Option::is_none));
+    assert_eq!(count(&opened.items[59]), Some(5), "main inventory slot 9");
+    assert_eq!(count(&opened.items[59 + 27]), Some(2), "hotbar slot 0");
+    // A `merge_data` saves the block entity and loads it again: a stack put in
+    // slot 0 comes back as a list of one slot.
+    let mut stored = vec![None; 59];
+    stored[0] = Some(ItemStack::new("minecraft:oak_log", 1));
+    let saved = crate::save::block_entity_encode::encode(pos, &station(stored), "test:station");
+    let (_, loaded) = crate::save::decode_block_entity(&saved).expect("a mod's block entity");
+    let BlockEntity::Mod(m) = &loaded else {
+        panic!("not a mod's");
+    };
+    assert_eq!(
+        m.items.len(),
+        1,
+        "the load drops the empty slots after slot 0"
+    );
+    world.block_entities.insert(pos, loaded);
+    hub.resend_menu(1, window, &world);
+    let resent = menu_content(sent_packets(&rx));
+    assert_eq!(resent.items.len(), 59 + 36 + 5);
+    assert_eq!(count(&resent.items[0]), Some(1), "the stored stack");
+    assert!(resent.items[1..59].iter().all(Option::is_none));
+    assert_eq!(count(&resent.items[59]), Some(5), "main inventory slot 9");
+    assert_eq!(count(&resent.items[59 + 27]), Some(2), "hotbar slot 0");
+    // The tick's slot updates number the slots the same way.
+    hub.guests.update(0, |g| {
+        g.inventory[9] = Some(ItemStack::new("minecraft:stone", 6));
+    });
+    hub.sync_containers(&world);
+    let updates = slots_sent(&rx);
+    assert_eq!(
+        updates.iter().map(|p| p.slot).collect::<Vec<_>>(),
+        [59],
+        "main inventory slot 9, after the 59 container slots"
+    );
+    assert_eq!(count(&updates[0].item), Some(6));
+}
