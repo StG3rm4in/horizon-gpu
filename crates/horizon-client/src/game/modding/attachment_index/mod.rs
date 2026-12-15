@@ -76,16 +76,27 @@ impl Game<'_> {
         );
     }
 
-    /// Publish the dimension's saved maps before listeners observe its load.
+    /// Publish the dimension's saved maps before listeners observe its load: those of `dim`'s
+    /// own world, the one in place or a parked one. A level opened while another is in place (a
+    /// runtime level) binds its parked world, never the maps of the level in place, which
+    /// would otherwise publish their later writes to the new level's index under its holders
+    /// while their own index kept the rows bound when they loaded.
     pub(super) fn bind_dimension_attachments(&mut self, dim: Dim) {
         let Some(level) = self.level(dim.id()) else {
             return;
         };
+        let world = if dim == self.dim {
+            &mut self.world
+        } else if let Some(parked) = self.levels.parked.get_mut(&dim) {
+            &mut parked.world
+        } else {
+            return;
+        };
         let index = self.attachment_indexes.entry(dim).or_default();
-        self.world
+        world
             .attachments
             .bind_index(index, AttachmentHolder::Level(level));
-        self.world
+        world
             .chunks
             .observe_attachments(Arc::new(IndexedAttachmentObserver::new(
                 index,
@@ -94,7 +105,7 @@ impl Game<'_> {
                     _ => None,
                 },
             )));
-        self.world
+        world
             .block_entities
             .observe_attachments(Arc::new(IndexedAttachmentObserver::new(
                 index,

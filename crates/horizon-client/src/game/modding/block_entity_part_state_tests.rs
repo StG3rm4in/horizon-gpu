@@ -77,7 +77,46 @@ impl Hooks for StateMod {
         e.blocks
             .push(mod_api::Block::new("part_state:press", "minecraft:barrel").with_item(false));
     }
+    /// While [`CLICKING`]: a right click on a press reads its state, stores one more and reads
+    /// it back, as the Magic mortar counts its grinds, and answers the click.
+    fn right_click_block(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::RightClickBlockEvent<'_>,
+    ) -> mod_api::Flow {
+        let mod_api::HostSide::Server(host) = host else {
+            return mod_api::Flow::Continue;
+        };
+        if !CLICKING.load(std::sync::atomic::Ordering::Relaxed) {
+            return mod_api::Flow::Continue;
+        }
+        let Some(level) = host.level(host.dimension()) else {
+            return mod_api::Flow::Continue;
+        };
+        let Some(entity) = host.block_entity(level, event.click.pos) else {
+            return mod_api::Flow::Continue;
+        };
+        let before = Press::state(&*host, entity);
+        let seen = *before.as_ref().unwrap_or(&0);
+        let stored = Press::edit_state(host, entity, |_, n| *n = seen + 1);
+        let after = Press::state(&*host, entity);
+        CLICKS.lock().unwrap().push((before, stored, after));
+        *event.cancellation_result = mod_api::InteractionResult::SuccessServer;
+        mod_api::Flow::Cancel
+    }
 }
+
+/// Whether the press answers right clicks ([`StateMod::right_click_block`]).
+static CLICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Each answered click: the state read first, the edit, and the state read back.
+#[allow(clippy::type_complexity)]
+static CLICKS: std::sync::Mutex<
+    Vec<(
+        Result<i32, PartStateError>,
+        Result<(), PartStateError>,
+        Result<i32, PartStateError>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
 
 /// Run the test `name` with `StateMod` installed, in a fresh process: its content root
 /// freezes the process's block entity types, which another test may already have frozen.
@@ -658,5 +697,284 @@ fn native_and_compiled_wasm_part_state_count_ticks() {
                 }
             });
         });
+    });
+}
+
+/// What the attachment index answers for the level's `PROGRESS`, as a mod's query reads it.
+fn level_indexed(game: &Game<'_>) -> Option<i32> {
+    use mod_api::AttachmentQueries;
+    let level = game.level(game.dim.id()).unwrap();
+    let host: &dyn mod_api::Host = game;
+    host.query(&PROGRESS)
+        .unwrap()
+        .get(mod_api::AttachmentHolder::Level(level))
+        .ok()
+        .flatten()
+}
+
+/// A mod reads its part state through the attachment index (`state` → `read_state` → `query`).
+/// An edit is seen by the next read, in the same tick and later ones, on a fresh block entity
+/// and on one loaded back from its chunk with a saved value, directly and inside a transaction.
+#[test]
+#[ignore = "daily"]
+fn part_state_reads_see_each_edit_now_and_in_later_ticks() {
+    const NAME: &str = "game::block_entity_part_state_tests::part_state_reads_see_each_edit_now_and_in_later_ticks";
+    with_state_mod(NAME, |game| {
+        let fresh = press(game, (1, 64, 1));
+        assert_eq!(
+            edit_part_state(game, fresh, &SCRATCH, |_, n| *n = 3),
+            Ok(())
+        );
+        assert_eq!(read_state(game, fresh, &SCRATCH), Ok(Some(3)));
+        assert_eq!(
+            edit_part_state(game, fresh, &SCRATCH, |_, n| *n += 1),
+            Ok(())
+        );
+        assert_eq!(read_state(game, fresh, &SCRATCH), Ok(Some(4)));
+        game.update_world();
+        assert_eq!(read_state(game, fresh, &SCRATCH), Ok(Some(4)));
+
+        // A column saved with a value, loaded back as streaming installs it.
+        let key = (80, 80);
+        let pos = (1283, 100, 1283);
+        game.streaming.paused = false;
+        assert!(game.streaming.set_forced(key.0, key.1, true));
+        game.world
+            .chunks
+            .insert(key, Arc::new(Chunk::empty(key.0, key.1)));
+        game.update_world();
+        let entity = press(game, pos);
+        assert_eq!(Press::edit_state(game, entity, |_, n| *n = 5), Ok(()));
+        assert!(game.streaming.set_forced(key.0, key.1, false));
+        for _ in 0..9 {
+            game.update_world();
+        }
+        assert!(!game.world.chunks.contains_key(&key), "unloaded");
+        game.save_level(true).unwrap();
+        let mut chunk = game
+            .save
+            .load(key.0, key.1, game.pack.assets.registry, world_biomes!(game))
+            .unwrap();
+        game.world.install_chunk_block_entities(&mut chunk);
+        game.world.chunks.insert(key, Arc::new(chunk));
+        assert!(game.streaming.set_forced(key.0, key.1, true));
+        let level = game.level(game.dim.id()).unwrap();
+        let loaded = game.block_entity(level, [pos.0, pos.1, pos.2]).unwrap();
+        assert_eq!(Press::state(game, loaded), Ok(5), "the saved value");
+
+        // Each click: read, then write one more, as the mortar counts its grinds.
+        for expected in 6..=8 {
+            let seen = Press::state(game, loaded).unwrap();
+            assert_eq!(seen, expected - 1, "the last edit is seen");
+            assert_eq!(
+                Press::edit_state(game, loaded, |_, n| *n = seen + 1),
+                Ok(())
+            );
+            assert_eq!(
+                Press::state(game, loaded),
+                Ok(expected),
+                "seen in the same tick"
+            );
+            game.update_world();
+            assert_eq!(
+                Press::state(game, loaded),
+                Ok(expected),
+                "seen a tick later"
+            );
+        }
+
+        // Inside a transaction that commits.
+        let committed: Result<(), ()> = (game as &mut dyn ServerHost).transaction(|host, _| {
+            assert_eq!(Press::edit_state(host, loaded, |_, n| *n = 20), Ok(()));
+            Ok(())
+        });
+        assert_eq!(committed, Ok(()));
+        assert_eq!(Press::state(game, loaded), Ok(20));
+        game.update_world();
+        assert_eq!(Press::state(game, loaded), Ok(20));
+    });
+}
+
+/// The level's own attachments, loaded with a saved value as the level opens, then set by a mod
+/// (`attachments().set`, the way a calendar is set): the index query and its batch see the new
+/// value at once and in later ticks, directly and inside a transaction.
+#[test]
+#[ignore = "daily"]
+fn level_attachment_queries_see_each_set_now_and_in_later_ticks() {
+    const NAME: &str = "game::block_entity_part_state_tests::level_attachment_queries_see_each_set_now_and_in_later_ticks";
+    with_state_mod(NAME, |game| {
+        let mut saved = Attachments::default();
+        PROGRESS.set(&mut saved, Holder::Level, 5).unwrap();
+        game.world.attachments = Attachments::from_nbt(saved.to_nbt());
+        game.bind_dimension_attachments(game.dim);
+        assert_eq!(level_indexed(game), Some(5), "the saved value");
+
+        let host: &mut dyn ServerHost = game;
+        PROGRESS.set(host.attachments(), Holder::Level, 9).unwrap();
+        assert_eq!(level_indexed(game), Some(9), "seen in the same tick");
+        game.update_world();
+        assert_eq!(level_indexed(game), Some(9), "seen a tick later");
+
+        // Decoded by a typed read, then set again.
+        let host: &mut dyn ServerHost = game;
+        assert_eq!(PROGRESS.get(host.attachments(), Holder::Level), Ok(9));
+        PROGRESS.set(host.attachments(), Holder::Level, 12).unwrap();
+        assert_eq!(level_indexed(game), Some(12));
+
+        let committed: Result<(), ()> = (game as &mut dyn ServerHost).transaction(|host, _| {
+            PROGRESS.set(host.attachments(), Holder::Level, 30).unwrap();
+            Ok(())
+        });
+        assert_eq!(committed, Ok(()));
+        assert_eq!(level_indexed(game), Some(30));
+        game.update_world();
+        assert_eq!(level_indexed(game), Some(30));
+    });
+}
+
+/// A LAN guest as the server knows a connected client, standing three blocks south of the origin.
+fn click_guest(game: &mut Game<'_>) -> std::sync::mpsc::Receiver<horizon_client::lan::Out> {
+    use horizon_client::lan::{Joined, NetConfig, PlayerSender, guest::Guest, hub::HubConfig};
+    use std::sync::atomic::{AtomicI32, AtomicUsize};
+    game.lan_host(
+        super::lan::LanSettings {
+            port: 0,
+            guest_commands: false,
+            force_game_mode: false,
+        },
+        NetConfig {
+            listen: false,
+            announce: false,
+            lod_distance: 0,
+            ..NetConfig::lan(0, String::new(), 2)
+        },
+        HubConfig {
+            default_game_mode: 1,
+            guest_commands: false,
+            force_game_mode: false,
+            hardcore: false,
+            view_distance: 2,
+            simulation_distance: 2,
+            dimension: game.dim.id().to_owned(),
+            allow_flight: true,
+            seed: 0,
+            max_players: 2,
+            integrated: true,
+            levels: game.level_shapes,
+            level_seeds: game.levels.runtime.seeds(),
+        },
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut guest = Guest::new(
+        Joined {
+            conn: 12,
+            uuid: 12,
+            name: "press_guest".into(),
+            properties: Vec::new(),
+            info: horizon_protocol::packets::configuration::ClientInformation::new(8),
+            brand: String::new(),
+            sender: PlayerSender::new(tx, Arc::new(AtomicUsize::new(0))),
+            latency: Arc::new(AtomicI32::new(0)),
+            address: "127.0.0.1:1".parse().unwrap(),
+            expected: false,
+        },
+        12,
+        [0.5, 64.0, 3.5],
+        10,
+    );
+    guest.placed = true;
+    guest.game_mode = 1;
+    game.lan.as_mut().unwrap().hub.guests.push(guest);
+    rx
+}
+
+/// A client's right click reaches the mod's `right_click_block` through the server's own use
+/// path (`use_hand` as the guest): the state the hook stores is what it reads back at once,
+/// what the next click reads, and what stays after the clicks.
+#[test]
+#[ignore = "daily"]
+fn a_click_hook_reads_back_the_part_state_it_stores() {
+    const NAME: &str =
+        "game::block_entity_part_state_tests::a_click_hook_reads_back_the_part_state_it_stores";
+    with_state_mod(NAME, |game| {
+        let entity = press(game, (0, 64, 0));
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(0.5, 64.0, 3.5),
+            )
+            .unwrap(),
+        );
+        game.set_mode_id(1);
+        let _receiver = click_guest(game);
+        let hit = super::Hit {
+            pos: [0, 64, 0],
+            face: [0, 1, 0],
+            point: [0.5, 65.0, 0.5],
+            inside: false,
+        };
+        CLICKING.store(true, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..3 {
+            game.as_guest(12, |game| {
+                game.inventory[game.selected] = None;
+                game.guest_use = Some(super::GuestUse::OnBlock(
+                    horizon_client::first_person::Hand::Main,
+                ));
+                game.use_hand(Some(&hit)).unwrap();
+            })
+            .unwrap();
+        }
+        CLICKING.store(false, std::sync::atomic::Ordering::Relaxed);
+        let clicks = std::mem::take(&mut *CLICKS.lock().unwrap());
+        assert_eq!(
+            clicks,
+            vec![
+                (Ok(0), Ok(()), Ok(1)),
+                (Ok(1), Ok(()), Ok(2)),
+                (Ok(2), Ok(()), Ok(3)),
+            ]
+        );
+        assert_eq!(stored(game, entity), Some(3));
+    });
+}
+
+/// A level opened while another is in place (a runtime level: `apply_runtime_load` parks it,
+/// then `native_level_opened` binds it) binds its own parked world. The level in place keeps
+/// answering its queries with what its mods write, for a block entity's part state and for the
+/// level's own attachments.
+#[test]
+#[ignore = "daily"]
+fn opening_a_parked_level_leaves_the_queries_of_the_level_in_place() {
+    const NAME: &str = "game::block_entity_part_state_tests::opening_a_parked_level_leaves_the_queries_of_the_level_in_place";
+    with_state_mod(NAME, |game| {
+        game.enter_level(Dim::Nether).unwrap();
+        game.enter_level(Dim::Overworld).unwrap();
+        // The Nether is parked now, and bound as a runtime level is.
+        game.bind_dimension_attachments(Dim::Nether);
+
+        let a = press(game, (1, 64, 1));
+        assert_eq!(Press::edit_state(game, a, |_, n| *n = 7), Ok(()));
+        assert_eq!(
+            Press::state(game, a),
+            Ok(7),
+            "read back in the level in place"
+        );
+        assert_eq!(stored(game, a), Some(7));
+        assert_eq!(Press::edit_state(game, a, |_, n| *n += 1), Ok(()));
+        assert_eq!(Press::state(game, a), Ok(8));
+
+        let host: &mut dyn ServerHost = game;
+        PROGRESS.set(host.attachments(), Holder::Level, 9).unwrap();
+        assert_eq!(level_indexed(game), Some(9), "the level's own attachments");
+
+        // The parked level's world is bound to its own index.
+        game.enter_level(Dim::Nether).unwrap();
+        let host: &mut dyn ServerHost = game;
+        PROGRESS.set(host.attachments(), Holder::Level, 4).unwrap();
+        assert_eq!(level_indexed(game), Some(4));
+        game.enter_level(Dim::Overworld).unwrap();
+        assert_eq!(level_indexed(game), Some(9));
+        assert_eq!(Press::state(game, a), Ok(8));
     });
 }

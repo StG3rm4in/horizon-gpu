@@ -1,0 +1,4 @@
+horizon-client game::block_entity_part_state_tests::a_click_hook_reads_back_the_part_state_it_stores lib daily resources
+horizon-client game::block_entity_part_state_tests::level_attachment_queries_see_each_set_now_and_in_later_ticks lib daily resources
+horizon-client game::block_entity_part_state_tests::opening_a_parked_level_leaves_the_queries_of_the_level_in_place lib daily resources
+horizon-client game::block_entity_part_state_tests::part_state_reads_see_each_edit_now_and_in_later_ticks lib daily resources
