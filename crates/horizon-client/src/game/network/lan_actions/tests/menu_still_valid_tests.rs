@@ -211,3 +211,87 @@ fn a_mod_menu_part_decides_whether_its_menu_stays_open() {
         });
     });
 }
+
+/// A guest's open of a mod container grows its block entity's stored slots to
+/// the declared ones, as the host's own open does. A loaded one keeps none of
+/// its trailing empty slots, and a mod's hook writes them by index
+/// (`event.entity.items.get_mut(slot)`): the Tinkers Part Builder's result was
+/// lost. A `merge_data` that drops them again while the menu is open is grown
+/// back before a menu button's hook.
+#[test]
+#[ignore = "daily"]
+fn a_guest_open_grows_a_short_mod_container_to_its_declared_slots() {
+    use horizon_client::containers::{ModBlockEntity, ModBlockEntityFields, ModContainer};
+    use horizon_client::items::ItemStack;
+    fn stored<'a>(
+        game: &'a mut crate::game::Game<'_>,
+        pos: (i32, i32, i32),
+    ) -> &'a mut Vec<Option<ItemStack>> {
+        match game.world.block_entities.get_mut(&pos) {
+            Some(BlockEntity::Mod(m)) => &mut m.items,
+            _ => panic!("not a mod's block entity"),
+        }
+    }
+    super::super::native_guest_turn_tests::with_guests(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let pos = (0, 64, 0);
+        let barrel = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:barrel")
+            .unwrap();
+        assert!(game.world.set_stored(pos.0, pos.1, pos.2, barrel));
+        game.world.block_entities.set_mod_containers(
+            [(
+                barrel.0,
+                Arc::new(ModContainer {
+                    slots: 27,
+                    menu: Some("minecraft:generic_9x3".into()),
+                    ..Default::default()
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        game.world.block_entities.insert(
+            pos,
+            BlockEntity::Mod(Box::new(ModBlockEntity::new(
+                "test:station".into(),
+                ModBlockEntityFields::default(),
+            ))),
+        );
+        let (conn, player, player_entity_id) = {
+            let g = &game.lan.as_ref().unwrap().hub.guests[0];
+            (g.conn, g.uuid, g.entity_id)
+        };
+        assert!(stored(game, pos).is_empty(), "a load keeps no empty slot");
+        assert!(game.lan_open_container(conn, pos), "the guest opens it");
+        assert_eq!(stored(game, pos).len(), 27, "every declared slot");
+        // A `merge_data` loads it again: its empty slots are dropped.
+        stored(game, pos).clear();
+        let context = mod_api::item::menu::MenuButtonContext {
+            player,
+            player_entity_id,
+            pos: [pos.0, pos.1, pos.2],
+            id: 0,
+        };
+        let mut carried = None;
+        game.as_guest(conn, |game| game.mod_menu_button(context, &mut carried))
+            .unwrap();
+        assert_eq!(stored(game, pos).len(), 27, "grown back for the hook");
+        // A hook's write to the last slot, by index, lands and is shown.
+        let log = ItemStack::new("minecraft:oak_log", 1);
+        *stored(game, pos)
+            .get_mut(26)
+            .expect("the last declared slot") = Some(log.clone());
+        let host = game.lan.as_ref().unwrap();
+        let shown = Slots::Block(pos)
+            .read(&game.world, &host.hub.guests[0])
+            .unwrap();
+        assert_eq!(shown[26], Some(log));
+    });
+}

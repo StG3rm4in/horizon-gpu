@@ -3349,6 +3349,9 @@ impl Game<'_> {
         if self.mod_menu_at(pos).is_none() {
             return;
         }
+        // A `merge_data` since the open dropped the trailing empty slots
+        // again; the hook writes them by index.
+        self.open_mod_menu(pos);
         let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&pos) else {
             return;
         };

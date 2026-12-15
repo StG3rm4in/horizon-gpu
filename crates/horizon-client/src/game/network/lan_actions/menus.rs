@@ -62,6 +62,10 @@ impl Game<'_> {
         opener_started: bool,
     ) -> MenuOpen {
         let generation = self.world.block_entities.generation(&pos);
+        // A mod container opens with its stored slots grown to the menu's, as
+        // the host's own open does: a loaded one keeps none of its trailing
+        // empty slots, and the mods write them by index.
+        self.open_mod_menu(pos);
         let name = &self
             .res
             .facts()

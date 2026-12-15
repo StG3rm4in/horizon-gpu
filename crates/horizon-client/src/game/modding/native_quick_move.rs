@@ -183,6 +183,8 @@ impl Game<'_> {
     /// one took it, the slot then holding what is left of its stack. The
     /// block entity is out of the world during the call.
     fn mod_menu_quick_move(&mut self, pos: Pos, size: usize, slot: usize, at: MenuSlot) -> bool {
+        // The hook writes the block's slots by index: all of the menu's.
+        self.open_mod_menu(pos);
         let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&pos) else {
             return false;
         };
