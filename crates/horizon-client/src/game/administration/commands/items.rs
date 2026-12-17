@@ -936,12 +936,17 @@ impl Game<'_> {
         // ItemInput.createItemStack validates effective components after count.
         // Materialization currently discards removals, so inspect the validated
         // command patch itself without changing the stack or its saved patch.
+        // A mod item declared `stackable_damageable` may carry durability above a stack of one.
         let components = self.item_validation_components(id, components.as_deref())?;
         if components.get(&"minecraft:max_damage".to_owned()).is_some()
             && horizon_world::datafix::dynamic::as_int(
                 components.get(&"minecraft:max_stack_size".to_owned()),
                 1,
             ) > 1
+            && !self
+                .items()
+                .get(id)
+                .is_some_and(|item| item.stackable_damageable)
         {
             return Err(err(
                 "arguments.item.malformed",

@@ -245,6 +245,10 @@ pub struct ItemInfo {
     pub blocks_attacks: Option<BlocksAttacks>,
     /// The arm pose a mod item declares for a humanoid holding it (`arm_pose`).
     pub arm_pose: Option<horizon_core::arm_pose::ArmPose>,
+    /// A mod item declared `stackable_damageable`: its stacks may carry durability and still
+    /// stack above one, which vanilla's `ItemStack.validateComponents` refuses. Its mod keeps a
+    /// damaged stack to one with the stack's own `max_stack_size` (Tinkers' Construct's dagger).
+    pub stackable_damageable: bool,
     /// `weapon.disable_blocking_for_seconds` (axes).
     pub disable_blocking_seconds: f32,
     /// `weapon.item_damage_per_attack`, when the item is a weapon.
@@ -317,6 +321,8 @@ pub const MOD_CRAFT_REMAINDERS: &str = "horizon-mod-craft-remainders.json";
 pub const MOD_ITEM_TEMPLATES: &str = "horizon-mod-item-templates.json";
 /// The mod items' declared arm poses (`arm_pose`): item id to the pose's name.
 pub const MOD_ITEM_ARM_POSES: &str = "horizon-mod-item-arm-poses.json";
+/// The mod items declared `stackable_damageable`: a list of item ids.
+pub const MOD_ITEM_STACKABLE_DAMAGEABLE: &str = "horizon-mod-item-stackable-damageable.json";
 /// Explicit item-to-block mappings from content mods (not block drops).
 pub const MOD_ITEM_BLOCKS: &str = "horizon-mod-item-blocks.json";
 /// A reduction of `blocks_attacks.damage_reductions`.
@@ -932,6 +938,14 @@ impl Items {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
                 Err(e) => return Err(format!("{}: {e}", path.display()).into()),
             };
+        let path = root.join(MOD_ITEM_STACKABLE_DAMAGEABLE);
+        let mod_stackable_damageable: HashSet<String> = match fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+        };
         let mut items = HashMap::new();
         let mut order = Vec::new();
         let mut mob_visibility = HashMap::new();
@@ -1086,6 +1100,7 @@ impl Items {
                         .unwrap_or(true),
                     blocks_attacks: BlocksAttacks::parse(&c["minecraft:blocks_attacks"]),
                     arm_pose: mod_arm_poses.get(name).copied(),
+                    stackable_damageable: mod_stackable_damageable.contains(name),
                     disable_blocking_seconds: c["minecraft:weapon"]["disable_blocking_for_seconds"]
                         .as_f64()
                         .unwrap_or(0.0) as f32,
@@ -5384,6 +5399,31 @@ mod tests {
         assert!(modded.items["minecraft:fishing_rod"].is("minecraft:fishing_rod"));
         assert!(!modded.items["minecraft:stick"].is("minecraft:fishing_rod"));
         assert_eq!(modded.items["minecraft:fishing_rod"].template, None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A content root's `stackable_damageable` items say so in the table; others don't.
+    #[test]
+    fn mod_items_may_stack_with_durability() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-stackable-damageable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        let items = r#"{"minecraft:paper": {}, "ruby:dagger": {}}"#;
+        fs::write(root.join("items.json"), items).unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let catalog = |root: &Path| Items::catalog(root, &PackOverlay::NONE, &defaults).unwrap();
+        assert!(!catalog(&root).items["ruby:dagger"].stackable_damageable);
+        fs::write(
+            root.join(MOD_ITEM_STACKABLE_DAMAGEABLE),
+            r#"["ruby:dagger"]"#,
+        )
+        .unwrap();
+        let modded = catalog(&root);
+        assert!(modded.items["ruby:dagger"].stackable_damageable);
+        assert!(!modded.items["minecraft:paper"].stackable_damageable);
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -508,6 +508,18 @@ pub fn build_with_conditions(
             &serde_json::to_vec(&arm_poses)?,
         )?;
     }
+    let stackable_damageable: Vec<&str> = plan
+        .items
+        .iter()
+        .filter(|i| i.stackable_damageable)
+        .map(|i| i.rename.to.as_str())
+        .collect();
+    if !stackable_damageable.is_empty() {
+        overlay.write(
+            horizon_items::items::MOD_ITEM_STACKABLE_DAMAGEABLE,
+            &serde_json::to_vec(&stackable_damageable)?,
+        )?;
+    }
     overlay.write(
         BLOCK_ENTITY_TYPES,
         &serde_json::to_vec(&plan.block_entity_factories)?,

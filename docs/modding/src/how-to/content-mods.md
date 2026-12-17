@@ -464,6 +464,13 @@ player models, in the first person's own third-person view and in other players'
 with a kinetic weapon. A code mod that must decide by stack, hand or entity answers the `get_arm_pose` hook instead,
 which wins over the declared key.
 
+`"stackable_damageable": true` lets the item's stacks carry durability (`minecraft:max_damage`) and still stack to its
+`max_stack_size`, which vanilla refuses ("Item cannot be both damageable and stackable") wherever it checks: a mod's
+stack writes, `/give` and component patches. It is for an item that stacks while it is whole, as Tinkers' Construct's
+dagger stacks to 2 through NeoForge's `IItemExtension.getMaxStackSize`: the mod keeps a damaged stack to one itself,
+with the stack's own `minecraft:max_stack_size`, and keeps a stack of more than one from taking wear. Without the key,
+or for an item declared in code, vanilla's rule holds.
+
 Code mods can also register a namespaced custom pose once in `Hooks::register` through
 `Registrar::register_arm_pose("mymod:flip", uses_both_arms, affects_offhand)`. Keep its
 `CustomArmPose` token and return `ArmPose::Custom(token)` from `get_arm_pose`. The two

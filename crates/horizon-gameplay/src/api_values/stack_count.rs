@@ -70,10 +70,14 @@ impl TryIntoEngine for ApiStack {
         if !(1..=99).contains(&maximum) {
             return Err(StackWriteError::InvalidMaximum);
         }
-        if !horizon_world::item_template::durability_allows_stack_size(
-            stack.carries_component(Some(definition), "minecraft:max_damage"),
-            i64::from(maximum),
-        ) {
+        // A mod item declared `stackable_damageable` (Tinkers' Construct's dagger) may carry
+        // durability above a stack of one: its mod keeps a damaged stack to one.
+        if !definition.stackable_damageable
+            && !horizon_world::item_template::durability_allows_stack_size(
+                stack.carries_component(Some(definition), "minecraft:max_damage"),
+                i64::from(maximum),
+            )
+        {
             return Err(StackWriteError::StackableDamageable);
         }
         if stack.count > maximum {

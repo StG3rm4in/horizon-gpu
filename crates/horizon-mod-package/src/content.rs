@@ -744,6 +744,8 @@ struct ItemFile {
     crafting_remainder: Option<String>,
     block: Option<String>,
     arm_pose: Option<ArmPose>,
+    #[serde(default)]
+    stackable_damageable: bool,
 }
 
 /// An item the mod adds: a vanilla template item's components under a new
@@ -765,6 +767,12 @@ pub struct Item {
     pub block: Option<String>,
     /// The arm pose a humanoid takes holding it, in place of vanilla's (`ArmPose`).
     pub arm_pose: Option<ArmPose>,
+    /// Its stacks may carry durability (`minecraft:max_damage`) and still stack above one,
+    /// which vanilla refuses ("Item cannot be both damageable and stackable"). The mod keeps a
+    /// damaged stack to one itself, with the stack's own `minecraft:max_stack_size`, as
+    /// NeoForge's `IItemExtension.getMaxStackSize` lets Tinkers' Construct's dagger do. Content
+    /// files only: a code declaration (`native_items`) has no such field.
+    pub stackable_damageable: bool,
 }
 
 /// `MobEffectCategory`.
@@ -1385,6 +1393,7 @@ impl Content {
                 crafting_remainder: file.crafting_remainder,
                 block: file.block,
                 arm_pose: file.arm_pose,
+                stackable_damageable: file.stackable_damageable,
             };
             check_item(&item).map_err(|e| format!("{name}: {e}"))?;
             if !ids.insert(item.id.clone()) {
@@ -2490,6 +2499,21 @@ capabilities = ["registries"]
         let files: &[(&str, &[u8])] = &[("data/ruby/horizon/item/a.json", ITEM)];
         let plain = hmod("arm-pose", MANIFEST_TEXT, files).unwrap();
         assert_eq!(plain.items[0].arm_pose, None);
+    }
+
+    #[test]
+    fn items_may_stack_with_durability() {
+        let item = |text: &str| {
+            let files: &[(&str, &[u8])] = &[("data/ruby/horizon/item/a.json", text.as_bytes())];
+            hmod("stackable-damageable", MANIFEST_TEXT, files)
+        };
+        let dagger = r#"{"template": "minecraft:paper", "max_stack_size": 2,
+            "stackable_damageable": true}"#;
+        assert!(item(dagger).unwrap().items[0].stackable_damageable);
+        let plain = r#"{"template": "minecraft:paper", "max_stack_size": 2}"#;
+        assert!(!item(plain).unwrap().items[0].stackable_damageable);
+        let refused = item(r#"{"template": "minecraft:paper", "stackable_damageable": 1}"#);
+        assert!(refused.unwrap_err().contains("a.json"));
     }
 
     #[test]

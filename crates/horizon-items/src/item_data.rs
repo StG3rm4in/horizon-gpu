@@ -2310,8 +2310,12 @@ pub fn apply_components_and_validate(
 /// contained stacks before accepting an edited stack.
 fn validate_strict(stack: &ItemStack, items: &crate::items::Items) -> bool {
     let max = stack.max_stack_size(items);
+    let info = items.get(&stack.item);
+    // A mod item declared `stackable_damageable` may carry durability above a stack of one.
     stack.count <= max
-        && (max <= 1 || !stack.carries_component(items.get(&stack.item), "minecraft:max_damage"))
+        && (max <= 1
+            || info.is_some_and(|info| info.stackable_damageable)
+            || !stack.carries_component(info, "minecraft:max_damage"))
         && stack.data().is_none_or(|data| {
             // Vanilla checks the counts of the immediate templates here.
             // ItemStackTemplate.create validates children when the template becomes a stack.
@@ -2553,6 +2557,33 @@ mod tests {
             apply_components_and_validate(&mut stack, &patch(&snbt), &items);
             assert_eq!(encode_components(&stack), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn set_components_lets_a_stackable_damageable_item_carry_durability() {
+        let mut items = crate::items::Items::empty();
+        for (id, stackable_damageable) in [("ruby:dagger", true), ("ruby:knife", false)] {
+            let info = ItemInfo {
+                id: std::sync::Arc::from(id),
+                max_stack: 2,
+                components: vec!["minecraft:max_stack_size".into()],
+                stackable_damageable,
+                ..ItemInfo::default()
+            };
+            items.items.insert(std::sync::Arc::from(id), info);
+        }
+        let durable = r#"{"minecraft:max_damage":10}"#;
+        for (id, kept) in [("ruby:dagger", Some(durable)), ("ruby:knife", None)] {
+            let mut stack = ItemStack::new(id, 2);
+            apply_components_and_validate(&mut stack, &patch(durable), &items);
+            let kept = kept.map(|snbt| Tag::Compound(patch(snbt)));
+            assert_eq!(encode_components(&stack), kept, "{id}");
+        }
+        // The count limit still holds: a damaged dagger keeps to its own limit of one.
+        let mut dagger = ItemStack::new("ruby:dagger", 2);
+        let damaged = r#"{"minecraft:max_damage":10,"minecraft:max_stack_size":1}"#;
+        apply_components_and_validate(&mut dagger, &patch(damaged), &items);
+        assert_eq!(encode_components(&dagger), None);
     }
 
     #[test]

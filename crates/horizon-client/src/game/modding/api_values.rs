@@ -1656,6 +1656,54 @@ mod stack_limit_tests {
     }
 
     #[test]
+    fn a_stackable_damageable_item_may_carry_durability_in_a_stack() {
+        // A mod item declared `stackable_damageable` (Tinkers' Construct's dagger, which stacks
+        // to 2): a whole stack of two carries durability; a damaged one keeps to its own limit of
+        // one, which its mod writes.
+        let mut items = catalog();
+        let stick = || mod_api::__private::item_key("minecraft:stick").unwrap();
+        let mut pair = ApiStack::new(stick(), 2).unwrap();
+        pair.set_components([(JavaString::from("minecraft:max_damage"), Tag::Int(10))].into())
+            .unwrap();
+        assert_eq!(
+            pair.try_into_engine(&items),
+            Err(StackWriteError::StackableDamageable)
+        );
+        items
+            .items
+            .get_mut("minecraft:stick")
+            .unwrap()
+            .stackable_damageable = true;
+        assert_eq!(pair.try_into_engine(&items).unwrap().count, 2);
+        let mut damaged = ApiStack::new(stick(), 2).unwrap();
+        damaged
+            .set_components(
+                [
+                    (JavaString::from("minecraft:max_damage"), Tag::Int(10)),
+                    (JavaString::from("minecraft:max_stack_size"), Tag::Int(1)),
+                ]
+                .into(),
+            )
+            .unwrap();
+        damaged.set_damage(3);
+        assert_eq!(
+            damaged.try_into_engine(&items),
+            Err(StackWriteError::CountExceeded { maximum: 1 })
+        );
+        damaged.set_count(1).unwrap();
+        assert_eq!(damaged.try_into_engine(&items).unwrap().damage, 3);
+        // Vanilla's items keep vanilla's rule.
+        let mut sword = ApiStack::of(mod_api::__private::item_key("minecraft:iron_sword").unwrap());
+        sword
+            .set_components([(JavaString::from("minecraft:max_stack_size"), Tag::Int(2))].into())
+            .unwrap();
+        assert_eq!(
+            sword.try_into_engine(&items),
+            Err(StackWriteError::StackableDamageable)
+        );
+    }
+
+    #[test]
     fn removed_stack_maximum_uses_the_absent_component_limit_of_one() {
         let items = catalog();
         let mut stack =

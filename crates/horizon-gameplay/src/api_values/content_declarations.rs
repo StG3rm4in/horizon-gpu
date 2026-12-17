@@ -202,6 +202,8 @@ impl TryIntoEngine<()> for mod_api::Item {
                 .arm_pose
                 .map(|pose| pose.try_into_engine(&()))
                 .transpose()?,
+            // A content file's key only: the code declaration's wire form has no such field.
+            stackable_damageable: false,
         })
     }
 }

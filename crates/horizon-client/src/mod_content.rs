@@ -996,6 +996,8 @@ struct NewItem {
     crafting_remainder: Option<String>,
     block: Option<String>,
     arm_pose: Option<horizon_mod_package::content::ArmPose>,
+    /// The declaration's `stackable_damageable`.
+    stackable_damageable: bool,
     /// `StandingAndWallBlockItem.wallBlock`, when its block declares it.
     wall_block: Option<String>,
     template: Option<String>,
@@ -1717,6 +1719,7 @@ impl<'a> Plan<'a> {
                     crafting_remainder: None,
                     block: None,
                     arm_pose: None,
+                    stackable_damageable: false,
                     wall_block: b.decl.wall_block.clone(),
                     template: None,
                 });
@@ -1738,6 +1741,7 @@ impl<'a> Plan<'a> {
                     crafting_remainder: i.crafting_remainder.clone(),
                     block: i.block.clone(),
                     arm_pose: i.arm_pose,
+                    stackable_damageable: i.stackable_damageable,
                     wall_block: None,
                     template: i.block.is_none().then(|| i.template.clone()),
                 });
