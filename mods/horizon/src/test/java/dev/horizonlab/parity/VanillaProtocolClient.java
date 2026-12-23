@@ -59,6 +59,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundRecipeBookAddPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
@@ -71,7 +72,7 @@ import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.handshake.ClientIntent;
 import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
 import net.minecraft.network.protocol.handshake.HandshakeProtocols;
-import net.minecraft.network.protocol.login.ClientboundLoginCompressionPacket;
+import net.minecraft.network.protocol.login.ClientboundSetupCompressionPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ClientboundLoginFinishedPacket;
 import net.minecraft.network.protocol.login.LoginProtocols;
@@ -114,6 +115,7 @@ public final class VanillaProtocolClient {
     private ProtocolInfo<?> inbound;
     private ProtocolInfo<?> outbound;
     private String state;
+    private boolean dedicated;
     /** With a fifth argument {@code entities}: the entity transcript mode (EntityTranscript). */
     private EntityTranscript entities;
     /** With {@code ride}: the entity mode, plus the order of what the player sees of a ride through a portal (RideTranscript). */
@@ -128,6 +130,7 @@ public final class VanillaProtocolClient {
         String name = args[2];
         Path output = Path.of(args[3]);
         VanillaProtocolClient client = new VanillaProtocolClient();
+        client.dedicated = args.length > 4 && args[4].equals("dedicated");
         if (args.length > 4 && args[4].equals("entities")) client.entities = new EntityTranscript();
         if (args.length > 4 && args[4].equals("ride")) {
             client.entities = new EntityTranscript();
@@ -370,14 +373,16 @@ public final class VanillaProtocolClient {
         inbound = LoginProtocols.CLIENTBOUND;
         UUID uuid = UUIDUtil.createOfflinePlayerUUID(name);
         send(new ServerboundHelloPacket(name, uuid));
+        int pendingCompression = -1;
         while (true) {
             Received r = read();
-            if (r.packet instanceof ClientboundLoginCompressionPacket p) {
-                threshold = p.getCompressionThreshold();
-                record("login", r.type + " " + threshold);
+            if (r.packet instanceof ClientboundSetupCompressionPacket p) {
+                pendingCompression = p.compressionThreshold();
+                record("login", r.type + " " + pendingCompression);
             } else if (r.packet instanceof ClientboundLoginFinishedPacket p) {
                 record("login", r.type + " " + p.gameProfile().id() + " " + p.gameProfile().name() + " " + p.gameProfile().properties().size());
                 send(ServerboundLoginAcknowledgedPacket.INSTANCE);
+                if ((p.options() & 2) != 0) threshold = pendingCompression;
                 break;
             } else if (r.packet instanceof ClientboundLoginDisconnectPacket p) {
                 record("login", r.type + " " + json(p.reason()));
@@ -454,6 +459,8 @@ public final class VanillaProtocolClient {
     }
 
     private static final String[] REPLIES = {"random value 7..7", "random value x", "trigger nope"};
+    // RecipeManager's display id for the pinned 26.4 minecraft:crafting_table recipe.
+    private static final int CRAFTING_TABLE_DISPLAY = 350;
 
     private void play() throws Exception {
         state = "play";
@@ -524,6 +531,10 @@ public final class VanillaProtocolClient {
         int furnaceBefore = 0;
         // The furnace's lit and cooking totals received: the server sends them a tick after what changed them.
         int furnaceData = 0;
+        boolean initialBook = false;
+        boolean initialInventory = false;
+        boolean firstAdvancements = false;
+        int craftingTableUnlocks = 0;
         while (System.currentTimeMillis() < deadline) {
             Received r;
             try {
@@ -545,6 +556,36 @@ public final class VanillaProtocolClient {
                 if (ride != null) ride.self(packet);
                 if (phased != null) phased.accept(packet);
                 if (r.type.equals("minecraft:chunk_batch_start")) ordered = false;
+                if (dedicated) {
+                    // PlayerList sends an empty replacement book and initializes the inventory. Only
+                    // then does ServerPlayer.tick award the crafting table, before flushDirty.
+                    if (packet instanceof ClientboundRecipeBookAddPacket p) {
+                        if (p.replace() && !firstAdvancements) {
+                            if (initialBook || !p.entries().isEmpty()) {
+                                record("error", "fresh player's initial recipe book is not a single empty replacement");
+                            }
+                            initialBook = true;
+                        }
+                        for (var entry : p.entries()) {
+                            if (entry.contents().id().index() != CRAFTING_TABLE_DISPLAY) continue;
+                            craftingTableUnlocks++;
+                            if (!ordered) record("play-recipe", r.type + " " + summary(r));
+                            if (p.replace() || !initialBook || !initialInventory || firstAdvancements
+                                || craftingTableUnlocks != 1 || entry.notification() || !entry.highlight()) {
+                                record("error", "crafting table added outside its first-tick reward or with wrong flags");
+                            }
+                        }
+                    } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket p
+                        && p.containerId() == 0) {
+                        initialInventory = true;
+                    } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundUpdateAdvancementsPacket p
+                        && p.shouldReset() && !firstAdvancements) {
+                        firstAdvancements = true;
+                        if (craftingTableUnlocks != 1) {
+                            record("error", "first advancement snapshot preceded its single crafting table reward");
+                        }
+                    }
+                }
                 if (respawning && !respawned) {
                     String line = respawnLine(r, playerId);
                     // PlayerList.respawn ends with initInventoryMenu: what follows is the
@@ -875,6 +916,7 @@ public final class VanillaProtocolClient {
                 && (pearlTeleports > 0 && pearlHealth >= 0 || now - stepAt > PATIENCE)) {
                 // ThrownEnderpearl.onHit: the thrower is teleported and takes 5 damage.
                 record("play-pearl", "teleported " + pearlTeleports + " time(s), health " + pearlHealth);
+                if (dedicated && !firstAdvancements) record("error", "missing first advancement snapshot");
                 return;
             }
         }
@@ -1008,8 +1050,8 @@ public final class VanillaProtocolClient {
             for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
                 content.append(net.minecraft.world.level.block.Block.getId(section.getBlockState(x, y, z))).append(',');
             }
-            for (int y = 0; y < 4; y++) for (int z = 0; z < 4; z++) for (int x = 0; x < 4; x++) {
-                content.append(section.getNoiseBiome(x, y, z).getRegisteredName()).append(',');
+            for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+                content.append(section.getBiomes().get(x, y, z).getRegisteredName()).append(',');
             }
         }
         StringBuilder entities = new StringBuilder();
@@ -1051,8 +1093,8 @@ public final class VanillaProtocolClient {
                 states.append(net.minecraft.world.level.block.Block.getId(section.getBlockState(x, y, z))).append(',');
             }
             StringBuilder biomes = new StringBuilder();
-            for (int y = 0; y < 4; y++) for (int z = 0; z < 4; z++) for (int x = 0; x < 4; x++) {
-                biomes.append(section.getNoiseBiome(x, y, z).getRegisteredName()).append(',');
+            for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+                biomes.append(section.getBiomes().get(x, y, z).getRegisteredName()).append(',');
             }
             byte[] bytes = new byte[buf.readerIndex() - start];
             buf.getBytes(start, bytes);
@@ -1067,8 +1109,7 @@ public final class VanillaProtocolClient {
 
     /** The command tree, one line per top-level command with its subtree. */
     private void commandTree(net.minecraft.network.protocol.game.ClientboundCommandsPacket p) {
-        var context = net.minecraft.commands.CommandBuildContext.simple(ParityData.access, net.minecraft.world.flag.FeatureFlags.VANILLA_SET);
-        var root = p.getRoot(context, new net.minecraft.network.protocol.game.ClientboundCommandsPacket.NodeBuilder<Object>() {
+        var root = p.getRoot(new net.minecraft.network.protocol.game.ClientboundCommandsPacket.NodeBuilder<Object>() {
             @Override
             public com.mojang.brigadier.builder.ArgumentBuilder<Object, ?> createLiteral(String id) {
                 return com.mojang.brigadier.builder.LiteralArgumentBuilder.literal(id);
@@ -1076,7 +1117,8 @@ public final class VanillaProtocolClient {
 
             @Override
             public com.mojang.brigadier.builder.ArgumentBuilder<Object, ?> createArgument(String id, com.mojang.brigadier.arguments.ArgumentType<?> type,
-                net.minecraft.resources.Identifier suggestionId) {
+                net.minecraft.commands.suggestions.CustomSuggestion suggestion) {
+                var suggestionId = suggestion == null ? null : net.minecraft.core.registries.BuiltInRegistries.COMMAND_SUGGESTION_TYPE.getKey(suggestion.serializable().type());
                 return com.mojang.brigadier.builder.RequiredArgumentBuilder.argument(id + ":" + type.getClass().getSimpleName() + ":" + suggestionId, type);
             }
 

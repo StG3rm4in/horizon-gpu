@@ -13,7 +13,6 @@ use horizon_core::{
     random::RandomSource,
     ticks::{ScheduledTick, TickTypeId},
 };
-use std::rc::Rc;
 use std::sync::Arc;
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
@@ -272,8 +271,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
 
     /// `ServerLevel.tickBlock` once the block at `pos` is the tick's: the
-    /// level may handle the tick first, else `BlockState.tick`.
-    fn tick_due_block(&mut self, state: BlockStateId, pos: BlockPos) {
+    /// level may handle the tick first, else `BlockState.tick`. Returns `true`
+    /// when the tick was suppressed by an off mod and should be deferred.
+    fn tick_due_block(&mut self, state: BlockStateId, pos: BlockPos) -> bool {
         // The hooks read the mod's switch themselves: asked before them as well as after, a
         // switch in between can't hand the block to its template with no hook answering.
         let before = self.level.template_suppressed(state);
@@ -282,12 +282,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             .before_tick_block(self.ticks, pos, &mut current, &mut handled);
         // A block the level changed ticks as it is now, if it is still the
         // tick's block.
-        if !handled
-            && (current == state || self.block_of(current) == self.block_of(state))
-            && !self.suppressed_after_hooks(before, state, current)
-        {
+        if !handled && (current == state || self.block_of(current) == self.block_of(state)) {
+            if self.suppressed_after_hooks(before, state, current) {
+                return true;
+            }
             self.tick_block(current, pos);
         }
+        false
     }
 
     /// Whether `current`, the block a dispatch that began on `state` reaches its template with,
@@ -311,22 +312,50 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         horizon_threads::work::set_chunk(tick.pos.x >> 4, tick.pos.z >> 4);
         horizon_threads::work::set_block(block.0);
         if u32::from(block.0) == tick.kind.0 {
-            self.tick_due_block(state, tick.pos);
+            let cause = || self.tick_cause(state);
+            let cause = super::change_cause::active().then(cause);
+            let deferred = super::change_cause::scope(
+                || cause.unwrap_or(super::change_cause::ChangeCause::Natural),
+                || self.tick_due_block(state, tick.pos),
+            );
+            if deferred {
+                self.ticks.blocks.defer(tick);
+            }
         }
     }
 
-    /// A due fluid tick from the queue.
-    fn run_due_fluid_tick(&mut self, tick: ScheduledTick) {
-        let state = self.state(tick.pos);
-        horizon_threads::work::set_chunk(tick.pos.x >> 4, tick.pos.z >> 4);
-        horizon_threads::work::set_block(self.b.block(state).0);
-        if TickTypeId(self.b.fluid(state).kind().tick_id()) == tick.kind {
-            self.fluid_tick_of(tick.pos, state);
+    /// What a block's own tick changes count as: a fire's burning and spreading, a piston's
+    /// move, else the world's own (decay, growth, melting).
+    pub(crate) fn tick_cause(&self, state: BlockStateId) -> super::change_cause::ChangeCause {
+        use super::change_cause::ChangeCause;
+        use super::classes::Class;
+        if self.b.instance_of(state, Class::BaseFire) {
+            ChangeCause::Fire
+        } else if self.b.instance_of(state, Class::PistonBase)
+            || self.b.instance_of(state, Class::MovingPiston)
+        {
+            ChangeCause::Piston
+        } else {
+            ChangeCause::Natural
         }
     }
 
     /// `BlockState.randomTick` followed by the fluid's random tick.
     pub fn random_tick_at(&mut self, pos: BlockPos) {
+        if super::change_cause::active() {
+            let state = self.state(pos);
+            // Lava's random tick sets fire around it.
+            let cause = if super::fluids::fluid_randomly_ticks(self.b.fluid(state).kind()) {
+                super::change_cause::ChangeCause::Fire
+            } else {
+                self.tick_cause(state)
+            };
+            return super::change_cause::scope(|| cause, || self.random_tick_at_inner(pos));
+        }
+        self.random_tick_at_inner(pos)
+    }
+
+    fn random_tick_at_inner(&mut self, pos: BlockPos) {
         let state = self.state(pos);
         horizon_threads::work::set_block(self.b.block(state).0);
         // Asked before the hooks as well as after, as in `tick_due_block`.
@@ -582,8 +611,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             state,
             kind: "push_entities_up",
         });
-        self.set_block_and_update(pos, b.default_of(base));
-        self.game_event(pos, "minecraft:block_change");
+        let next = b.default_of(base);
+        self.set_block_and_update(pos, next);
+        self.game_event_state(pos, "minecraft:block_change", next);
     }
     /// `FallingBlock.isFree`.
     pub(crate) fn is_free(&self, state: BlockStateId) -> bool {
@@ -598,8 +628,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     fn leaves_update_distance(&self, state: BlockStateId, pos: BlockPos) -> BlockStateId {
         let mut distance = 7;
-        for direction in Direction::ALL {
-            distance = distance.min(self.leaf_distance_at(self.rel_state(pos, direction)) + 1);
+        for neighbour in self.level.cardinal_blocks(pos) {
+            distance = distance.min(self.leaf_distance_at(neighbour) + 1);
             if distance == 1 {
                 break;
             }
@@ -847,6 +877,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 self.remove_block(pos, false);
                 burned = true;
             }
+            // The block is already replaced, whatever `TntBlock.prime` answers.
             if burned && b.instance_of(old, Class::Tnt) {
                 self.prime_tnt(pos);
             }
@@ -904,6 +935,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let age = b.table.int(state, b.props.age);
         if age < 3 {
             self.set_block(pos, b.table.set_int(state, b.props.age, age + 1), 2);
+            // `CrackingIceBlock.slightlyMelt` (26.4): the frosted block's
+            // cracking sound and particle are null/no-op, but the block
+            // change is heard.
+            self.game_event_state(pos, "minecraft:block_change", state);
             false
         } else {
             self.ice_melt(pos, state);
@@ -1180,14 +1215,33 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         }
         let mut offset = self.mushroom_offset(pos);
         for _ in 0..4 {
-            if self.is_empty_block(offset) && self.can_survive(state, offset) {
+            if self.mushroom_can_spread_to(offset) {
                 pos = offset;
             }
             offset = self.mushroom_offset(pos);
         }
-        if self.is_empty_block(offset) && self.can_survive(state, offset) {
+        if self.mushroom_can_spread_to(offset) {
             self.set_block(offset, state, 2);
         }
+    }
+    /// `MushroomBlock.canSpreadTo` (26.4): empty, and either a light-overriding
+    /// ground or light below 13 on a center-supporting ground. Survival itself
+    /// (`canSurvive`) no longer asks about light.
+    fn mushroom_can_spread_to(&self, pos: BlockPos) -> bool {
+        if !self.is_empty_block(pos) {
+            return false;
+        }
+        let below = below(pos);
+        if self.b.in_set(
+            self.state(below),
+            &self.b.tags.overrides_mushroom_light_requirement,
+        ) {
+            return true;
+        }
+        if self.raw_brightness(pos, 0) >= 13 {
+            return false;
+        }
+        self.signals().can_support_center(below, Direction::Up)
     }
     fn mushroom_offset(&mut self, pos: BlockPos) -> BlockPos {
         let x = self.rand_int(3) - 1;
@@ -1821,6 +1875,31 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let block = b.table.block_by_name(&name)?;
         Some(b.table.with_properties_of(block, state))
     }
+    /// Whether the block of `state` weathers (`instanceof WeatheringCopper`): a weathering copper
+    /// class, or a block of the world's `neoforge:oxidizables` map, so a mod's own chain
+    /// (Create's shingles and tiles) is cleaned as vanilla's copper is.
+    fn weathers(&self, state: BlockStateId, pos: BlockPos) -> bool {
+        let b = self.b;
+        if b.data(state)
+            .implements(super::classes::Interface::WeatheringCopper)
+        {
+            return true;
+        }
+        // A block the map alone names is replaced by its earlier stage, which drops the block
+        // entity: leave a stateful one as it is rather than discard its data.
+        if b.has_flag(state, super::data::state_flags::BLOCK_ENTITY)
+            || self.level.has_mod_block_entity(pos)
+            || self.level.has_native_block_entity(state)
+        {
+            return false;
+        }
+        b.read_block_maps(|maps| {
+            let name = &*b.table.info(b.block(state)).name;
+            (maps.previous_oxidation(name).is_some() || maps.next_oxidation(name).is_some())
+                .then_some(())
+        })
+        .is_some()
+    }
     /// `LightningBolt.clearCopperOnLightningStrike`: the struck copper goes
     /// back to unoxidized, then 3 to 5 random walks of up to 8 steps each
     /// scrape one step of oxidation off the weathering copper they land on.
@@ -1828,9 +1907,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub(crate) fn lightning_clear_copper(&mut self, struck: BlockPos) {
         let b = self.b;
         let state = self.state(struck);
-        let weathering = b
-            .data(state)
-            .implements(super::classes::Interface::WeatheringCopper);
+        let weathering = self.weathers(state, struck);
         let waxed = b.table.name(state).starts_with("minecraft:waxed_");
         if !(weathering || waxed) {
             return;
@@ -1850,9 +1927,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     let z = at.z - 1 + self.rand_int(3);
                     let candidate = BlockPos::new(x, y, z);
                     let state = self.state(candidate);
-                    if b.data(state)
-                        .implements(super::classes::Interface::WeatheringCopper)
-                    {
+                    if self.weathers(state, candidate) {
                         if let Some(previous) = self.copper_stepped(state, false) {
                             self.set_block_and_update(candidate, previous);
                         }
@@ -1942,7 +2017,9 @@ impl Behaviours {
             }
         }
         while let Ok(Some(tick)) = ticks.fluids.next_tick() {
-            self.sim(level, ticks).run_due_fluid_tick(tick);
+            self.dispatch_due_fluid_tick(level, ticks, tick, |b, level, ticks, pos, state, _| {
+                b.sim(level, ticks).fluid_tick_of(pos, state)
+            });
         }
         let _ = ticks.fluids.finish_tick();
     }
@@ -1983,19 +2060,23 @@ impl Behaviours {
             let Ok(Some(tick)) = ticks.fluids.next_tick() else {
                 return false;
             };
-            self.sim(level, ticks).run_due_fluid_tick(tick);
+            self.dispatch_due_fluid_tick(level, ticks, tick, |b, level, ticks, pos, state, _| {
+                b.sim(level, ticks).fluid_tick_of(pos, state)
+            });
         } else {
-            let Ok(Some(tick)) = ticks.blocks.next_tick() else {
+            let Ok(Some(mut tick)) = ticks.blocks.next_tick() else {
                 return false;
             };
+            tick.pos = ticks.in_view(tick.pos);
             self.sim(level, ticks).run_due_block_tick(tick);
         }
         true
     }
-    /// End a `scheduled_begin` phase.
+    /// End a `scheduled_begin` phase. Fluid ticks a published loop's slot stopped before stay due
+    /// for the next one.
     pub fn scheduled_finish(&self, ticks: &mut Ticks, fluids: bool) {
         let _ = if fluids {
-            ticks.fluids.finish_tick()
+            ticks.fluids.stop_tick()
         } else {
             ticks.blocks.finish_tick()
         };
@@ -2018,12 +2099,75 @@ impl Behaviours {
             next_ticking(level, from).map(|min_y| (min_y, RandomTickMaskUpdate::Replace(None)))
         });
     }
+    /// The part of `ServerLevel.tickChunk` that runs in every ticking chunk
+    /// whatever its sections hold: `randomTickSpeed` draws for the precipitation
+    /// tick. A chunk with no randomly ticking section needs nothing else of
+    /// [`Self::tick_chunk_random_masked`].
+    pub fn tick_chunk_precipitation<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        chunk: ChunkPos,
+    ) {
+        self.tick_chunks_precipitation(level, ticks, &[(chunk.x, chunk.z)], |_| false);
+    }
+    /// [`Self::tick_chunk_precipitation`] for each of `chunks` in order, the draws that miss
+    /// consumed in one run. After a precipitation tick `changed` is asked; when it says so,
+    /// that chunk's draws are finished and its index returned: the caller runs the rest of its
+    /// tick and goes on from the next chunk.
+    pub fn tick_chunks_precipitation<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        chunks: &[(i32, i32)],
+        mut changed: impl FnMut(&L) -> bool,
+    ) -> Option<usize> {
+        let speed = level.game_rules().random_tick_speed;
+        if speed <= 0 {
+            return None;
+        }
+        let speed = speed as u64;
+        let mut end = chunks.len() as u64 * speed;
+        let (mut drawn, mut stopped) = (0, None);
+        while drawn < end {
+            let Some(misses) = level.random().skip_nonzero_draws(48, end - drawn) else {
+                break;
+            };
+            let index = ((drawn + misses) / speed) as usize;
+            drawn += misses + 1;
+            let (x, z) = chunks[index];
+            horizon_threads::work::set_chunk(x, z);
+            let pos = ticks.block_random_pos(x * 16, 0, z * 16, 15);
+            if let Some(info) = level.precipitation(pos) {
+                self.sim(level, ticks).precipitation_tick(info);
+                if stopped.is_none() && changed(level) {
+                    stopped = Some(index);
+                    end = (index as u64 + 1) * speed;
+                }
+            }
+        }
+        stopped
+    }
     /// [`Self::tick_chunk_random`], where `next_ticking` may also give the
-    /// section's [`RandomTickMask`]: a drawn position outside it is not read,
-    /// as its random tick would do nothing. The draws are the same. After a
+    /// section's [`RandomTickMask`]: a drawn position in a clear group is not
+    /// read, as its random tick would do nothing; one in a set group is read
+    /// and checked there, as vanilla does. The draws are the same. After a
     /// position that did tick, the section is asked for again (its blocks may
     /// have changed): a mask is only trusted for the blocks as they are.
     pub fn tick_chunk_random_masked<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        chunk: ChunkPos,
+        next_ticking: impl FnMut(&mut L, i32) -> Option<(i32, RandomTickMaskUpdate)>,
+    ) {
+        self.tick_chunk_precipitation(level, ticks, chunk);
+        self.tick_chunk_sections_masked(level, ticks, chunk, next_ticking);
+    }
+    /// [`Self::tick_chunk_random_masked`] after its precipitation draws: the
+    /// section phase of `ServerLevel.tickChunk`, for a caller that ran
+    /// [`Self::tick_chunk_precipitation`] itself.
+    pub fn tick_chunk_sections_masked<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
         ticks: &mut Ticks,
@@ -2042,15 +2186,8 @@ impl Behaviours {
         // still in flight, as `PistonBaseBlock.checkIfExtend`
         // (PistonBaseBlock.java:108) asks.
         let (min_x, min_z) = (chunk.x * 16, chunk.z * 16);
+        // The precipitation draws name their chunk only where one hits.
         horizon_threads::work::set_chunk(chunk.x, chunk.z);
-        for _ in 0..speed {
-            if level.random().next_int_bound(48).unwrap_or(1) == 0 {
-                let pos = ticks.block_random_pos(min_x, 0, min_z, 15);
-                if let Some(info) = level.precipitation(pos) {
-                    self.sim(level, ticks).precipitation_tick(info);
-                }
-            }
-        }
         let mut from = level.min_y();
         let mut mask = None;
         while let Some((min_y, update)) = next_ticking(level, from) {
@@ -2118,7 +2255,7 @@ impl Behaviours {
     ) {
         let mut sim = self.sim(level, ticks);
         let state = sim.state(pos);
-        sim.tick_due_block(state, pos);
+        let _ = sim.tick_due_block(state, pos);
     }
     /// Run one scheduled block tick at `pos` immediately (no queue check).
     pub fn scheduled_block_tick<L: LevelAccess + ?Sized>(
@@ -2131,6 +2268,56 @@ impl Behaviours {
         let state = sim.state(pos);
         sim.tick_block(state, pos);
     }
+    /// Run the next due fluid tick through `run` when its block still holds the
+    /// scheduled fluid; returns `false` when no due fluid tick is left. When
+    /// `run` returns `true`, the tick is deferred (e.g. suppressed by an off
+    /// mod).
+    pub fn scheduled_fluid_step_with<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        run: impl FnOnce(&Behaviours, &mut L, &mut Ticks, BlockPos, crate::fluid::FluidState) -> bool,
+    ) -> bool {
+        let Ok(Some(tick)) = ticks.fluids.next_tick() else {
+            return false;
+        };
+        self.dispatch_due_fluid_tick(level, ticks, tick, |b, level, ticks, pos, _, fluid| {
+            run(b, level, ticks, pos, fluid)
+        });
+        true
+    }
+    /// Execute a dequeued fluid tick if its block still holds the scheduled fluid. `run` gets the
+    /// block read here, with its fluid: nothing has been written since.
+    fn dispatch_due_fluid_tick<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        tick: ScheduledTick,
+        run: impl FnOnce(
+            &Behaviours,
+            &mut L,
+            &mut Ticks,
+            BlockPos,
+            BlockStateId,
+            crate::fluid::FluidState,
+        ) -> bool,
+    ) {
+        // Queued by stored position: the tick runs at the alias in view.
+        let pos = ticks.in_view(tick.pos);
+        let state = level.block_state(pos);
+        horizon_threads::work::set_chunk(pos.x >> 4, pos.z >> 4);
+        horizon_threads::work::set_block(self.block(state).0);
+        let fluid = self.fluid(state);
+        if TickTypeId(fluid.kind().tick_type_id()) == tick.kind {
+            let deferred = super::change_cause::scope(
+                || super::change_cause::ChangeCause::Fluid,
+                || run(self, level, ticks, pos, state, fluid),
+            );
+            if deferred {
+                ticks.fluids.defer(tick);
+            }
+        }
+    }
     /// Run one scheduled fluid tick at `pos` immediately.
     pub fn scheduled_fluid_tick<L: LevelAccess + ?Sized>(
         &self,
@@ -2138,155 +2325,64 @@ impl Behaviours {
         ticks: &mut Ticks,
         pos: BlockPos,
     ) {
-        self.sim(level, ticks).fluid_tick(pos);
+        let _ = self.sim(level, ticks).fluid_tick(pos);
+    }
+    /// Run one due scheduled fluid tick at `pos`, returning `true` when it was
+    /// suppressed by an off mod and should be deferred.
+    pub fn run_fluid_tick<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+    ) -> bool {
+        self.sim(level, ticks).fluid_tick(pos)
     }
 }
 
 /// How [`Behaviours::tick_chunk_random_masked`] should update the current
 /// section mask. `Keep` reuses the mask already held by the tick loop, so a
-/// callback can answer repeated asks without handing it out again.
+/// callback can answer repeated asks without copying it again. The mask goes by
+/// value: a reference count on a mask out of cache (atomic, to move with its
+/// level to another thread) stalled the loop that draws from it.
 #[derive(Debug)]
 pub enum RandomTickMaskUpdate {
     Keep,
     Replace(Option<RandomTickMask>),
 }
 
-/// Which of a section's 4,096 blocks a random tick can do anything for
-/// ([`Behaviours::random_tick_candidate`]), one bit each in the section's
-/// index order (`y << 8 | z << 4 | x`), 64 words of 64. Vanilla reads the block at every drawn
-/// position; most hold stone, dirt or air, and the read is a cache miss.
-///
-/// Held compact ([`Self::push_compact`]): two summary words, `any` (bit `k`: word `k` holds a
-/// bit) and `full` (bit `k`: it holds all 64), then only the words that are neither, in order; a
-/// draw that needs its word finds it by counting the summary bits below it. A section's
-/// candidates mostly make one layer of it (the grass, snow or ice at the surface, whole words
-/// where it is flat) or fill it (lava), so most draws are answered from the two summaries, and a
-/// surface section's mask is a few words instead of the 65 (nine cache lines) of every word.
-///
-/// A mask is a handle into a table of masks laid out one after the other ([`Self::in_table`]),
-/// which all of a chunk's ticking sections share: handing one out counts a reference to that one
-/// allocation, not to one per section, and copies nothing. A table is not changed once shared,
-/// so a handle answers for the blocks it was built from for as long as it is held.
-#[derive(Clone)]
-pub struct RandomTickMask {
-    table: Rc<[u64]>,
-    /// Where the mask's `any` word is in `table`.
-    at: usize,
-}
+/// Which of a section's 16-block groups hold a block a random tick can do anything for
+/// ([`Behaviours::random_tick_candidate`]): one bit per group of 16 in the section's index
+/// order (`y << 8 | z << 4 | x`, group `index >> 4`, one row of a section's `x`). A drawn
+/// position in a clear group is skipped as vanilla's read would do nothing; one in a set
+/// group reads the block and checks it there, as vanilla does. Vanilla reads the block at
+/// every drawn position; most hold stone, dirt or air, and the read is a cache miss. A
+/// set group is the size of what a random tick usually fills (a grass or snow layer, a
+/// leaf row, lava), so the mask stays a cheap filter without letting whole groups through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RandomTickMask(pub [u64; 4]);
 impl RandomTickMask {
-    /// The mask whose bits are `words`: index `i` is bit `i & 63` of word `i >> 6`.
-    pub fn from_words(words: [u64; 64]) -> Self {
-        let mut table = Vec::new();
-        Self::push_compact(&words, &mut table);
-        Self {
-            table: table.into(),
-            at: 0,
-        }
-    }
     /// The mask of `blocks` (4,096 states in index order).
-    pub fn of(blocks: &[u32], candidate: impl FnMut(u32) -> bool) -> Self {
-        Self::from_words(Self::words_of(blocks, candidate))
-    }
-    /// The bits of [`Self::of`], as [`Self::from_words`] takes them: `candidate` is asked once
-    /// per run of one state.
-    pub fn words_of(blocks: &[u32], mut candidate: impl FnMut(u32) -> bool) -> [u64; 64] {
-        let mut words = [0u64; 64];
+    pub fn of(blocks: &[u32], mut candidate: impl FnMut(u32) -> bool) -> Self {
+        let mut bits = [0u64; 4];
         let mut last = None;
-        for (word, blocks) in words.iter_mut().zip(blocks.chunks(64)) {
-            // A word at a time, in a register: or-ing each block into the array made each wait
-            // for the store of the one before.
-            let mut bits = 0;
-            for (j, &state) in blocks.iter().enumerate() {
-                let hit = match last {
-                    Some((s, hit)) if s == state => hit,
-                    _ => {
-                        let hit = candidate(state);
-                        last = Some((state, hit));
-                        hit
-                    }
-                };
-                bits |= u64::from(hit) << j;
-            }
-            *word = bits;
+        for (g, group) in blocks.chunks(16).enumerate().take(256) {
+            let hit = group.iter().any(|&state| match last {
+                Some((s, hit)) if s == state => hit,
+                _ => {
+                    let hit = candidate(state);
+                    last = Some((state, hit));
+                    hit
+                }
+            });
+            bits[g >> 6] |= u64::from(hit) << (g & 63);
         }
-        words
+        Self(bits)
     }
-    /// Appends to `table`, after the masks already there, the compact form of the mask whose
-    /// bits are `words`: `any`, `full`, then the words neither empty nor full, in order.
-    pub fn push_compact(words: &[u64; 64], table: &mut Vec<u64>) {
-        let (mut any, mut full) = (0u64, 0u64);
-        for (k, &word) in words.iter().enumerate() {
-            any |= u64::from(word != 0) << k;
-            full |= u64::from(word == u64::MAX) << k;
-        }
-        table.reserve(2 + (any & !full).count_ones() as usize);
-        table.extend([any, full]);
-        table.extend(words.iter().copied().filter(|&w| w != 0 && w != u64::MAX));
-    }
-    /// The length of the compact mask that begins at `table[at]`, if it ends within `table`.
-    fn len_at(table: &[u64], at: usize) -> Option<usize> {
-        let (&any, &full) = (table.get(at)?, table.get(at + 1)?);
-        let len = 2 + (any & !full).count_ones() as usize;
-        (at + len <= table.len()).then_some(len)
-    }
-    /// Where each mask of `table` is, in order, as [`Self::push_compact`] laid them out one
-    /// after the other, up to the first that does not fit.
-    pub fn ranges(table: &[u64]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        let mut at = 0;
-        std::iter::from_fn(move || {
-            let len = Self::len_at(table, at)?;
-            at += len;
-            Some(at - len..at)
-        })
-    }
-    /// Whether `words` is one compact mask, as [`Self::push_compact`] writes one.
-    pub fn is_compact(words: &[u64]) -> bool {
-        Self::len_at(words, 0) == Some(words.len())
-    }
-    /// The mask that begins at `table[at]` (the start of one of [`Self::ranges`]), sharing the
-    /// table; `None` when no mask fits there.
-    pub fn in_table(table: &Rc<[u64]>, at: usize) -> Option<Self> {
-        Self::len_at(table, at)?;
-        Some(Self {
-            table: Rc::clone(table),
-            at,
-        })
-    }
-    /// The mask's compact form ([`Self::push_compact`]).
-    pub fn compact(&self) -> &[u64] {
-        let len = Self::len_at(&self.table, self.at).unwrap_or(0);
-        &self.table[self.at..self.at + len]
-    }
-    /// Whether the bit of the block at `pos` (in the mask's section) is set.
     #[inline]
     pub fn may_tick(&self, pos: BlockPos) -> bool {
         let i = ((pos.y & 15) << 8 | (pos.z & 15) << 4 | (pos.x & 15)) as usize;
-        let (k, mask) = (i >> 6, &self.table[self.at..]);
-        // An empty word is not stored, nor a full one: the summaries answer for them.
-        let (any, full) = (mask[0], mask[1]);
-        if any >> k & 1 == 0 {
-            return false;
-        }
-        if full >> k & 1 != 0 {
-            return true;
-        }
-        // The words stored before word `k`'s: the ones below it, neither empty nor full.
-        let before = (any & !full & ((1 << k) - 1)).count_ones() as usize;
-        mask[2 + before] >> (i & 63) & 1 != 0
-    }
-}
-/// The same bits, wherever the masks are stored: a mask has one compact form.
-impl PartialEq for RandomTickMask {
-    fn eq(&self, other: &Self) -> bool {
-        self.compact() == other.compact()
-    }
-}
-impl Eq for RandomTickMask {}
-impl std::fmt::Debug for RandomTickMask {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("RandomTickMask")
-            .field(&self.compact())
-            .finish()
+        let group = i >> 4;
+        self.0[group >> 6] >> (group & 63) & 1 != 0
     }
 }
 
@@ -2297,113 +2393,6 @@ mod fire_tick_tests;
 #[cfg(test)]
 #[path = "block_maps_tests.rs"]
 mod block_maps_tests;
-
-#[cfg(test)]
-mod random_tick_mask_tests {
-    use super::RandomTickMask;
-    use horizon_core::position::BlockPos;
-    use std::rc::Rc;
-
-    /// The summary word changes no answer: in sections where nothing, everything, two corners,
-    /// one layer, the top bit of every word or scattered blocks tick, every position gets its own
-    /// block's answer, in sections on both sides of zero.
-    #[test]
-    fn the_summary_word_answers_as_the_bits() {
-        let mut seed = 0x2545_f491_u32;
-        let mut scattered = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed.is_multiple_of(97)
-        };
-        let sections: Vec<Vec<u32>> = vec![
-            vec![0; 4096],
-            vec![1; 4096],
-            (0..4096).map(|i| u32::from(i == 0 || i == 4095)).collect(),
-            (0..4096).map(|i| u32::from(i >> 8 == 5)).collect(),
-            (0..4096).map(|i| u32::from(i & 63 == 63)).collect(),
-            (0..4096).map(|_| u32::from(scattered())).collect(),
-        ];
-        for blocks in &sections {
-            let mask = RandomTickMask::of(blocks, |state| state == 1);
-            for (i, &state) in blocks.iter().enumerate() {
-                let i = i as i32;
-                let (x, y, z) = (i & 15, i >> 8, (i >> 4) & 15);
-                for (cx, cy, cz) in [(0, 0, 0), (-1, -4, 3), (7, 19, -8)] {
-                    let pos = BlockPos::new(cx * 16 + x, cy * 16 + y, cz * 16 + z);
-                    assert_eq!(mask.may_tick(pos), state == 1, "{pos:?}");
-                }
-            }
-        }
-        assert_eq!(
-            RandomTickMask::from_words([0; 64]),
-            RandomTickMask::of(&[1; 4096], |_| false)
-        );
-    }
-
-    /// The compact form answers as the summary and the 64 words did: masks of empty, full,
-    /// sparse and dense words in changing proportions, each alone and all of them in one table,
-    /// answer every position of a section, on either side of zero, as the form before, and equal
-    /// bits make equal masks wherever they are stored.
-    #[test]
-    fn compact_masks_answer_as_the_whole_words() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let mut masks: Vec<[u64; 64]> = vec![[0; 64], [u64::MAX; 64]];
-        for _ in 0..200 {
-            let mix = next();
-            masks.push(std::array::from_fn(|k| match mix >> (k % 32 * 2) & 3 {
-                0 => 0,
-                1 => u64::MAX,
-                2 => next() & next() & next(),
-                _ => next() | next(),
-            }));
-        }
-        let mut table = Vec::new();
-        for words in &masks {
-            RandomTickMask::push_compact(words, &mut table);
-        }
-        let table: Rc<[u64]> = table.into();
-        let ranges: Vec<_> = RandomTickMask::ranges(&table).collect();
-        assert_eq!(ranges.len(), masks.len());
-        assert_eq!(ranges.last().map(|r| r.end), Some(table.len()));
-        for (words, range) in masks.iter().zip(ranges) {
-            // The form before: a summary of the non-empty words, then the word itself.
-            let summary =
-                (words.iter().enumerate()).fold(0u64, |s, (k, &w)| s | u64::from(w != 0) << k);
-            let whole =
-                |i: usize| summary >> (i >> 6) & 1 != 0 && words[i >> 6] >> (i & 63) & 1 != 0;
-            let alone = RandomTickMask::from_words(*words);
-            let shared = RandomTickMask::in_table(&table, range.start).unwrap();
-            let stored = words.iter().filter(|&&w| w != 0 && w != u64::MAX).count();
-            assert_eq!(alone.compact().len(), 2 + stored);
-            assert!(RandomTickMask::is_compact(alone.compact()));
-            assert_eq!(shared.compact(), &table[range]);
-            assert_eq!(alone, shared);
-            for i in 0..4096 {
-                let j = i as i32;
-                let (x, y, z) = (j & 15, j >> 8, (j >> 4) & 15);
-                for (cx, cy, cz) in [(0, 0, 0), (-1, -4, 3)] {
-                    let pos = BlockPos::new(cx * 16 + x, cy * 16 + y, cz * 16 + z);
-                    assert_eq!(alone.may_tick(pos), whole(i), "{pos:?}");
-                    assert_eq!(shared.may_tick(pos), whole(i), "{pos:?}");
-                }
-            }
-        }
-        assert_ne!(
-            RandomTickMask::from_words(masks[0]),
-            RandomTickMask::from_words(masks[1])
-        );
-        // No mask begins at the table's end, nor where its words would run past it.
-        assert!(RandomTickMask::in_table(&table, table.len()).is_none());
-        assert!(!RandomTickMask::is_compact(&[1, 0]));
-    }
-}
 
 #[cfg(test)]
 mod first_stage_tests {

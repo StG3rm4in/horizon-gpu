@@ -5,7 +5,14 @@
     "headers": [],
     "body": {
       "config": {
-        "api": {"allow_public": false, "bind": "", "token": "(set)"},
+        "api": {
+          "allow_public": false,
+          "bind": "",
+          "tls": false,
+          "tls_keystore": "",
+          "tls_keystore_password": "",
+          "token": "(set)"
+        },
         "backups": {"every": "6h", "keep": 12},
         "discord": {
           "enabled": true,
@@ -53,7 +60,10 @@
         "world": {
           "difficulty": "easy",
           "game_mode": "survival",
+          "generate_structures": true,
+          "generator_settings": "{}",
           "hardcore": false,
+          "level_type": "minecraft:normal",
           "name": "world",
           "region_deflate_level": 6,
           "seed": ""

@@ -40,6 +40,13 @@ pub struct Sky {
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub sky_light_factor: f32,
+    /// Light palette inputs independent of the vanilla formula. Older scene captures omit them.
+    #[serde(default)]
+    pub lightmap_world: i32,
+    #[serde(default)]
+    pub lightmap_weather: (f32, f32),
+    #[serde(default)]
+    pub lightning_flash: bool,
     pub sky_light_color: [f32; 3],
     pub block_light_tint: [f32; 3],
     pub ambient_light_color: [f32; 3],
@@ -69,6 +76,9 @@ pub struct Sky {
 pub struct Sample<'a> {
     /// The day clock's total ticks.
     pub day_time: i64,
+    /// A timeline track's own clock total (`ClockManager.getTotalTicks` of the
+    /// clock the timeline names), or the day clock's when unset.
+    pub clock: Option<&'a dyn Fn(&str) -> i64>,
     /// `Level.getRainLevel` and `getThunderLevel`, 0 where the dimension has no weather.
     pub rain: f32,
     pub thunder: f32,
@@ -295,7 +305,7 @@ fn as_number(value: &Value) -> f64 {
         Value::Argb([r, g, b, a]) => {
             f64::from((byte(*a) << 24 | byte(*r) << 16 | byte(*g) << 8 | byte(*b)) as i32)
         }
-        Value::Other(_) => 0.0,
+        Value::Other(_) | Value::TriState(_) => 0.0,
     }
 }
 
@@ -918,7 +928,7 @@ impl Environment {
         dimension: &str,
         packs: &PackModifiers,
     ) -> Result<Self> {
-        Self::load_dimension_attributes(root, dimension, packs, &Json::Null)
+        Self::load_dimension_attributes(root, dimension, packs, &Json::Null, None, None, &[])
     }
 
     /// Builds the data attributes first, then applies the selected resource packs.
@@ -927,6 +937,9 @@ impl Environment {
         dimension: &str,
         packs: &PackModifiers,
         extra: &Json,
+        level: Option<&str>,
+        bound: Option<&[&Timeline]>,
+        test_layers: &[&Timeline],
     ) -> Result<Self> {
         let mut json: Json = serde_json::from_slice(
             &root.read(&format!("data/minecraft/dimension_type/{dimension}.json"))?,
@@ -942,14 +955,22 @@ impl Environment {
         if !extra["timelines"].is_null() {
             json["timelines"] = extra["timelines"].clone();
         }
-        let id = format!("minecraft:{dimension}");
+        // Pack targets and the End weather exception follow the level, which may use
+        // another dimension type's base file.
+        let default_id;
+        let id = if let Some(level) = level {
+            level
+        } else {
+            default_id = format!("minecraft:{dimension}");
+            &default_id
+        };
         let tags = crate::pack_tags::Tags::new(root);
         let mine: Vec<_> = packs
             .dimensions
             .iter()
             .filter(|m| {
                 m.targets
-                    .matches(&id, |tag| tags.contains("dimension_type", tag, &id))
+                    .matches(id, |tag| tags.contains("dimension_type", tag, id))
             })
             .collect();
         let frame = Arc::new(RwLock::new(Frame::default()));
@@ -959,7 +980,10 @@ impl Environment {
             pack_root: packs.root.clone(),
             colormaps: packs.colormaps.clone(),
         };
-        let mut dimension_map = AttributeMap::parse(&json["attributes"])?;
+        let mut dimension_map = match json.get("attributes").filter(|a| !a.is_null()) {
+            Some(a) => AttributeMap::parse(a)?,
+            None => AttributeMap::default(),
+        };
         let (mut rain, mut thunder) = horizon_world::environment_system::weather_maps();
         let mut dimension_post = AttributeMap::default();
         for m in &mine {
@@ -974,42 +998,81 @@ impl Environment {
         let mut biomes = HashMap::new();
         let mut post = HashMap::new();
         let tags = std::cell::RefCell::new(HashMap::new());
-        for file in root.list("data/minecraft/worldgen/biome/") {
-            let Some(name) = file
-                .strip_prefix("data/minecraft/worldgen/biome/")
-                .and_then(|s| s.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            if name.contains('/') {
+        for namespace in root.namespaces("data") {
+            if !horizon_core::level_id::valid_level_namespace(&namespace) {
+                log::debug!("skipping biome namespace with invalid id: {namespace}");
                 continue;
             }
-            let biome: Json = serde_json::from_slice(&root.read(&file)?)?;
-            let name = format!("minecraft:{name}");
-            let mut map = match AttributeMap::parse(&biome["attributes"]) {
-                Ok(map) => map,
-                Err(e) => {
-                    log::warn!("biome {}: {e}", file);
+            let prefix = format!("data/{namespace}/worldgen/biome/");
+            for file in root.list(&prefix) {
+                let Some(path) = file
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix(".json"))
+                else {
+                    continue;
+                };
+                if !horizon_core::level_id::valid_level_path(path) {
+                    log::debug!("skipping biome with invalid path: {file}");
                     continue;
                 }
-            };
-            let mut post_map = AttributeMap::default();
-            for m in &packs.biomes {
-                let in_tag =
-                    |tag: &str| biome_tag(root, tag, &mut tags.borrow_mut()).contains(&name);
-                if m.targets.matches(&name, in_tag) {
-                    resolver.apply(&mut map, &m.base);
-                    resolver.apply(&mut post_map, &m.post_process);
+                let bytes = match root.read(&file) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        log::warn!("biome {file}: {e}");
+                        continue;
+                    }
+                };
+                let biome: Json = match serde_json::from_slice(&bytes) {
+                    Ok(biome) => biome,
+                    Err(e) => {
+                        log::warn!("biome {file}: {e}");
+                        continue;
+                    }
+                };
+                let name = format!("{namespace}:{path}");
+                let (mut map, has_local_attributes) =
+                    match biome.get("attributes").filter(|a| !a.is_null()) {
+                        Some(a) => match AttributeMap::parse(a) {
+                            Ok(map) => (map, true),
+                            Err(e) => {
+                                log::warn!("biome {}: {e}", file);
+                                continue;
+                            }
+                        },
+                        None => (AttributeMap::default(), false),
+                    };
+                let mut post_map = AttributeMap::default();
+                for m in &packs.biomes {
+                    let in_tag =
+                        |tag: &str| biome_tag(root, tag, &mut tags.borrow_mut()).contains(&name);
+                    if m.targets.matches(&name, in_tag) {
+                        resolver.apply(&mut map, &m.base);
+                        resolver.apply(&mut post_map, &m.post_process);
+                    }
+                }
+                if !post_map.is_empty() {
+                    post.insert(name.clone(), post_map);
+                }
+                if has_local_attributes || !map.is_empty() {
+                    biomes.insert(name, map);
                 }
             }
-            if !post_map.is_empty() {
-                post.insert(name.clone(), post_map);
-            }
-            biomes.insert(name, map);
         }
         builder.biome_layer(biomes.values());
+        // A world's biome can set `visual/moon_phase` where no loaded biome does (a data
+        // pack's biome, in a level whose timelines have no moon): the layer must exist for
+        // a positional read of that biome's map, before the timeline layers below.
+        if let Some(moon_phase) = attribute("visual/moon_phase") {
+            builder.biome_layer_for(moon_phase);
+        }
         let mut ids = Vec::new();
-        timeline_ids(root, &json["timelines"], &mut ids, 0);
+        if let Some(timelines) = bound {
+            for timeline in timelines {
+                builder.timeline_layer(timeline);
+            }
+        } else {
+            timeline_ids(root, &json["timelines"], &mut ids, 0);
+        }
         for id in ids {
             let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", &id));
             let file = format!("data/{namespace}/timeline/{path}.json");
@@ -1026,11 +1089,16 @@ impl Environment {
                 Err(e) => log::warn!("timeline {id}: {e}"),
             }
         }
-        let weather = json["has_skylight"].as_bool() == Some(true)
-            && json["has_ceiling"].as_bool() != Some(true)
-            && dimension != "the_end";
+        // Level.canHaveWeather uses the synced type's flags, not the local file's.
+        let flag = |key: &str| extra[key].as_bool().or_else(|| json[key].as_bool());
+        let weather = flag("has_skylight") == Some(true)
+            && flag("has_ceiling") != Some(true)
+            && id != "minecraft:the_end";
         if weather {
             builder.weather_layers_with(&rain, &thunder);
+        }
+        for timeline in test_layers {
+            builder.timeline_layer(timeline);
         }
         builder.biome_post_layer(post.values());
         builder.constant_layer(&dimension_post);
@@ -1080,6 +1148,15 @@ impl Environment {
         *LEVELS.write().unwrap_or_else(|e| e.into_inner()) = table;
     }
 
+    /// The dimension types [`set_level_attributes`](Self::set_level_attributes) holds, by level.
+    pub fn level_types() -> Vec<(String, &'static Json)> {
+        let table = LEVELS.read().unwrap_or_else(|e| e.into_inner());
+        table
+            .iter()
+            .map(|(id, entry)| (id.clone(), &entry.0))
+            .collect()
+    }
+
     /// `base` with the attributes a level's dimension type set over it, for a level a mod or a
     /// data pack added; `base` itself for any other, or when the attributes are refused.
     pub fn for_level<'a>(level: &str, base: &'a Environment) -> &'a Environment {
@@ -1092,9 +1169,17 @@ impl Environment {
             return base;
         };
         made.get_or_init(|| {
-            Self::load_dimension_attributes(&base.source, &base.dimension, &base.packs, attributes)
-                .map_err(|e| log::warn!("dimension {level}: attributes refused: {e}"))
-                .ok()
+            Self::load_dimension_attributes(
+                &base.source,
+                &base.dimension,
+                &base.packs,
+                attributes,
+                None,
+                None,
+                &[],
+            )
+            .map_err(|e| log::warn!("dimension {level}: attributes refused: {e}"))
+            .ok()
         })
         .as_ref()
         .unwrap_or(base)
@@ -1105,9 +1190,61 @@ impl Environment {
     /// client has no file for is skipped with a warning. None when the type's attributes are
     /// refused.
     pub fn with_type(base: &Environment, extra: &Json) -> Option<Environment> {
-        Self::load_dimension_attributes(&base.source, &base.dimension, &base.packs, extra)
-            .map_err(|e| log::warn!("the server's dimension type: attributes refused: {e}"))
-            .ok()
+        Self::with_level_type(base, extra, None, None)
+    }
+
+    /// The server's type supplies the base data. The level key selects pack modifiers
+    /// and controls the End weather exception, even when it differs from the type id.
+    pub fn with_level_type(
+        base: &Environment,
+        extra: &Json,
+        level: Option<&str>,
+        packed: Option<&Environment>,
+    ) -> Option<Environment> {
+        let resources = packed.unwrap_or(base);
+        Self::load_dimension_attributes(
+            &resources.source,
+            &base.dimension,
+            &resources.packs,
+            extra,
+            level,
+            None,
+            &[],
+        )
+        .map_err(|e| log::warn!("the server's dimension type: attributes refused: {e}"))
+        .ok()
+    }
+
+    /// `EnvironmentAttributeSystem.addDefaultLayers` using the open world's
+    /// holders. Test layers follow weather, unlike dimension timelines.
+    pub fn with_timelines(
+        &self,
+        dimension: &Json,
+        timelines: &[&Timeline],
+        test_layers: &[&Timeline],
+    ) -> Result<Self> {
+        self.with_level_timelines(dimension, None, None, timelines, test_layers)
+    }
+
+    /// `with_timelines` with an optional level key and resource-pack overlay.
+    pub fn with_level_timelines(
+        &self,
+        dimension: &Json,
+        level: Option<&str>,
+        packed: Option<&Environment>,
+        timelines: &[&Timeline],
+        test_layers: &[&Timeline],
+    ) -> Result<Self> {
+        let resources = packed.unwrap_or(self);
+        Self::load_dimension_attributes(
+            &resources.source,
+            &self.dimension,
+            &resources.packs,
+            dimension,
+            level,
+            Some(timelines),
+            test_layers,
+        )
     }
 
     /// `EnvironmentAttributeSystem.getValue` of one attribute, or its dimension value without
@@ -1115,7 +1252,11 @@ impl Environment {
     pub fn value(&self, id: &str, at: &Sample) -> Option<Value> {
         let attribute = attribute(id)?;
         let biome = |_full_resolution: bool| at.biome;
-        let clock = |_clock: &str| at.day_time;
+        let day_time = at.day_time;
+        let clock = |clock: &str| match at.clock {
+            Some(resolve) => resolve(clock),
+            None => day_time,
+        };
         let post_biome = |_full_resolution: bool| at.post_biome;
         let conditions = Conditions {
             rain: at.rain,
@@ -1132,6 +1273,11 @@ impl Environment {
         }
     }
 
+    /// Whether a timeline layer evaluates this attribute (`addDynamicLayers`).
+    pub fn has_timeline_layer(&self, id: &str) -> bool {
+        attribute(id).is_some_and(|a| self.system.has_timeline_layer(a))
+    }
+
     /// `EnvironmentAttributeSystem.getValue(attribute, pos)` with no interpolator: the biome
     /// layer reads one biome, `full` for an attribute with full-resolution biomes
     /// (`BiomeManager.getBiome`), `noise` for the others (`getNoiseBiomeAtPosition`). Each
@@ -1144,8 +1290,22 @@ impl Environment {
         noise: Option<&AttributeMap>,
         full: Option<&AttributeMap>,
     ) -> Option<Value> {
+        self.value_at_post(id, clock, weather, [noise, full], [None; 2])
+    }
+
+    /// `value_at` with the packs' post-process map of each biome over the weather, as the drawn
+    /// environment has it: `[noise, full]` of both.
+    pub fn value_at_post(
+        &self,
+        id: &str,
+        clock: &dyn Fn(&str) -> i64,
+        weather: (f32, f32),
+        biomes: [Option<&AttributeMap>; 2],
+        post: [Option<&AttributeMap>; 2],
+    ) -> Option<Value> {
         let attribute = attribute(id)?;
-        let biome = |full_resolution: bool| if full_resolution { full } else { noise };
+        let biome = |full_resolution: bool| biomes[usize::from(full_resolution)];
+        let post_biome = |full_resolution: bool| post[usize::from(full_resolution)];
         let conditions = Conditions {
             rain: weather.0,
             thunder: weather.1,
@@ -1153,7 +1313,7 @@ impl Environment {
             biome: &biome,
             clock,
             post_blend: None,
-            post_biome: None,
+            post_biome: Some(&post_biome),
         };
         self.system.value(attribute, &conditions)
     }
@@ -1176,12 +1336,19 @@ impl Environment {
             sky_color: rgb("visual/sky_color"),
             fog_color: rgb("visual/fog_color"),
             sky_light_factor: float("visual/sky_light_factor"),
+            lightmap_world: 0,
+            lightmap_weather: (at.rain, at.thunder),
+            lightning_flash: false,
             sky_light_color: rgb("visual/sky_light_color"),
             block_light_tint: rgb("visual/block_light_tint"),
             ambient_light_color: rgb("visual/ambient_light_color"),
             sun_angle: float("visual/sun_angle"),
             moon_angle: float("visual/moon_angle"),
-            moon_phase: (at.day_time / 24000).rem_euclid(8) as u32,
+            // `SkyRenderer.extractRenderState`: the moon phase is the
+            // `visual/moon_phase` attribute's value (the `minecraft:moon`
+            // timeline's, or a dimension's own), `FULL_MOON` where no layer
+            // sets it (the Nether and the End keep the default).
+            moon_phase: moon_phase_index(self.value("visual/moon_phase", at)),
             star_angle: float("visual/star_angle"),
             star_brightness: float("visual/star_brightness"),
             sunrise_color: argb("visual/sunrise_sunset_color"),
@@ -1192,6 +1359,25 @@ impl Environment {
             cloud_fog_end: float("visual/cloud_fog_end_distance"),
             cloud_height: float("visual/cloud_height"),
         }
+    }
+}
+
+/// `MoonPhase.index` of a sampled `visual/moon_phase` value: its serialized
+/// name (`MoonPhase.values` order), `FULL_MOON` (0) for the attribute's
+/// default and anything unrecognized.
+fn moon_phase_index(value: Option<Value>) -> u32 {
+    let Some(Value::Other(name)) = value else {
+        return 0;
+    };
+    match name.as_str() {
+        Some("waning_gibbous") => 1,
+        Some("third_quarter") => 2,
+        Some("waning_crescent") => 3,
+        Some("new_moon") => 4,
+        Some("waxing_crescent") => 5,
+        Some("first_quarter") => 6,
+        Some("waxing_gibbous") => 7,
+        _ => 0,
     }
 }
 
@@ -1240,6 +1426,101 @@ mod tests {
             assert_eq!((15.0 - sky.sky_light_level) as i32, expected);
             assert!(Environment::load_dimension(&source, "missing").is_err());
         }
+    }
+
+    /// `SkyRenderer.extractRenderState` reads the `visual/moon_phase`
+    /// attribute: a dimension that sets it keeps that phase whatever the day
+    /// clock says, and one that sets nothing keeps `FULL_MOON` (as the Nether
+    /// and the End do), not `(day_time / 24000) % 8`.
+    #[test]
+    fn moon_phase_is_the_attribute_value_not_the_day_count() {
+        use horizon_assets::resource_source::Resource;
+        let load = |json: &str| {
+            let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
+                "data/minecraft/dimension_type/overworld.json".into(),
+                Resource::bytes(json.as_bytes().to_vec()),
+            )]));
+            Environment::load(&source).unwrap()
+        };
+        let pinned = load(r#"{"attributes":{"minecraft:visual/moon_phase":"new_moon"}}"#);
+        for day_time in [0, 24_000, 5 * 24_000] {
+            let sky = pinned.sample(&Sample {
+                day_time,
+                ..Sample::default()
+            });
+            assert_eq!(sky.moon_phase, 4, "day_time {day_time}");
+        }
+        let plain = load(r#"{"attributes":{}}"#);
+        let sky = plain.sample(&Sample {
+            day_time: 5 * 24_000,
+            ..Sample::default()
+        });
+        assert_eq!(sky.moon_phase, 0);
+        // Every serialized name maps to its `MoonPhase` index (vanilla order).
+        for (name, index) in [
+            ("full_moon", 0),
+            ("waning_gibbous", 1),
+            ("third_quarter", 2),
+            ("waning_crescent", 3),
+            ("new_moon", 4),
+            ("waxing_crescent", 5),
+            ("first_quarter", 6),
+            ("waxing_gibbous", 7),
+        ] {
+            let pinned = load(&format!(
+                r#"{{"attributes":{{"minecraft:visual/moon_phase":"{name}"}}}}"#
+            ));
+            assert_eq!(
+                pinned.sample(&Sample::default()).moon_phase,
+                index,
+                "{name}"
+            );
+        }
+    }
+
+    /// A moon timeline naming its own clock is sampled on that clock, not the
+    /// day clock (`ClockManager.getInstance(timeline.clock)`), while a sample
+    /// with no resolver keeps reading the day clock.
+    #[test]
+    fn a_moon_timeline_reads_the_clock_it_names() {
+        use horizon_assets::resource_source::Resource;
+        let file = |json: &str| Resource::bytes(json.as_bytes().to_vec());
+        let source = ResourceSource::indexed(std::collections::BTreeMap::from([
+            (
+                "data/minecraft/dimension_type/overworld.json".into(),
+                file(r#"{"attributes":{},"timelines":["test:tide"]}"#),
+            ),
+            (
+                "data/test/timeline/tide.json".into(),
+                file(
+                    r#"{"clock":"test:tide","period_ticks":192000,"tracks":{"minecraft:visual/moon_phase":
+                    {"keyframes":[{"ticks":0,"value":"new_moon"},{"ticks":24000,"value":"first_quarter"}]}}}"#,
+                ),
+            ),
+        ]));
+        let environment = Environment::load(&source).unwrap();
+        // The tide clock is at 0 while the day clock is a day on: new moon.
+        let tide = |_: &str| 0;
+        let sky = environment.sample(&Sample {
+            day_time: 24_000,
+            clock: Some(&tide),
+            ..Sample::default()
+        });
+        assert_eq!(sky.moon_phase, 4, "the tide clock's phase, not the day's");
+        // The tide clock a day on, the day clock at 0: first quarter.
+        let tide = |_: &str| 24_000;
+        let sky = environment.sample(&Sample {
+            day_time: 0,
+            clock: Some(&tide),
+            ..Sample::default()
+        });
+        assert_eq!(sky.moon_phase, 6);
+        // No resolver: the day clock, as before.
+        let sky = environment.sample(&Sample {
+            day_time: 24_000,
+            ..Sample::default()
+        });
+        assert_eq!(sky.moon_phase, 6);
     }
 
     #[test]
@@ -1303,9 +1584,67 @@ mod tests {
         assert_eq!(value, Some(Value::Float(0.5)));
     }
 
+    #[test]
+    fn a_datapack_timeline_overrides_the_creaking_night_window() {
+        use horizon_assets::resource_source::Resource;
+        let file = |json: &str| Resource::bytes(json.as_bytes().to_vec());
+        // A data pack's timeline in place of the day one: creaking_active is
+        // on from tick 0 to 6000 only, where the built-in day track turns it
+        // on from 12600 to 23400.
+        let source = ResourceSource::indexed(std::collections::BTreeMap::from([
+            (
+                "data/minecraft/dimension_type/overworld.json".into(),
+                file(r#"{"attributes":{},"timelines":["test:cycle"]}"#),
+            ),
+            (
+                "data/test/timeline/cycle.json".into(),
+                file(
+                    r#"{"clock":"minecraft:overworld","period_ticks":24000,"tracks":{"minecraft:gameplay/creaking_active":{"modifier":"or","keyframes":[{"ticks":0,"value":true},{"ticks":6000,"value":false}]}}}"#,
+                ),
+            ),
+            // A custom dimension type's timeline: on from 12000 to 18000 only.
+            (
+                "data/test/timeline/custom_cycle.json".into(),
+                file(
+                    r#"{"clock":"minecraft:overworld","period_ticks":24000,"tracks":{"minecraft:gameplay/creaking_active":{"modifier":"or","keyframes":[{"ticks":12000,"value":true},{"ticks":18001,"value":false}]}}}"#,
+                ),
+            ),
+        ]));
+        let environment = Environment::load(&source).unwrap();
+        let at = |environment: &Environment, ticks: i64| {
+            environment.value_at(
+                "gameplay/creaking_active",
+                &|_| ticks,
+                (0.0, 0.0),
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            at(&environment, 1000),
+            Some(Value::Bool(true)),
+            "active outside the day window"
+        );
+        assert_eq!(
+            at(&environment, 14_000),
+            Some(Value::Bool(false)),
+            "inactive inside it"
+        );
+        // The same heart in a custom dimension samples that dimension's own
+        // stack, not the overworld's: inactive at 1000, active at 14000.
+        Environment::set_level_attributes(vec![(
+            "test:creaking_custom".to_owned(),
+            serde_json::json!({"timelines": ["test:custom_cycle"]}),
+        )]);
+        let custom = Environment::for_level("test:creaking_custom", &environment);
+        assert_eq!(at(custom, 1000), Some(Value::Bool(false)));
+        assert_eq!(at(custom, 14_000), Some(Value::Bool(true)));
+        Environment::set_level_attributes(Vec::new());
+    }
+
     fn overworld() -> Option<Environment> {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client/26.3");
+            .join("../../.local/horizon-client/26.4.1");
         root.join("data/minecraft/timeline/day.json")
             .exists()
             .then(|| Environment::load(&ResourceSource::directory(root)).unwrap())
@@ -1590,6 +1929,37 @@ mod tests {
         assert!(std::ptr::eq(Environment::for_level(id, &base), &base));
     }
 
+    /// A biome's `visual/moon_phase` applies where no loaded biome sets one and the
+    /// dimension has no moon timeline: the biome layer exists for the attribute, and a
+    /// biome without the entry keeps the `FULL_MOON` default.
+    #[test]
+    fn a_biome_map_sets_the_moon_phase_where_no_loaded_biome_does() {
+        use horizon_assets::resource_source::Resource;
+        let source = ResourceSource::indexed(std::collections::BTreeMap::from([(
+            "data/minecraft/dimension_type/overworld.json".into(),
+            Resource::bytes(br#"{"attributes":{},"timelines":[]}"#.to_vec()),
+        )]));
+        let env = Environment::load(&source).unwrap();
+        let biome =
+            AttributeMap::parse(&serde_json::json!({"minecraft:visual/moon_phase": "new_moon"}))
+                .unwrap();
+        let clock = |_: &str| 0;
+        assert_eq!(
+            env.value_at(
+                "visual/moon_phase",
+                &clock,
+                (0.0, 0.0),
+                Some(&biome),
+                Some(&biome)
+            ),
+            Some(Value::Other(serde_json::json!("new_moon")))
+        );
+        assert_eq!(
+            env.value_at("visual/moon_phase", &clock, (0.0, 0.0), None, None),
+            Some(Value::Other(serde_json::json!("full_moon")))
+        );
+    }
+
     /// A client's own environment for a server's type: its attributes over the base's, owned.
     #[test]
     fn a_servers_type_makes_an_owned_environment() {
@@ -1676,5 +2046,142 @@ mod tests {
         assert_eq!(sky("minecraft:forest"), [1.0, 0.0, 0.0]);
         // Plains land on the transparent pixel: the colour before stays.
         assert_eq!(sky("minecraft:plains"), [128.0 / 255.0; 3]);
+    }
+
+    #[test]
+    fn biomes_load_across_all_namespaces_and_nested_paths() {
+        use horizon_assets::resource_source::Resource;
+        let file = |json: &str| Resource::bytes(json.as_bytes().to_vec());
+        let world = ResourceSource::indexed(std::collections::BTreeMap::from([
+            (
+                "data/minecraft/dimension_type/overworld.json".into(),
+                file(
+                    r##"{"has_skylight": true, "has_ceiling": false,
+                    "attributes": {"minecraft:visual/sky_color": "#808080", "minecraft:visual/fog_color": "#000000"}}"##,
+                ),
+            ),
+            (
+                "data/minecraft/worldgen/biome/plains.json".into(),
+                file(r##"{"attributes": {"minecraft:visual/sky_color": "#404040"}}"##),
+            ),
+            (
+                "data/minecraft/worldgen/biome/sub/x.json".into(),
+                file(r##"{"attributes": {"minecraft:visual/sky_color": "#202020"}}"##),
+            ),
+            (
+                "data/custom/worldgen/biome/sub/grove.json".into(),
+                file(
+                    r##"{"attributes": {"minecraft:visual/sky_color": "#00ff00", "minecraft:visual/fog_color": "#0000ff"}}"##,
+                ),
+            ),
+            (
+                "data/custom/worldgen/biome/broken.json".into(),
+                file("{not valid json"),
+            ),
+            (
+                "data/BadNS/worldgen/biome/ignored.json".into(),
+                file(r#"{"attributes": {}}"#),
+            ),
+            (
+                "data/custom/worldgen/biome/BadPath.json".into(),
+                file(r#"{"attributes": {}}"#),
+            ),
+        ]));
+        let pack = ResourceSource::indexed(std::collections::BTreeMap::from([(
+            "assets/mypack/polytone/biome_modifiers/grove_fog.json".into(),
+            file(
+                r##"{"targets": "custom:sub/grove", "attributes_modifiers": {"visual/fog_color": "#ff0000"}}"##,
+            ),
+        )]));
+        let modifiers = PackModifiers::read(&pack);
+        let env = Environment::load_dimension_with(&world, "overworld", &modifiers).unwrap();
+
+        assert!(env.biome("minecraft:plains").is_some());
+        assert!(env.biome("minecraft:sub/x").is_some());
+        assert!(env.biome("custom:sub/grove").is_some());
+        assert!(env.biome("custom:broken").is_none());
+        assert!(env.biome("BadNS:ignored").is_none());
+        assert!(env.biome("custom:BadPath").is_none());
+
+        let grove = sky_at(&env, "custom:sub/grove", 0.0);
+        assert_eq!(grove.sky_color, [0.0, 1.0, 0.0]);
+        assert_eq!(grove.fog_color, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn directory_backed_biomes_enumerate_namespaces_and_skip_malformed() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-env-biome-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, body: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(
+            "data/minecraft/dimension_type/overworld.json",
+            r##"{"has_skylight": true, "has_ceiling": false,
+                "attributes": {"minecraft:visual/sky_color": "#808080"}}"##,
+        );
+        write(
+            "data/minecraft/worldgen/biome/plains.json",
+            r##"{"attributes": {"minecraft:visual/sky_color": "#404040"}}"##,
+        );
+        write(
+            "data/minecraft/worldgen/biome/sub/x.json",
+            r##"{"attributes": {"minecraft:visual/sky_color": "#202020"}}"##,
+        );
+        write(
+            "data/custom/worldgen/biome/sub/grove.json",
+            r##"{"attributes": {"minecraft:visual/sky_color": "#00ff00"}}"##,
+        );
+        write("data/custom/worldgen/biome/broken.json", "{not valid json");
+
+        let root = ResourceSource::directory(dir.clone());
+        let env = Environment::load_dimension_with(&root, "overworld", &PackModifiers::default())
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(env.biome("minecraft:plains").is_some());
+        assert!(env.biome("minecraft:sub/x").is_some());
+        assert!(env.biome("custom:sub/grove").is_some());
+        assert!(env.biome("custom:broken").is_none());
+    }
+
+    #[test]
+    fn missing_or_null_biome_attributes_do_not_shadow_with_empty_map() {
+        use horizon_assets::resource_source::Resource;
+        let file = |json: &str| Resource::bytes(json.as_bytes().to_vec());
+        let world = ResourceSource::indexed(std::collections::BTreeMap::from([
+            (
+                "data/minecraft/dimension_type/overworld.json".into(),
+                file(r##"{"has_skylight": true, "has_ceiling": false}"##),
+            ),
+            (
+                "data/custom/worldgen/biome/no_attrs.json".into(),
+                file(r##"{"temperature": 0.8}"##),
+            ),
+            (
+                "data/custom/worldgen/biome/null_attrs.json".into(),
+                file(r##"{"attributes": null}"##),
+            ),
+            (
+                "data/custom/worldgen/biome/modded.json".into(),
+                file(r##"{"temperature": 0.8}"##),
+            ),
+        ]));
+        let pack = ResourceSource::indexed(std::collections::BTreeMap::from([(
+            "assets/mypack/polytone/biome_modifiers/modded_fog.json".into(),
+            file(
+                r##"{"targets": "custom:modded", "attributes_modifiers": {"visual/fog_color": "#ff0000"}}"##,
+            ),
+        )]));
+        let modifiers = PackModifiers::read(&pack);
+        let env = Environment::load_dimension_with(&world, "overworld", &modifiers).unwrap();
+        assert!(env.biome("custom:no_attrs").is_none());
+        assert!(env.biome("custom:null_attrs").is_none());
+        // A matching modifier still applies on top of absent local attributes.
+        let modded = sky_at(&env, "custom:modded", 0.0);
+        assert_eq!(modded.fog_color, [1.0, 0.0, 0.0]);
     }
 }

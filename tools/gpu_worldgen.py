@@ -9,15 +9,15 @@
 `probe` dumps chunks with `world_probe chunk_dump` (the probe of tools/test_chunk_generation_parity.py) on
 ten zones of seed 12345 in the three dimensions (one of them a frozen ocean with icebergs) and compares every dump with a reference: by default the
 same build on the CPU, which is enough for a change that leaves the CPU path alone; otherwise dumps made by
-another build (`--refs DIR`; `--refs-probe` makes them, for example with a probe of pure upstream). The
-overworld runs on the CPU (against foreign references), with everything on the GPU, in the GPU test modes
-(the surface's among them) and with the GPU surface and the compact sections in their test mode (the
-surface's test mode builds no compact sections); the Nether and the End with everything on the GPU. Every GPU run must show every stage its dimension uses
-at work (`STAGE_WORK`: final_density and the carvers everywhere, the surface and the biomes in the overworld
-and the Nether, the compact sections and the ores in the overworld), and no batch or region failed: a stage
-that fell back to the CPU would compare equal and prove nothing. The test modes compare each chunk with the
-CPU inside the probe; their mismatches must be 0. The probe never runs the light: the GPU light is the
-server's (horizon-client-render), which `light` checks.
+another build (`--refs DIR`; `--refs-probe` makes them, for example with a probe of pure upstream). Every
+dimension runs on the CPU (against foreign references), with everything on the GPU (`gpu`) and in the GPU
+test modes (`test`); the overworld and the Nether also with the density on the GPU and the carvers in their
+test mode (`carved`), the only run that compares the substances of the carved cells. Every GPU run must show
+every stage its dimension uses at work (`STAGE_WORK`), and no batch or region failed: a stage that fell back
+to the CPU would compare equal and prove nothing. The test modes compare each chunk with the CPU inside the
+probe; their mismatches must be 0. The surface and the compact sections have no kernels for this version of
+the game (crates/horizon-gpu/src/proved.rs), so no run asks for them. The probe never runs the light: the GPU
+light is the server's (horizon-client-render), which `light` checks.
 
 `light` runs the tick digest (tools/tick_digest.py) of a server build on the CPU, then with every GPU stage:
 the two must be identical tick by tick, blocks and light of every section included on its full lines, with
@@ -60,6 +60,8 @@ import time
 import zlib
 from pathlib import Path
 
+import lab
+
 ROOT = Path(__file__).resolve().parent.parent
 SEED = 12345
 EXE = ".exe" if os.name == "nt" else ""
@@ -68,20 +70,17 @@ EXE = ".exe" if os.name == "nt" else ""
 STAGES = ["HORIZON_GPU_DENSITY", "HORIZON_GPU_SURFACE", "HORIZON_GPU_SURFACE_TEST", "HORIZON_GPU_ORES",
           "HORIZON_GPU_CAVES", "HORIZON_GPU_LIGHT", "HORIZON_GPU_SECTIONS", "HORIZON_GPU_BIOMES",
           "HORIZON_GPU_GEODES"]
-PROBE_GPU = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_SURFACE": "1", "HORIZON_GPU_ORES": "1",
-             "HORIZON_GPU_GEODES": "1",
-             "HORIZON_GPU_CAVES": "1", "HORIZON_GPU_SECTIONS": "1", "HORIZON_GPU_BIOMES": "1"}
-# The test modes: every stage compared with the CPU inside the probe, the surface too (its test mode
-# computes the GPU surface and compares it, block by block, with the CPU's)
-PROBE_TEST = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_SURFACE_TEST": "1", "HORIZON_GPU_ORES": "test",
-              "HORIZON_GPU_GEODES": "test",
+PROBE_GPU = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_ORES": "1", "HORIZON_GPU_GEODES": "1",
+             "HORIZON_GPU_CAVES": "1", "HORIZON_GPU_BIOMES": "1"}
+# The test modes: every stage compared with the CPU inside the probe. The density's compares the densities
+# bit for bit and the aquifers' codes, and leaves every block to the CPU.
+PROBE_TEST = {"HORIZON_GPU_DENSITY": "test", "HORIZON_GPU_ORES": "test", "HORIZON_GPU_GEODES": "test",
               "HORIZON_GPU_CAVES": "test", "HORIZON_GPU_BIOMES": "test"}
-# The compact sections are built from the GPU surface, which the surface's test mode does not keep: their
-# test mode gets a run of its own.
-PROBE_SECTIONS = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_SURFACE": "1", "HORIZON_GPU_SECTIONS": "test"}
-SERVER_GPU = {"HORIZON_GPU_DENSITY": "1", "HORIZON_GPU_SURFACE": "1", "HORIZON_GPU_ORES": "1",
-              "HORIZON_GPU_CAVES": "1", "HORIZON_GPU_LIGHT": "1", "HORIZON_GPU_SECTIONS": "1",
-              "HORIZON_GPU_BIOMES": "1"}
+# The substances of the carved cells come from the GPU's aquifers, which the density's test mode does not
+# hand over: their comparison gets a run of its own.
+PROBE_CARVED = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_CAVES": "test"}
+SERVER_GPU = {"HORIZON_GPU_DENSITY": "1", "HORIZON_GPU_ORES": "1", "HORIZON_GPU_CAVES": "1",
+              "HORIZON_GPU_LIGHT": "1", "HORIZON_GPU_BIOMES": "1"}
 # The last overworld zone is a deep frozen ocean with icebergs (the surface's frozen ocean extension)
 ZONES = [("overworld", "0,0,15,15"), ("overworld", "-1250,940,-1235,955"),
          ("overworld", "-320,-295,-305,-280"), ("overworld", "-3008,2492,-2993,2507"),
@@ -90,18 +89,23 @@ ZONES = [("overworld", "0,0,15,15"), ("overworld", "-1250,940,-1235,955"),
          ("the_end", "0,0,7,7"), ("the_end", "1000,-1200,1015,-1185"), ("the_end", "-2600,300,-2585,315")]
 NOTICES = re.compile(r"disabled|not added last|without CUDA|NVRTC library|driver library|refused|panicked|^Error",
                      re.M)
-# What each stage writes when it worked (crates/horizon-gpu), and the dimensions whose zones use it: the
-# Nether's sections stay on the CPU, the End has neither surface rules, ores nor multi-noise biomes (its
-# carvers run, carving nothing).
+# What each stage writes when it worked (crates/horizon-gpu), the dimensions whose zones use it (the End has
+# neither ores nor multi-noise biomes; its carvers run, carving nothing), and the runs that must show it.
 STAGE_WORK = {
-    "final_density": (r"GPU final_density: (\d+) chunks", ("overworld", "the_nether", "the_end")),
-    "surface": (r"GPU surface: (\d+) chunks", ("overworld", "the_nether")),
-    "sections": (r"compact sections: (\d+) chunks", ("overworld",)),
-    "ores": (r"GPU ores: (\d+) batches", ("overworld",)),
-    "caves": (r"GPU caves: (\d+) batches", ("overworld", "the_nether", "the_end")),
-    "biomes": (r"GPU biomes: [^;]*; (\d+) chunks from the GPU", ("overworld", "the_nether")),
+    "final_density": (r"GPU final_density: (\d+) chunks", ("overworld", "the_nether", "the_end"),
+                      ("gpu", "test", "carved")),
+    "density comparison": (r"(\d+) chunks of densities compared", ("overworld", "the_nether", "the_end"),
+                           ("test",)),
+    "aquifer comparison": (r"(\d+) chunks of aquifer codes compared", ("overworld", "the_nether", "the_end"),
+                           ("test",)),
+    "ores": (r"GPU ores: (\d+) batches", ("overworld",), ("gpu", "test")),
+    "caves": (r"GPU caves: (\d+) batches", ("overworld", "the_nether", "the_end"), ("gpu", "test", "carved")),
+    "carved substances": (r"GPU caves: .*?(\d+) with the GPU aquifer", ("overworld", "the_nether"),
+                          ("gpu", "carved")),
+    "biomes": (r"GPU biomes: [^;]*; (\d+) chunks from the GPU", ("overworld", "the_nether"), ("gpu", "test")),
 }
-FAILED = re.compile(r"\b([1-9]\d*) (?:blobs|batches|regions) failed")
+# A batch that failed, or a chunk the density's test mode had nothing to compare with
+FAILED = re.compile(r"\b([1-9]\d*) (?:(?:blobs|batches|regions) failed|without an answer from the GPU)")
 
 
 def env_with(extra):
@@ -112,7 +116,7 @@ def env_with(extra):
 
 
 def resources(args):
-    path = Path(args.resources) if args.resources else ROOT / ".local" / "horizon-client" / "26.3"
+    path = Path(args.resources) if args.resources else lab.RESOURCES
     if not (path / "facts.json").exists():
         sys.exit(f"no prepared resources in {path}: run tools/lab.py prepare, then horizon-prepare")
     return path
@@ -159,7 +163,7 @@ def make_refs(probe, res, folder, jobs):
 
 
 # A test mode's nonzero mismatches: a count before the word ("3 mismatches"), a count after it ("mismatches
-# with the CPU (test mode): 3 masks, 0 substances", the caves), or the surface's first one.
+# with the CPU (test mode): 3 masks, 0 substances", the caves), or the geodes' first one.
 MISMATCH_BEFORE = re.compile(r"\b[1-9]\d* (?:mismatch|mismatches|differ)")
 MISMATCH_AFTER = re.compile(r"\bmismatches\b[^:;]*:\s*([^;]*)")
 
@@ -174,17 +178,12 @@ def gpu_problems(err, mode, dim):
     """What a GPU run's stderr says went wrong: a stage its dimension uses idle, failed batches,
     test-mode mismatches, notices."""
     problems = []
-    if mode in ("gpu", "test", "sections"):
-        for stage, (pattern, dims) in STAGE_WORK.items():
-            # The surface's test run builds no compact sections; the `sections` run has only these.
-            if (mode == "test" and stage == "sections") or (
-                    mode == "sections" and stage not in ("final_density", "surface", "sections")):
-                continue
-            if dim in dims and not any(int(n) > 0 for n in re.findall(pattern, err)):
-                problems.append(f"the GPU did no {stage} work")
-        problems += [line.strip()[:200] for line in err.splitlines()
-                     if line.startswith("GPU ") and FAILED.search(line)]
-    if mode in ("test", "sections"):
+    for stage, (pattern, dims, modes) in STAGE_WORK.items():
+        if mode in modes and dim in dims and not any(int(n) > 0 for n in re.findall(pattern, err)):
+            problems.append(f"the GPU did no {stage} work")
+    problems += [line.strip()[:200] for line in err.splitlines()
+                 if line.startswith("GPU ") and FAILED.search(line)]
+    if mode in ("test", "carved"):
         for line in err.splitlines():
             if line.startswith("GPU ") and mismatched(line):
                 problems.append(line.strip()[:200])
@@ -215,12 +214,12 @@ def probe(args, built=None):
         sys.exit(f"missing references in {refs}: {', '.join(missing)}")
     runs = []
     for dim, zone in ZONES:
-        modes = ["gpu"] if dim != "overworld" else ["gpu", "test", "sections"]
+        modes = ["gpu", "test"] if dim == "the_end" else ["gpu", "test", "carved"]
         if not own_refs:
             modes = ["cpu"] + modes
         runs += [(dim, zone, m) for m in modes]
     envs = {"cpu": env_with({}), "gpu": env_with(PROBE_GPU), "test": env_with(PROBE_TEST),
-            "sections": env_with(PROBE_SECTIONS)}
+            "carved": env_with(PROBE_CARVED)}
 
     def one(run):
         dim, zone, mode = run
@@ -514,7 +513,7 @@ def pregen_pass(args, binary, env, dim, folder):
     if args.workers is not None:
         edit_toml(toml, "engine", "worker_threads", str(args.workers))
     # The game inherits the environment of `start`: the variant's GPU switches only
-    server(binary, folder, "start", env=env_with(env))
+    server(binary, folder, "start", env=lab.game_env(env_with(env)))
     records = []
     try:
         for _ in range(300):
@@ -883,7 +882,7 @@ def main():
         p.add_argument("--refs", default="cpu", help="cpu (this build on the CPU, default) or a folder of dumps")
         p.add_argument("--refs-probe", help="with --refs cpu: make the references with this probe instead")
         p.add_argument("--probe", help="a world_probe binary (default: build it)")
-        p.add_argument("--resources", help="the prepared resources (default .local/horizon-client/26.3)")
+        p.add_argument("--resources", help="the prepared resources (default .local/horizon-client/26.4.1)")
         p.add_argument("--jobs", type=int, default=5, help="probe runs at a time (the probe is single-threaded)")
         p.add_argument("--work", help="where the dumps go (default .local/gpu-probe)")
 

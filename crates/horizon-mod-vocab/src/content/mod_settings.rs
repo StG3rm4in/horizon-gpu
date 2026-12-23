@@ -62,7 +62,8 @@ pub enum SettingValue {
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct SettingSpec {
     /// The setting's key within its mod (`zoom_speed`): `a-z`, `0-9`, `_`, `-` and `.`, at most
-    /// [`SETTING_KEY_MAX`] bytes, not starting with `.`.
+    /// [`SETTING_KEY_MAX`] bytes, dotted segments each non-empty (no leading dot, trailing dot or
+    /// empty segment such as `render..fog`).
     pub key: String,
     /// The translation key of the label its row shows.
     pub label: String,
@@ -77,8 +78,9 @@ pub struct SettingSpec {
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub enum SettingError {
-    /// The key is empty, too long, starts with `.` or holds another character than `a-z`,
-    /// `0-9`, `_`, `-` and `.`.
+    /// The key is empty, too long, starts with `.`, has an empty segment or trailing dot, is
+    /// also a dotted prefix of another of the mod's keys (or the reverse), or holds another
+    /// character than `a-z`, `0-9`, `_`, `-` and `.`.
     InvalidKey(String),
     /// The mod registered a setting with this key already.
     Duplicate(String),
@@ -112,6 +114,74 @@ impl std::fmt::Display for SettingError {
 }
 
 impl std::error::Error for SettingError {}
+
+/// Why `Registrar::categorize_setting` refused a category. Its own type, not
+/// [`SettingError`]: a variant added to `SettingError` would change that enum's
+/// layout and break every already-published mod that calls `register_setting`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum CategorizeSettingError {
+    /// No setting with this key is registered by the calling mod.
+    UnknownSetting(String),
+    /// The category is empty.
+    EmptyCategory,
+}
+
+impl std::fmt::Display for CategorizeSettingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSetting(key) => {
+                write!(f, "no setting {key:?} is registered by this mod")
+            }
+            Self::EmptyCategory => f.write_str("a setting's category is empty"),
+        }
+    }
+}
+
+impl std::error::Error for CategorizeSettingError {}
+
+/// Why `Registrar::show_setting_when_choice` refused a visibility rule. Its own type, not
+/// [`SettingError`]: a variant added to `SettingError` would change that enum's layout and break
+/// every already-published mod that calls `register_setting`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ShowSettingError {
+    /// No setting with this key is registered by the calling mod.
+    UnknownSetting(String),
+    /// The controlling setting is the same setting or was not registered earlier than the
+    /// controlled setting (which also prevents cycles).
+    NotEarlier {
+        /// The setting whose visibility is being configured.
+        setting: String,
+        /// The controlling setting key that was not registered earlier.
+        when_key: String,
+    },
+    /// The required value does not fit the controlling setting's kind or bounds.
+    InvalidValue,
+}
+
+impl std::fmt::Display for ShowSettingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSetting(key) => {
+                write!(f, "no setting {key:?} is registered by this mod")
+            }
+            Self::NotEarlier { setting, when_key } => {
+                write!(
+                    f,
+                    "setting {when_key:?} must be registered earlier than {setting:?}"
+                )
+            }
+            Self::InvalidValue => {
+                f.write_str("the required value does not fit the controlling setting's kind")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ShowSettingError {}
 
 impl SettingSpec {
     fn new(key: impl Into<String>, label: impl Into<String>, kind: SettingKind) -> Self {
@@ -172,7 +242,7 @@ impl SettingSpec {
     pub fn check(&self) -> Result<(), SettingError> {
         let key_ok = !self.key.is_empty()
             && self.key.len() <= SETTING_KEY_MAX
-            && !self.key.starts_with('.')
+            && self.key.split('.').all(|segment| !segment.is_empty())
             && self
                 .key
                 .bytes()
@@ -338,6 +408,10 @@ mod tests {
         for key in [
             "",
             ".hidden",
+            "render..fog",
+            "render.fog.",
+            "..",
+            "render.",
             "../up",
             "Zoom",
             "a/b",
@@ -352,6 +426,10 @@ mod tests {
         }
         assert_eq!(
             SettingSpec::toggle("zoom_speed-2.x", "l", true).check(),
+            Ok(())
+        );
+        assert_eq!(
+            SettingSpec::toggle("render.fog.enabled", "l", true).check(),
             Ok(())
         );
     }
@@ -382,5 +460,36 @@ mod tests {
         assert_eq!(toggle.store(SettingValue::Choice(0)), None);
         assert_eq!(range.store(SettingValue::Range(4.5)), None);
         assert_eq!(color.store(SettingValue::Color(0x0100_0000)), None);
+    }
+
+    #[test]
+    fn an_old_sdk_payload_still_decodes() {
+        use crate::wire::{Reader, Wire, Writer};
+
+        // The exact bytes an old-SDK mod sends for `SettingSpec::toggle("on", "test.on", true)`:
+        // key "on", label "test.on", tooltip None, kind Toggle { default: true } — four fields
+        // and nothing else. A field added to `SettingSpec` would break this decode, and break
+        // every already-published WASM mod that registers a setting, so the shape stays pinned.
+        let old = [
+            0x02, 0x00, 0x00, 0x00, 0x6f, 0x6e, // "on"
+            0x07, 0x00, 0x00, 0x00, 0x74, 0x65, 0x73, 0x74, 0x2e, 0x6f, 0x6e, // "test.on"
+            0x00, // tooltip: None
+            0x00, 0x00, 0x00, 0x00, // kind: Toggle
+            0x01, // default: true
+        ];
+        let spec = SettingSpec::toggle("on", "test.on", true);
+        let mut reader = Reader::new(&old);
+        assert_eq!(
+            SettingSpec::take(&mut reader).expect("an old payload decodes"),
+            spec
+        );
+        assert!(
+            reader.rest().is_empty(),
+            "the payload holds nothing beyond the four fields"
+        );
+        // The struct's own encoding is exactly those bytes: its wire shape is the old one.
+        let mut writer = Writer::new();
+        spec.put(&mut writer);
+        assert_eq!(writer.bytes(), old.as_slice());
     }
 }

@@ -29,7 +29,14 @@ impl Game<'_> {
             && let Some(g) = self
                 .lan
                 .as_ref()
-                .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == player))
+                // The first row of the uuid, as the scan found it: from the index, not a visit of every
+                // guest per join.
+                .and_then(|host| {
+                    host.hub
+                        .guests
+                        .uuid_index(player)
+                        .and_then(|i| host.hub.guests.get(i))
+                })
         {
             let entity_id = g.entity_id;
             let new = crate::game::lan::client_info(&g.info);
@@ -43,6 +50,11 @@ impl Game<'_> {
             self.native_client_information_updated(player, entity_id, name, &old, &new);
         }
         self.native_player_logged_in(player, name);
+        // After every join hook: one that hides the player has by now. A held arrival comes
+        // here only once it is placed.
+        if let Some(host) = self.lan.as_ref() {
+            host.hub.mark_joined(player);
+        }
     }
 }
 

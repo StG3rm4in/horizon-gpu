@@ -3,7 +3,7 @@
 //! thread, which waits for them. The game builds the blast's cube of cells and their collision
 //! shapes, the rays and the guards (horizon-client, `game/entities/explosion_gpu.rs`); this module
 //! only traces (`kex_rays`, exposure.cu) and says, per ray, whether it met no shape.
-use super::{Context, context, load_module, priority_stream};
+use super::{Context, Stage, context, load_module, priority_stream, proved};
 use crate::cuda::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
     PushKernelArg,
@@ -145,6 +145,7 @@ fn room<T: crate::cuda::driver::DeviceRepr + crate::cuda::driver::ValidAsZeroBit
 impl ExposureGpu {
     /// The exposure kernel, compiled (or read from the PTX cache) for the process's device.
     pub fn new() -> Result<Self, String> {
+        proved::admit(Stage::Exposure)?;
         let ctx = context()?;
         let (major, minor) = ctx.compute_capability().ctx("GPU compute capability")?;
         let arch: &'static str = Box::leak(format!("sm_{major}{minor}").into_boxed_str());

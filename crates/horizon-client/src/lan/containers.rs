@@ -1,18 +1,26 @@
 //! Hub operations on what guests perceive and do beyond the basics: sounds,
 //! level events, animations and block containers with their clicks.
 use super::{
+    guest::Guest,
     hub::Hub,
-    menu::{self, Menu, NativeMenuEvent, Rules, SlotRef, Slots, View},
+    menu::{self, Menu, NativeMenuEvent, Rules, SlotBacking, SlotRef, Slots, View},
+    provenance,
 };
-use crate::{containers::BlockEntity, items::ItemStack, world::World};
-use horizon_core::nbt::Tag;
+use crate::{
+    containers::BlockEntity, first_person::SwingAnimation, items::ItemStack, world::World,
+};
 use horizon_core::random::RandomSource;
+use horizon_core::{
+    nbt::Tag,
+    provenance::{Actor, Cause, Held, Location, Transaction},
+};
 use horizon_protocol::{
-    item::Hashed,
+    item::{Hashed, WirePatch},
     packets::{
         configuration::CustomPayload,
         play::{self, Clientbound as C},
     },
+    registry::SyncedNames,
 };
 use std::collections::HashMap;
 
@@ -75,6 +83,74 @@ pub struct PreparedClick {
     sounds: Vec<&'static str>,
 }
 
+impl PreparedClick {
+    /// The container's own slots, in the menu's order: as `prepare_click` read them, then as
+    /// `run_click` left them. `None` for a click in the player's own inventory.
+    pub fn container(&self) -> Option<&[Option<ItemStack>]> {
+        self.items.as_deref()
+    }
+}
+
+/// A click's post-state, held until the thrown stacks have real entity UUIDs.
+pub struct ObservedClick {
+    actor: Actor,
+    before: Vec<Held>,
+    after: Vec<Held>,
+    thrown: Vec<std::ops::Range<usize>>,
+    closed: bool,
+    reidentified_chunks: Vec<(i32, i32)>,
+}
+
+impl ObservedClick {
+    pub fn mark_reidentified_chunks(&self, world: &mut World) {
+        for &chunk in &self.reidentified_chunks {
+            world.mark_dirty(chunk);
+        }
+    }
+
+    pub fn record(self, hub: &mut Hub, p: &play::ContainerClick, spawned: &[Option<u128>]) {
+        let tick = hub.ticks;
+        let Some(provenance) = hub.provenance_host_mut() else {
+            return;
+        };
+        let Self {
+            actor,
+            before,
+            mut after,
+            thrown,
+            closed,
+            ..
+        } = self;
+        // The root of each drop begins its range. Missing roots and their contents
+        // were discarded by the world, so their counts cannot inflate the click.
+        for (range, uuid) in thrown.into_iter().zip(spawned).rev() {
+            if let Some(uuid) = uuid {
+                if let Some(root) = after.get_mut(range.clone()).and_then(<[_]>::first_mut) {
+                    root.at = Location::Entity {
+                        uuid: *uuid,
+                        slot: 0,
+                    };
+                }
+            } else {
+                after.drain(range);
+            }
+        }
+        provenance.transaction(
+            &Transaction::new(
+                tick,
+                actor,
+                Cause::Click {
+                    menu: p.container,
+                    mode: p.input as u8,
+                },
+            )
+            .closed(closed)
+            .before(&before)
+            .after(&after),
+        );
+    }
+}
+
 impl Hub {
     pub fn send_to(&self, conn: u32, packet: &C) {
         if let Some(g) = self.guest(conn) {
@@ -84,6 +160,63 @@ impl Hub {
                 g.send(packet);
             }
         }
+    }
+
+    /// `ServerPlayer.requestDebugSubscriptions`: the connection's requested
+    /// set replaces the old one wholesale, duplicates dropped (it is a set).
+    pub fn request_debug_subscriptions(&mut self, conn: u32, subscriptions: &[i32]) {
+        let Some(i) = self.guests.connection_index(conn) else {
+            return;
+        };
+        let mut requested: Vec<i32> = Vec::new();
+        for sub in subscriptions {
+            if !requested.contains(sub) {
+                requested.push(*sub);
+            }
+        }
+        self.guests.update(i, |g| g.debug_subscriptions = requested);
+    }
+
+    /// `ServerDebugSubscribers.hasRequiredPermissions`: an op (an ops entry
+    /// or permission level 2+) or the integrated server's owner. Vanilla's
+    /// owner branch also requires running in the IDE; Horizon has no IDE
+    /// mode, and its integrated owner is the singleplayer owner.
+    fn debug_subscriptions_allowed(&self, guest: &Guest) -> bool {
+        guest.permission >= 2
+            || self.ops.contains_key(&guest.uuid)
+            || self.singleplayer_owner == Some(guest.uuid)
+    }
+
+    /// `ServerPlayer.debugSubscriptions()`: the requested set, or empty
+    /// while the connection lacks the permissions — the view every vanilla
+    /// emitter (`ServerDebugSubscribers`, `LevelDebugSynchronizers`,
+    /// `RemoteSampleLogger`) reads. Value and event emission has no
+    /// producer in Horizon yet (the level synchronizers arrive with the
+    /// debug commands); the tick-time sample emission reads this through
+    /// `debug_subscriber_conns`.
+    pub fn debug_subscriptions<'a>(&self, guest: &'a Guest) -> &'a [i32] {
+        if self.debug_subscriptions_allowed(guest) {
+            &guest.debug_subscriptions
+        } else {
+            &[]
+        }
+    }
+
+    /// `ServerDebugSubscribers.getSubscribersFor`: the connections
+    /// currently subscribed to `subscription`, allowed ones only.
+    pub fn debug_subscriber_conns(&self, subscription: i32) -> Vec<u32> {
+        self.guests
+            .iter()
+            .filter(|g| self.debug_subscriptions(g).contains(&subscription))
+            .map(|g| g.conn)
+            .collect()
+    }
+
+    /// `ServerDebugSubscribers.hasAnySubscriberFor`.
+    pub fn has_debug_subscriber(&self, subscription: i32) -> bool {
+        self.guests
+            .iter()
+            .any(|g| self.debug_subscriptions(g).contains(&subscription))
     }
 
     /// `ChunkMap.sendToTrackingPlayers`: send to every placed guest that
@@ -97,21 +230,23 @@ impl Hub {
         {
             g.sender.send(body.clone());
         }
-        self.send_view_trackers(id, packet);
+        self.send_view_trackers(id, packet, |_| true);
     }
 
     /// `ServerChunkCache.sendToTrackingPlayersAndSelf`: send to every placed
     /// guest that tracks the entity `id`, and to the guest whose entity it is.
     pub fn send_to_tracking_and_self(&self, id: i32, packet: &C) {
+        self.send_to_tracking_and_self_if(id, packet, |_| true);
+    }
+
+    fn send_to_tracking_and_self_if(&self, id: i32, packet: &C, eligible: impl Fn(u32) -> bool) {
         let body = packet.encode();
-        for g in self
-            .guests
-            .iter()
-            .filter(|g| self.here(g) && (g.entity_id == id || g.tracker.is_tracking(id)))
-        {
+        for g in self.guests.iter().filter(|g| {
+            self.here(g) && (g.entity_id == id || g.tracker.is_tracking(id)) && eligible(g.conn)
+        }) {
             g.sender.send(body.clone());
         }
-        self.send_view_trackers(id, packet);
+        self.send_view_trackers(id, packet, eligible);
     }
 
     /// Send to every placed guest within `range` blocks of `at`
@@ -171,6 +306,12 @@ impl Hub {
                     .map(|g| g.conn)
             })
         });
+        // What a vanished player makes is heard by no one else.
+        let maker = sound.except_entity.or(sound.entity);
+        // Also when the maker is the one left out, as with a goat horn: that only spares it.
+        if maker.is_some_and(|id| self.vanished_entity(id)) {
+            return;
+        }
         let seed = self.next_sound_seed();
         let (packet, range) = captured_sound_packet(
             sound,
@@ -185,6 +326,7 @@ impl Hub {
             sound.position,
             range,
             emitter,
+            except,
             || packet.encode(),
         );
     }
@@ -205,7 +347,9 @@ impl Hub {
         let packet = self.sound_packet(name, at, volume, pitch, source, seed);
         let range = f64::from(volume.max(1.0)) * 16.0;
         self.broadcast_near(at, range, &packet, except);
-        self.send_viewed_sound(&self.config.dimension, at, range, None, || packet.encode());
+        self.send_viewed_sound(&self.config.dimension, at, range, None, except, || {
+            packet.encode()
+        });
     }
 
     /// ClientboundLevelEventPacket (block break particles and sounds ...); wrapped, to the
@@ -282,6 +426,24 @@ impl Hub {
         self.send_to_tracking_and_self(id, &C::EntityEvent(play::EntityEvent { id, event }));
     }
 
+    /// A guest joining after the broadcast can receive the entity's first
+    /// pairing without also receiving its past events.
+    pub fn queued_entity_event(
+        &self,
+        id: i32,
+        event: i8,
+        viewers: Option<&crate::fast_hash::FxHashSet<u32>>,
+    ) {
+        let Some(viewers) = viewers else {
+            return self.entity_event(id, event);
+        };
+        self.send_to_tracking_and_self_if(
+            id,
+            &C::EntityEvent(play::EntityEvent { id, event }),
+            |conn| viewers.contains(&conn),
+        );
+    }
+
     /// `ServerPlayer.crit` (`magicCrit` when `magic`): send the victim's
     /// animation to the players tracking the attacker and the attacker
     /// themselves (`sendToTrackingPlayersAndSelf`).
@@ -322,15 +484,24 @@ impl Hub {
         );
     }
 
-    pub fn swing(&self, id: i32, hand: i32, at: [f64; 3], except: Option<u32>) {
+    /// `ClientboundSwingAnimationPacket`: the hand and the animation the swing
+    /// started with (its base duration; a client applies the swinger's effects).
+    pub fn swing(
+        &self,
+        id: i32,
+        off_hand: bool,
+        animation: SwingAnimation,
+        at: [f64; 3],
+        except: Option<u32>,
+    ) {
         self.broadcast_near(
             at,
             128.0,
             &C::SwingAnimation(play::SwingAnimation {
                 id,
-                hand,
-                kind: 1,
-                duration: 6,
+                hand: i32::from(off_hand),
+                kind: i32::from(animation.kind),
+                duration: animation.duration,
             }),
             except,
         );
@@ -349,31 +520,56 @@ impl Hub {
         );
     }
 
-    /// Open a block container for a guest (ServerPlayer.openMenu). `extra`,
-    /// for a mod menu type, goes first in a `horizon:menu_extra` payload with
-    /// the window and `pos` (`openMenu` with an extra-data writer).
-    #[allow(clippy::too_many_arguments)]
+    /// `ServerPlayer.openMenu`: return the installed window id, or `None`
+    /// if the guest or menu type is unknown. `mod_type`
+    /// is the caller's explicit choice: the resolved mod menu type for a mod
+    /// block's open, `None` for a stock or vehicle menu — never a registry
+    /// lookup by `menu_kind`, whose id may collide with a mod menu type.
+    /// `extra`, for a mod menu type, goes first in a `horizon:menu_extra`
+    /// payload with the window and `pos` (`openMenu` with an extra-data writer).
     pub fn open_container(
         &mut self,
         conn: u32,
         menu_kind: &str,
+        mod_type: Option<&'static crate::containers::ModMenuType>,
         title: Tag,
         pos: (i32, i32, i32),
         slots: Slots,
         items: Vec<Option<ItemStack>>,
         extra: Option<Vec<u8>>,
-    ) {
-        self.open_menu_window(conn, menu_kind, title, Some(pos), slots, items, extra);
+    ) -> Option<i32> {
+        self.open_menu_window(
+            conn,
+            menu_kind,
+            mod_type,
+            title,
+            Some(pos),
+            slots,
+            items,
+            extra,
+        )
+    }
+
+    /// Record the backing block-entity generation of `conn`'s open menu.
+    pub fn set_menu_block_entity_generation(&mut self, conn: u32, generation: Option<u64>) {
+        let _ = self.update_guest(conn, |g| {
+            if let Some(m) = g.menu.as_mut() {
+                m.block_entity_generation = generation;
+            }
+        });
     }
 
     /// Open menu type `menu_kind` for a guest, of a block at `pos` or of none:
-    /// its window id, None for an unknown type or guest. A [`Slots::Native`]
-    /// menu's items are the guest's `native_menu`, as `open_native_menu` keeps.
-    #[allow(clippy::too_many_arguments)]
+    /// its window id, None for an unknown type or guest. `mod_type` is the
+    /// caller's explicit choice (see [`Hub::open_container`]): the menu's
+    /// `asks_still_valid` answer and its data-slot count key off it alone.
+    /// A [`Slots::Native`] menu's items are the guest's `native_menu`, as
+    /// `open_native_menu` keeps.
     pub fn open_menu_window(
         &mut self,
         conn: u32,
         menu_kind: &str,
+        mod_type: Option<&'static crate::containers::ModMenuType>,
         title: Tag,
         pos: Option<(i32, i32, i32)>,
         slots: Slots,
@@ -418,7 +614,6 @@ impl Hub {
                 menu: kind,
                 title,
             }));
-            let mod_type = crate::containers::mod_menu_type(menu_kind);
             g.menu = Some(Menu {
                 window,
                 kind,
@@ -435,6 +630,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: super::menu::asks_still_valid(mod_type, menu_kind),
+                block_entity_generation: None,
             });
             window
         });
@@ -461,17 +657,36 @@ impl Hub {
         conn: u32,
         rows: u8,
         title: Tag,
-        mut items: Vec<Option<ItemStack>>,
+        items: Vec<Option<ItemStack>>,
     ) -> Option<i32> {
         let rows = rows.clamp(1, 6);
+        self.open_native_menu_of(
+            conn,
+            &format!("minecraft:generic_9x{rows}"),
+            usize::from(rows) * 9,
+            title,
+            items,
+        )
+    }
+
+    /// [`Self::open_native_menu`] for any vanilla container menu type of `size` container slots
+    /// (`minecraft:hopper` 5, `minecraft:generic_3x3` 9): `items` are padded to `size`. None for
+    /// an unknown type or guest.
+    pub fn open_native_menu_of(
+        &mut self,
+        conn: u32,
+        menu_kind: &str,
+        size: usize,
+        title: Tag,
+        mut items: Vec<Option<ItemStack>>,
+    ) -> Option<i32> {
         let kind = self
             .sync
             .builtin
             .get("minecraft:menu")
-            .and_then(|m| m.id(&format!("minecraft:generic_9x{rows}")))?;
+            .and_then(|m| m.id(menu_kind))?;
         let i = self.guests.iter().position(|g| g.conn == conn)?;
         self.close_container_at(i);
-        let size = usize::from(rows) * 9;
         items.resize(size, None);
         let window = self.guests.update(i, |g| {
             g.native_menu = items.clone();
@@ -484,7 +699,7 @@ impl Hub {
             g.menu = Some(Menu {
                 window,
                 kind,
-                registry_id: format!("minecraft:generic_9x{rows}").into_boxed_str(),
+                registry_id: menu_kind.into(),
                 pos: None,
                 slots: Slots::Native,
                 size,
@@ -497,6 +712,7 @@ impl Hub {
                 craft: None,
                 links: Vec::new(),
                 asks_still_valid: false,
+                block_entity_generation: None,
             });
             window
         });
@@ -575,13 +791,23 @@ impl Hub {
         }))
     }
 
-    fn send_menu_content(&mut self, i: usize, mut items: Vec<Option<ItemStack>>) {
+    pub(super) fn send_menu_content(&mut self, i: usize, mut items: Vec<Option<ItemStack>>) {
         for j in 0..36 {
             items.push(self.guests[i].inventory[player_slot(j)].clone());
         }
+        let equipment = self.guests[i]
+            .menu
+            .as_ref()
+            .is_some_and(Menu::has_equipment);
+        if equipment {
+            for j in 0..4 {
+                items.push(self.guests[i].armor[j].clone());
+            }
+            items.push(self.guests[i].offhand.clone());
+        }
         let net: Vec<_> = items.iter().map(|s| self.stack(s)).collect();
         let carried = self.guests[i].carried.clone();
-        let carried = self.stack(&carried);
+        let carried_net = self.stack(&carried);
         self.guests.update(i, |g| {
             let Some(menu) = g.menu.as_mut() else {
                 return;
@@ -591,19 +817,25 @@ impl Hub {
                 container: menu.window,
                 state: menu.state,
                 items: net,
-                carried,
+                carried: carried_net,
             });
             menu.sent = items;
+            // `broadcastFullState` also tells the carried stack.
+            g.sent_carried = Some(carried);
             g.send(&packet);
             g.inventory_told();
+            if equipment {
+                g.equipment_told();
+            }
         });
     }
 
     /// `AbstractContainerMenu.sendAllDataToRemote` for the guest's open
     /// block container `window`: every slot and the carried stack again.
-    pub fn resend_menu(&mut self, conn: u32, window: i32, world: &World) {
+    /// True when the menu was read and sent.
+    pub fn resend_menu(&mut self, conn: u32, window: i32, world: &World) -> bool {
         let Some(i) = self.guests.iter().position(|g| g.conn == conn) else {
-            return;
+            return false;
         };
         let g = &self.guests[i];
         let Some(items) = g
@@ -612,9 +844,10 @@ impl Hub {
             .filter(|m| window != 0 && m.window == window)
             .and_then(|m| m.slots.read(world, g))
         else {
-            return;
+            return false;
         };
         self.send_menu_content(i, items);
+        true
     }
 
     fn close_container_at(&mut self, i: usize) {
@@ -676,22 +909,60 @@ impl Hub {
         }
     }
 
+    /// `RemoteSlot.matches`: the client's hash of a stack, components included, is the hash of
+    /// the server's. A component that has no hash here can't be compared, so a stack holding one
+    /// never matches.
+    pub fn claim_matches(&mut self, claimed: &Option<Hashed>, mine: &Option<ItemStack>) -> bool {
+        let (claimed, mine) = match (claimed, self.stack(mine)) {
+            (None, None) => return true,
+            (Some(claimed), Some(mine)) => (claimed, mine),
+            _ => return false,
+        };
+        let names = SyncedNames {
+            builtin: &self.sync.builtin,
+            dynamic: &self.sync.dynamic,
+        };
+        let mut hashed = Hashed::create(&mine, &names);
+        let components = mine
+            .wire
+            .0
+            .as_deref()
+            .and_then(|patch| WirePatch::decode(patch).ok())
+            .map_or(mine.added.len(), |(added, _)| added.len());
+        if hashed.added.len() != components {
+            return false;
+        }
+        // HashedPatchMap holds a map and a set: their order says nothing.
+        let mut claimed = claimed.clone();
+        for stack in [&mut claimed, &mut hashed] {
+            stack.added.sort_unstable();
+            stack.removed.sort_unstable();
+        }
+        claimed == hashed
+    }
+
     /// The slot's stack as the menu holds it: borrowed where its storage can
     /// lend it, so a tick's comparison copies nothing.
     fn view_slot_ref<'a>(&'a self, i: usize, world: &'a World, slot: usize) -> SlotRef<'a> {
         let g = &self.guests[i];
         match &g.menu {
             Some(m) if slot < m.size => m.slots.get_ref(world, g, slot),
-            Some(m) => SlotRef::Borrowed(
+            Some(m) if slot < m.size + 36 => SlotRef::Borrowed(
                 g.inventory
                     .get(player_slot(slot - m.size))
                     .and_then(|s| s.as_ref()),
             ),
+            Some(m) if m.has_equipment() => match slot - (m.size + 36) {
+                k @ 0..=3 => SlotRef::Borrowed(g.armor[k].as_ref()),
+                4 => SlotRef::Borrowed(g.offhand.as_ref()),
+                _ => SlotRef::Borrowed(None),
+            },
+            Some(_) => SlotRef::Borrowed(None),
             None => SlotRef::Borrowed(g.menu_slot_ref(slot)),
         }
     }
 
-    fn view_slot(&self, i: usize, world: &World, slot: usize) -> Option<ItemStack> {
+    pub fn view_slot(&self, i: usize, world: &World, slot: usize) -> Option<ItemStack> {
         self.view_slot_ref(i, world, slot).into_stack()
     }
 
@@ -724,22 +995,22 @@ impl Hub {
     ) -> Option<PreparedClick> {
         let i = self.guests.iter().position(|g| g.conn == conn)?;
         let in_menu = p.container != 0;
-        let window_ok = !in_menu
-            || self.guests[i]
-                .menu
-                .as_ref()
-                .is_some_and(|m| m.window == p.container);
+        // handleContainerClick acts only on the player's current menu: the open
+        // container's window, or the inventory (window 0) while none is open. A
+        // click on the inventory behind an open chest changes nothing. The hub sees
+        // only `Guest::menu`; the windows the game runs (a table, a station, a
+        // lectern, a trade, a mount) are refused before a click gets here, by the
+        // game's `open_windows` list.
+        let window_ok = match self.guests[i].menu.as_ref() {
+            Some(m) => m.window == p.container,
+            None => !in_menu,
+        };
         if !window_ok {
             return None;
         }
-        if self.guests[i].spectator() {
-            // A spectator's click changes nothing, and sendAllDataToRemote
-            // takes back what its client predicted.
-            self.resend_menu(conn, p.container, world);
-            return None;
-        }
-        // A native mod's menu: the click is the mod's to answer, and the
-        // whole menu and the cursor go back as they were.
+        // A native mod's menu: the click is the mod's to answer (a spectator's too: the menu
+        // is the mod's own UI, not a container), and the whole menu and the cursor go back as
+        // they were.
         if in_menu && self.guests[i].menu.as_ref().map(|m| m.slots) == Some(Slots::Native) {
             self.native_menu_events.push(NativeMenuEvent::Click {
                 uuid: self.guests[i].uuid,
@@ -748,6 +1019,12 @@ impl Hub {
                 button: i32::from(p.button),
                 mode: p.input,
             });
+            self.resend_menu(conn, p.container, world);
+            return None;
+        }
+        if self.guests[i].spectator() {
+            // A spectator's click changes nothing, and sendAllDataToRemote
+            // takes back what its client predicted.
             self.resend_menu(conn, p.container, world);
             return None;
         }
@@ -760,7 +1037,7 @@ impl Hub {
         // AbstractContainerMenu.isValidSlotIndex: -999 or below the menu's slot
         // count. A slot past the menu would reach the inventory beyond its 36 slots.
         let slots = match self.guests[i].menu.as_ref().filter(|_| in_menu) {
-            Some(m) => m.size + 36,
+            Some(m) => m.slot_count(),
             None => 46,
         };
         if i32::from(p.slot) >= slots as i32 && p.slot != -999 {
@@ -842,6 +1119,126 @@ impl Hub {
         })
     }
 
+    /// Observe the same slots the click mutates, in their persistent locations.
+    pub fn run_click_observed(
+        &mut self,
+        prepared: &mut PreparedClick,
+        p: &play::ContainerClick,
+        rules: &dyn Rules,
+        world: &World,
+        vehicle_uuid: impl Fn(u32) -> Option<u128>,
+    ) -> ((Vec<ItemStack>, Vec<usize>), Option<ObservedClick>) {
+        let Some(shared) = self.provenance.clone() else {
+            return (self.run_click(prepared, p, rules), None);
+        };
+        let observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if p.input == menu::input::QUICK_CRAFT && p.button & 3 != 2 {
+            return (self.run_click(prepared, p, rules), None);
+        }
+        let guest = &self.guests[prepared.i];
+        let player = guest.uuid;
+        let dim = provenance::dimension_id(&guest.dimension);
+        let actor = provenance::player_actor(guest);
+        let closed = guest
+            .menu
+            .as_ref()
+            .is_none_or(|menu| menu.craft_result().is_none());
+        let is_ender = prepared.source == Some(Slots::Ender);
+        let locations: Vec<_> = prepared.items.as_ref().map_or_else(Vec::new, |items| {
+            items
+                .iter()
+                .enumerate()
+                .map(|(slot, _)| {
+                    let source = prepared.source?;
+                    match source.provenance_backing(world, guest, slot)? {
+                        SlotBacking::Block((_, menu::VEHICLE_KEY_Y, id), slot) => {
+                            vehicle_uuid(id as u32).map(|uuid| Location::Entity {
+                                uuid,
+                                slot: slot as u16,
+                            })
+                        }
+                        SlotBacking::Block((x, y, z), slot) => Some(Location::Block {
+                            dim,
+                            pos: [x, y, z],
+                            slot: slot as u16,
+                        }),
+                        SlotBacking::Ender(slot) => Some(Location::EnderChest {
+                            player,
+                            slot: slot as u16,
+                        }),
+                        SlotBacking::Native(_) => None,
+                    }
+                })
+                .collect()
+        });
+        let max = |stack: &ItemStack| rules.max_stack_of(stack);
+        let visit = |view: &mut provenance::View<'_>,
+                     guest: &mut super::guest::Guest,
+                     prepared: &mut PreparedClick| {
+            view.player(guest, !is_ender, true);
+            if let Some(items) = &mut prepared.items {
+                for (at, stack) in locations.iter().zip(items) {
+                    if let Some(at) = at {
+                        view.slot(*at, stack);
+                    }
+                }
+            }
+        };
+        let mut before = observer.snapshot(&max);
+        self.guests
+            .update(prepared.i, |g| visit(&mut before, g, prepared));
+        let before = before.finish();
+
+        let mut outcome = self.run_click(prepared, p, rules);
+        if outcome.0.is_empty() && outcome.1.is_empty() {
+            let mut unchanged = observer.snapshot(&max);
+            self.guests
+                .update(prepared.i, |g| visit(&mut unchanged, g, prepared));
+            if provenance::same_view(&before, &unchanged.finish()) {
+                return (outcome, None);
+            }
+        }
+        drop(observer);
+        // The same shared host as `observer` above (the server's, also a region's): hygiene mints
+        // and rekeys here, under its lock, and the view borrows it until `finish` below.
+        let mut observer = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut after = observer.hygiene_and_collect(&max);
+        self.guests
+            .update(prepared.i, |g| visit(&mut after, g, prepared));
+        let reidentified_chunks = if after.changed_ids() {
+            locations
+                .iter()
+                .filter_map(|loc| match loc {
+                    Some(Location::Block { pos: [x, _, z], .. }) => Some((x >> 4, z >> 4)),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut thrown = Vec::with_capacity(outcome.0.len());
+        for stack in &mut outcome.0 {
+            let start = after.len();
+            after.stack(Location::Entity { uuid: 0, slot: 0 }, stack);
+            thrown.push(start..after.len());
+        }
+        (
+            outcome,
+            Some(ObservedClick {
+                actor,
+                before,
+                after: after.finish(),
+                thrown,
+                closed,
+                reidentified_chunks,
+            }),
+        )
+    }
+
     /// The last step: the container's slots back into the world, the unfinished drag back on the
     /// menu, and the client told what it got wrong. Returns the stacks the click threw out.
     pub fn finish_click(
@@ -894,21 +1291,29 @@ impl Hub {
     /// lives on the server's stack until the click that takes from it.
     pub fn select_bundle_item(&mut self, conn: u32, slot: usize, index: i32, world: &mut World) {
         let _ = self.update_guest(conn, |g| {
-            let open = g.menu.as_ref().map(|m| (m.size, m.slots));
+            let open = g
+                .menu
+                .as_ref()
+                .map(|m| (m.size, m.slots, m.has_equipment()));
             let mut items = match open {
-                Some((size, source)) if slot < size => source.read(world, g),
+                Some((size, source, _)) if slot < size => source.read(world, g),
                 _ => None,
             };
             let stack = match open {
-                Some((size, _)) if slot < size => items
+                Some((size, _, _)) if slot < size => items
                     .as_mut()
                     .and_then(|items| items.get_mut(slot))
                     .and_then(Option::as_mut),
                 // setSelectedBundleItemIndex: a slot of the menu only.
-                Some((size, _)) if slot - size < 36 => g
+                Some((size, _, _)) if slot - size < 36 => g
                     .inventory
                     .get_mut(player_slot(slot - size))
                     .and_then(Option::as_mut),
+                Some((size, _, true)) => match slot - (size + 36) {
+                    k @ 0..=3 => g.armor[k].as_mut(),
+                    4 => g.offhand.as_mut(),
+                    _ => None,
+                },
                 Some(_) => None,
                 None => match slot {
                     9..=35 => g.inventory.get_mut(slot).and_then(Option::as_mut),
@@ -920,7 +1325,7 @@ impl Hub {
             if let Some(stack) = stack {
                 crate::bundle::toggle_selected(stack, index);
             }
-            if let (Some((_, source)), Some(items)) = (open, items) {
+            if let (Some((_, source, _)), Some(items)) = (open, items) {
                 source.write(world, g, items);
             }
         });
@@ -1001,7 +1406,7 @@ impl Hub {
             .map(|(s, h)| (*s as usize, h.clone()))
             .collect();
         let total = if in_menu {
-            self.guests[i].menu.as_ref().map_or(0, |m| m.size) + 36
+            self.guests[i].menu.as_ref().map_or(0, Menu::slot_count)
         } else {
             46
         };
@@ -1016,7 +1421,7 @@ impl Hub {
                 resend.push(slot);
             }
         }
-        for slot in resend {
+        for &slot in &resend {
             let mine = self.view_slot(i, world, slot);
             let net = self.stack(&mine);
             self.guests.update(i, |g| {
@@ -1042,22 +1447,54 @@ impl Hub {
             let net = self.stack(&carried);
             self.guests[i].send(&C::SetCursorItem(play::SetCursorItem { item: net }));
         }
-        // What the client now believes equals the server's state.
+        // The client now believes this carried stack (told, or already
+        // agreed): it is the last sent one.
+        self.guests
+            .update(i, |g| g.sent_carried = Some(carried.clone()));
+        // What the client now believes of the slots this click settled equals the
+        // server's state (`handleContainerClick`'s `setRemoteSlotUnsafe` for the
+        // claimed slots). A slot changed beside the click, such as a block's
+        // `setChanged` writing another of its slots, keeps its last record, so the
+        // next sync sends it.
         let items: Vec<_> = (0..total).map(|s| self.view_slot(i, world, s)).collect();
+        let settled: Vec<usize> = claimed
+            .keys()
+            .copied()
+            .chain(changed.iter().copied())
+            .chain(resend.iter().copied())
+            .filter(|&s| s < total)
+            .collect();
+        let record = |sent: &mut Vec<Option<ItemStack>>, slot: usize| {
+            if let Some(kept) = sent.get_mut(slot) {
+                *kept = items[slot].clone();
+            }
+        };
         self.guests.update(i, |g| {
             if in_menu {
                 // Nor is the inventory menu's sync to send what this click settled:
                 // ServerPlayer.tick broadcasts only the open menu.
                 let own = open.map_or(0, |(size, _)| size);
-                let settled = claimed.keys().copied().chain(changed.iter().copied());
-                for slot in settled.filter(|&s| s >= own && s < own + 36) {
-                    g.menu_sent[slot - own + 9] = items[slot].clone();
+                let equipment = g.menu.as_ref().is_some_and(Menu::has_equipment);
+                for &slot in &settled {
+                    if slot >= own && slot < own + 36 {
+                        g.menu_sent[slot - own + 9] = items[slot].clone();
+                    } else if equipment && slot >= own + 36 {
+                        match slot - (own + 36) {
+                            k @ 0..=3 => g.menu_sent[5 + k] = items[slot].clone(),
+                            4 => g.menu_sent[45] = items[slot].clone(),
+                            _ => {}
+                        }
+                    }
                 }
                 if let Some(m) = g.menu.as_mut() {
-                    m.sent = items;
+                    for &slot in &settled {
+                        record(&mut m.sent, slot);
+                    }
                 }
             } else {
-                g.menu_sent = items;
+                for &slot in &settled {
+                    record(&mut g.menu_sent, slot);
+                }
             }
         });
     }
@@ -1138,12 +1575,12 @@ impl Hub {
             else {
                 continue;
             };
-            let (size, window, slots) = (menu.size, menu.window, menu.slots);
+            let (total, window, slots) = (menu.slot_count(), menu.window, menu.slots);
             if !slots.valid(world) {
                 self.close_container_at(i);
                 continue;
             }
-            for slot in 0..size + 36 {
+            for slot in 0..total {
                 let now = self.view_slot_ref(i, world, slot);
                 let sent = self.guests[i].menu.as_ref().and_then(|m| m.sent.get(slot));
                 if now.matches_sent(sent) {
@@ -1168,7 +1605,10 @@ impl Hub {
                     }
                 });
             }
-            // Then the data slots, as broadcastChanges does.
+            // Then the carried stack (`synchronizeCarriedToRemote` runs
+            // before the data slots in broadcastChanges), then the data
+            // slots.
+            self.sync_carried(i);
             self.sync_container_data(i, world);
         }
     }

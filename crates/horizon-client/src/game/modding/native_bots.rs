@@ -12,6 +12,7 @@ use horizon_world::block_collision_scan::{
     BlockCollisionScan, BlockCollisionWorld, CollisionBlock,
 };
 use horizon_world::collision_context::CollisionContext;
+use mod_api::__private::game::Fields;
 use mod_api::{PlayerInput, SimulatedMove};
 use std::io;
 use std::ops::ControlFlow;
@@ -57,17 +58,43 @@ fn corners(b: Aabb) -> [f64; 6] {
     [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
 }
 
+/// What a body's tick reached, as the mod API answers it.
+fn simulated_move(body: &PlayerMotion) -> SimulatedMove {
+    let (p, v) = (body.position, body.velocity);
+    let mut result = SimulatedMove::default();
+    result.position = [p.x, p.y, p.z];
+    result.velocity = [v.x, v.y, v.z];
+    result.on_ground = body.ground.on_ground;
+    result.horizontal_collision = body.collision.horizontal;
+    result.sprinting = body.sprinting;
+    result
+}
+
+/// The flags `ServerboundPlayerInputPacket` would carry for `input` (forward 1, backward 2,
+/// left 4, right 8, jump 16, shift 32, sprint 64), as the guest keeps the last ones.
+fn input_flags(input: &PlayerInput) -> u8 {
+    ((input.forward > 0.0) as u8)
+        | (((input.forward < 0.0) as u8) << 1)
+        | (((input.strafe > 0.0) as u8) << 2)
+        | (((input.strafe < 0.0) as u8) << 3)
+        | ((input.jump as u8) << 4)
+        | ((input.sneak as u8) << 5)
+        | ((input.sprint as u8) << 6)
+}
+
 // Native mods use these; nothing in Horizon does.
 impl Game<'_> {
-    /// One tick of the server player `uuid`'s own movement from `input`, as their client would
-    /// play it (`LocalPlayer.aiStep` and `Player.travel`): walking and strafing (`forward` and
+    /// One tick of the server player's own movement from `input`, as their client would play
+    /// it (`LocalPlayer.aiStep` and `Player.travel`): walking and strafing (`forward` and
     /// `strafe`, -1..1), jumping, sneaking (slower, and held at edges), sprinting (with a
     /// forward input only), looking `yaw` and `pitch`; gravity, friction, block speed factors,
     /// stepping up, swimming and climbing as the server's movement prediction replays a client
-    /// tick. It starts from where the player is now, with `input.velocity` when given (the
-    /// velocity the last call returned: the server doesn't keep a bot's own), else the server's
-    /// copy. Nothing is changed: the player stays where they are until the mod moves them (a
-    /// move packet from its bot, `native_teleport_player`), and the level is only read.
+    /// tick. A fake player is simulated too, from its own body. It starts from where the
+    /// player is now, with `input.velocity` when given (the velocity the last call returned:
+    /// the server doesn't keep a bot's own), else the server's copy. Nothing is changed: the
+    /// player stays where they are until the mod moves them (a move packet from its bot,
+    /// `native_teleport_player`, or `player_apply_move` for a fake), and the level is only
+    /// read.
     ///
     /// None off a server, for a player not here (another level than the one in place, a
     /// guest out of reach inside another player's hook, where the hub is taken out), dead, a
@@ -78,6 +105,17 @@ impl Game<'_> {
         player: mod_api::PlayerRef,
         input: PlayerInput,
     ) -> Option<SimulatedMove> {
+        let body = self.native_bot_tick(player, input)?;
+        Some(simulated_move(&body))
+    }
+
+    /// One tick of `input` on `player`'s body, from where it stands, as the client's own
+    /// movement code plays it. Nothing is written: the body comes back for the caller.
+    fn native_bot_tick(
+        &mut self,
+        player: mod_api::PlayerRef,
+        input: PlayerInput,
+    ) -> Option<PlayerMotion> {
         if !self.native_authoritative() || !(input.yaw.is_finite() && input.pitch.is_finite()) {
             return None;
         }
@@ -88,15 +126,14 @@ impl Game<'_> {
             return None;
         }
         let keys = input_keys(&input)?;
-        self.player_name(player)?;
-        let mut body = self.native_bot_body(player.uuid())?;
+        let mut body = self.native_bot_body(player)?;
         body.yaw = input.yaw;
         body.pitch = input.pitch.clamp(-90.0, 90.0);
         if let Some([x, y, z]) = input.velocity {
             body.velocity = Vec3::new(x, y, z);
         }
         // Game.sync_player_body's part that depends on the blocks, as the replay does.
-        body.nudge = crate::game::closest_space_nudge(&body, &self.world, self.res.facts());
+        body.nudge = crate::game::closest_space_nudge(&body, &self.world, self.mob_suffocation());
         MotionWorld {
             entities: &[],
             player: &mut body,
@@ -112,20 +149,65 @@ impl Game<'_> {
         }
         .replayed_tick(keys, sprints(&input))
         .ok()?;
-        let (p, v) = (body.position, body.velocity);
-        let mut result = SimulatedMove::default();
-        result.position = [p.x, p.y, p.z];
-        result.velocity = [v.x, v.y, v.z];
-        result.on_ground = body.ground.on_ground;
-        result.horizontal_collision = body.collision.horizontal;
-        result.sprinting = body.sprinting;
+        Some(body)
+    }
+
+    /// Runs one tick of `input` on the fake `player` and keeps it: the body, position, look,
+    /// ground, sprint and input flags are the ones a client's move would leave. A real
+    /// player's client owns its movement, so only a fake takes it, and not inside a turn,
+    /// where its state is swapped out.
+    pub(super) fn player_apply_move(
+        &mut self,
+        player: mod_api::PlayerRef,
+        input: PlayerInput,
+    ) -> Option<SimulatedMove> {
+        if !self.lan_guest_swaps.is_empty() {
+            return None;
+        }
+        let index = self.fake_guest_index(player)?;
+        let body = self.native_bot_tick(player, input)?;
+        let result = simulated_move(&body);
+        // The tick's own state, as the guest record keeps it for the next call and for the
+        // server's tick: a shift input, a double jump's flight, and a glide that started or
+        // ended. Events are for a connection's turn, which a fake never takes, so they are
+        // cleared before the body is kept.
+        let (sneaking, flying, fall_flying) = (body.shift_key_down, body.flying, body.fall_flying);
+        let mut body = body;
+        body.events.clear();
+        let host = self.lan.as_mut()?;
+        host.hub.guests.update(index, |g| {
+            g.previous_position = g.position;
+            g.position = result.position;
+            g.yaw = body.yaw;
+            g.pitch = body.pitch;
+            g.head_yaw = body.yaw;
+            g.on_ground = result.on_ground;
+            g.sprinting = result.sprinting;
+            g.sneaking = sneaking;
+            g.abilities.flying = flying;
+            g.fall_flying = fall_flying;
+            g.input = input_flags(&input);
+            g.motion = Some(Box::new(body));
+        });
         Some(result)
     }
 
-    /// A copy of the body of server player `uuid` in the level in place, as it stands now: the
+    /// The fake `player` in the level in place, as its connectionless guest record.
+    fn fake_guest_index(&self, player: mod_api::PlayerRef) -> Option<usize> {
+        let host = self.lan.as_ref()?;
+        host.hub.guests.iter().position(|g| {
+            g.is_fake()
+                && g.uuid == player.fields().uuid
+                && g.entity_id as u32 == player.fields().entity.id()
+                && g.dimension == self.dim.id()
+        })
+    }
+
+    /// A copy of the body of server player `player` in the level in place, as it stands now: the
     /// acting player's swapped in, or a guest's as `lan_actions` swaps it in.
-    fn native_bot_body(&self, uuid: u128) -> Option<PlayerMotion> {
-        if self.lan_acting_uuid == Some(uuid) {
+    fn native_bot_body(&self, player: mod_api::PlayerRef) -> Option<PlayerMotion> {
+        (self.native_lifecycle.epoch()? == player.entity().epoch()).then_some(())?;
+        if self.native_acting_player() == Some(player) {
             self.lan_acting?;
             let p = self.player.as_ref()?;
             return (p.health.health() > 0.0 && !p.spectator && self.riding.is_none())
@@ -134,14 +216,18 @@ impl Game<'_> {
         if self.lan_acting.is_some() {
             return None;
         }
-        let g = self.lan.as_ref()?.hub.guests.iter().find(|g| {
-            g.placed
-                && !g.dead
-                && g.uuid == uuid
-                && g.dimension == self.dim.id()
-                && g.vehicle.is_none()
-                && !g.spectator()
-        })?;
+        let guests = &self.lan.as_ref()?.hub.guests;
+        let g = guests.get(guests.identity_index(player.uuid(), player.entity().id())?)?;
+        // A fake has no connection, but the server still holds its body: a bot drives it.
+        if !(g.participates_online() || g.is_fake())
+            || !g.placed
+            || g.dead
+            || g.dimension != self.dim.id()
+            || g.vehicle.is_some()
+            || g.spectator()
+        {
+            return None;
+        }
         let mut body = g.motion.as_deref()?.clone();
         body.position = Vec3::new(g.position[0], g.position[1], g.position[2]);
         body.ground.on_ground = g.on_ground;
@@ -152,6 +238,15 @@ impl Game<'_> {
         body.flying = g.abilities.flying;
         body.flying_speed = g.abilities.flying_speed;
         body.fall_flying = g.fall_flying;
+        let mainhand = g.inventory.get(g.selected).and_then(Option::as_ref);
+        body.glider = super::glide_wear::gliding_slots(
+            self.res.items(),
+            &g.armor,
+            mainhand,
+            g.offhand.as_ref(),
+        )
+        .next()
+        .is_some();
         Some(body)
     }
 
@@ -330,6 +425,16 @@ mod tests {
     }
 
     #[test]
+    fn input_flags_are_the_packet_bits() {
+        let mut i = input(1.0, -1.0);
+        i.jump = true;
+        i.sneak = true;
+        i.sprint = true;
+        assert_eq!(input_flags(&i), 1 | 8 | 16 | 32 | 64);
+        assert_eq!(input_flags(&input(-1.0, 1.0)), 2 | 4);
+    }
+
+    #[test]
     fn sprint_needs_forward() {
         let mut i = input(0.0, 1.0);
         i.sprint = true;
@@ -340,6 +445,232 @@ mod tests {
         assert!(sprints(&i));
         i.sprint = false;
         assert!(!sprints(&i));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_simulation_uses_exact_identity_and_preserves_eligibility() {
+        use super::super::native_guest_turn_tests::with_guests;
+        use horizon_client::{
+            chunk::Chunk,
+            lan::guest::{CREATIVE, Guest, SPECTATOR},
+            motion::PlayerMotion,
+        };
+        use horizon_core::geometry::Vec3;
+        use std::sync::Arc;
+
+        fn edit_guest(game: &mut Game<'_>, conn: u32, edit: impl FnOnce(&mut Guest)) {
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(conn, edit)
+                .unwrap();
+        }
+
+        with_guests(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let player = game.player(12).unwrap();
+            let other = game.player(13).unwrap();
+            let mut motion = PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 5.0)).unwrap();
+            motion.ground.on_ground = true;
+            edit_guest(game, 12, |guest| {
+                guest.motion = Some(Box::new(motion));
+                guest.on_ground = true;
+            });
+            let other_position = Vec3::new(11.0, 64.0, 13.0);
+            let mut other_motion = PlayerMotion::new(game.motion, other_position).unwrap();
+            other_motion.ground.on_ground = true;
+            edit_guest(game, 13, |guest| {
+                guest.position = other_position.components();
+                guest.motion = Some(Box::new(other_motion));
+                guest.on_ground = true;
+            });
+
+            let before = {
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                let motion = guest.motion.as_deref().unwrap();
+                (
+                    guest.position,
+                    guest.on_ground,
+                    guest.yaw,
+                    guest.pitch,
+                    guest.sprinting,
+                    motion.position,
+                    motion.velocity,
+                )
+            };
+            let result = game.player_simulate_move(player, input(0.0, 0.0)).unwrap();
+            assert_eq!(result.position[0], 3.0);
+            assert_eq!(result.position[2], 5.0);
+            assert!(
+                result
+                    .position
+                    .iter()
+                    .chain(result.velocity.iter())
+                    .all(|value| value.is_finite())
+            );
+            let after = {
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                let motion = guest.motion.as_deref().unwrap();
+                (
+                    guest.position,
+                    guest.on_ground,
+                    guest.yaw,
+                    guest.pitch,
+                    guest.sprinting,
+                    motion.position,
+                    motion.velocity,
+                )
+            };
+            assert_eq!(after, before, "simulation must not change the guest");
+
+            let stale = mod_api::__private::game::player_ref(
+                mod_api::EntityRef::new(
+                    mod_api::WorldEpoch::new(player.entity().epoch().get() + 1),
+                    player.entity().id(),
+                ),
+                player.uuid(),
+            );
+            let wrong_entity = mod_api::__private::game::player_ref(other.entity(), player.uuid());
+            assert!(game.player_simulate_move(stale, input(0.0, 0.0)).is_none());
+            assert!(
+                game.player_simulate_move(wrong_entity, input(0.0, 0.0))
+                    .is_none()
+            );
+
+            let level = game.level(game.dim.id()).unwrap();
+            game.next_entity = 1000;
+            let fake = game.fake_player(level, 999, "bot_fake").unwrap();
+            let mut turned = input(0.0, 0.0);
+            turned.yaw = 90.0;
+            turned.pitch = 10.0;
+            let predicted = game.player_simulate_move(fake, turned).unwrap();
+            assert!(
+                predicted
+                    .position
+                    .iter()
+                    .chain(predicted.velocity.iter())
+                    .all(|value| value.is_finite())
+            );
+            let applied = game.player_apply_move(fake, turned).unwrap();
+            assert_eq!(applied, predicted, "the applied tick is the predicted one");
+            let after = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 999)
+                .unwrap();
+            assert_eq!(after.position, applied.position);
+            assert_eq!((after.yaw, after.pitch), (90.0, 10.0));
+            assert_eq!(after.on_ground, applied.on_ground);
+            assert_eq!(after.sprinting, applied.sprinting);
+            assert_eq!(
+                after.motion.as_ref().unwrap().velocity,
+                Vec3::new(
+                    applied.velocity[0],
+                    applied.velocity[1],
+                    applied.velocity[2]
+                )
+            );
+            let mut sneaking = input(0.0, 0.0);
+            sneaking.sneak = true;
+            game.player_apply_move(fake, sneaking).unwrap();
+            let after = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 999)
+                .unwrap();
+            assert!(
+                after.sneaking && after.motion.as_ref().unwrap().shift_key_down,
+                "the guest keeps the shift input the tick applied"
+            );
+            assert!(
+                after.motion.as_ref().unwrap().events.is_empty(),
+                "a fake's stored body keeps no events for a turn it never takes"
+            );
+            let conn = after.conn;
+            edit_guest(game, conn, |guest| {
+                guest.game_mode = CREATIVE;
+                guest.abilities.flying = false;
+                guest.sneaking = false;
+            });
+            let mut jump = input(0.0, 0.0);
+            jump.jump = true;
+            game.player_apply_move(fake, jump).unwrap();
+            game.player_apply_move(fake, input(0.0, 0.0)).unwrap();
+            game.player_apply_move(fake, jump).unwrap();
+            let after = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 999)
+                .unwrap();
+            assert!(
+                after.abilities.flying,
+                "a creative double jump toggles the guest's flight"
+            );
+            assert_eq!(
+                after.motion.as_ref().unwrap().flying,
+                after.abilities.flying,
+                "the stored body keeps the flight the toggle set"
+            );
+            assert!(
+                game.player_apply_move(player, turned).is_none(),
+                "a real player's client owns its movement"
+            );
+            assert!(game.player_remove_fake(fake));
+            assert!(game.player_apply_move(fake, turned).is_none());
+            assert!(game.player_simulate_move(fake, turned).is_none());
+
+            edit_guest(game, 12, |guest| guest.placed = false);
+            assert!(game.player_simulate_move(player, input(0.0, 0.0)).is_none());
+            edit_guest(game, 12, |guest| guest.placed = true);
+            edit_guest(game, 12, |guest| guest.dead = true);
+            assert!(game.player_simulate_move(player, input(0.0, 0.0)).is_none());
+            edit_guest(game, 12, |guest| guest.dead = false);
+            edit_guest(game, 12, |guest| {
+                guest.dimension = "minecraft:the_nether".into()
+            });
+            assert!(game.player_simulate_move(player, input(0.0, 0.0)).is_none());
+            let dimension = game.dim.id().to_owned();
+            edit_guest(game, 12, |guest| guest.dimension = dimension.into());
+            edit_guest(game, 12, |guest| guest.vehicle = Some(500));
+            assert!(game.player_simulate_move(player, input(0.0, 0.0)).is_none());
+            edit_guest(game, 12, |guest| guest.vehicle = None);
+            edit_guest(game, 12, |guest| guest.game_mode = SPECTATOR);
+            assert!(game.player_simulate_move(player, input(0.0, 0.0)).is_none());
+            edit_guest(game, 12, |guest| guest.game_mode = 0);
+
+            let (acting, outer) = game
+                .as_guest(12, |game| {
+                    (
+                        game.player_simulate_move(player, input(0.0, 0.0)),
+                        game.player_simulate_move(other, input(0.0, 0.0)),
+                    )
+                })
+                .unwrap();
+            assert!(
+                acting.is_some(),
+                "the acting guest uses its swapped-in body"
+            );
+            assert!(
+                outer.is_none(),
+                "a displaced outer guest remains unavailable"
+            );
+        });
     }
 
     #[test]

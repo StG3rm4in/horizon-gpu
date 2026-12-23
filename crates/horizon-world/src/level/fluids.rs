@@ -52,16 +52,28 @@ struct SpreadContext {
     origin: BlockPos,
     states: [Option<BlockStateId>; SPREAD_CELLS],
     holes: [Option<bool>; SPREAD_CELLS],
+    visited: [u8; SPREAD_CELLS],
+    memoize: bool,
 }
 const SPREAD_REACH: i32 = 5;
 const SPREAD_SIDE: i32 = 2 * SPREAD_REACH + 1;
 const SPREAD_CELLS: usize = (SPREAD_SIDE * SPREAD_SIDE) as usize;
 impl SpreadContext {
-    fn new(origin: BlockPos) -> Self {
+    fn new(origin: BlockPos, memoize: bool) -> Self {
         Self {
             origin,
             states: [None; SPREAD_CELLS],
             holes: [None; SPREAD_CELLS],
+            visited: [u8::MAX; SPREAD_CELLS],
+            memoize,
+        }
+    }
+    fn reset_visited(&mut self, start: BlockPos) {
+        if self.memoize {
+            self.visited.fill(u8::MAX);
+            if let Some(idx) = self.index(start) {
+                self.visited[idx] = 0;
+            }
         }
     }
     fn index(&self, pos: BlockPos) -> Option<usize> {
@@ -594,8 +606,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         from: Direction,
         state: BlockStateId,
         context: &mut SpreadContext,
+        limit: i32,
     ) -> i32 {
-        let mut lowest = 1000;
+        let mut lowest = limit;
+        if pass >= lowest {
+            return lowest;
+        }
         for direction in HORIZONTAL {
             if direction == from {
                 continue;
@@ -607,7 +623,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if self.context_is_hole(kind, context, test_pos) {
                     return pass;
                 }
-                if pass < self.slope_find_distance(kind, test_pos) {
+                if pass + 1 < lowest && pass < self.slope_find_distance(kind, test_pos) {
+                    if context.memoize
+                        && let Some(idx) = context.index(test_pos)
+                    {
+                        let depth = pass as u8;
+                        if context.visited[idx] <= depth {
+                            continue;
+                        }
+                        context.visited[idx] = depth;
+                    }
                     let distance = self.slope_distance(
                         kind,
                         test_pos,
@@ -615,6 +640,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         direction.opposite(),
                         test_state,
                         context,
+                        lowest,
                     );
                     lowest = lowest.min(distance);
                 }
@@ -628,10 +654,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         kind: FluidKind,
         pos: BlockPos,
         state: BlockStateId,
-    ) -> Vec<(Direction, FluidState)> {
+    ) -> ([Option<(Direction, FluidState)>; 4], usize) {
         let mut lowest = 1000;
-        let mut result: Vec<(Direction, FluidState)> = Vec::new();
+        let mut result: [Option<(Direction, FluidState)>; 4] = [None; 4];
+        let mut len = 0usize;
         let mut context: Option<SpreadContext> = None;
+        let memoize = kind.mod_fluid().is_none();
         for direction in HORIZONTAL {
             let test_pos = rel(pos, direction);
             let test_state = self.state(test_pos);
@@ -643,24 +671,37 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             if !self.can_hold_specific_fluid(test_state, new_fluid.kind()) {
                 continue;
             }
-            let context = context.get_or_insert_with(|| SpreadContext::new(pos));
+            let context = context.get_or_insert_with(|| SpreadContext::new(pos, memoize));
             let distance = if self.context_is_hole(kind, context, test_pos) {
                 0
+            } else if lowest == 0 {
+                1
             } else {
-                self.slope_distance(kind, test_pos, 1, direction.opposite(), test_state, context)
+                let limit = (lowest + 1).min(1000);
+                context.reset_visited(test_pos);
+                self.slope_distance(
+                    kind,
+                    test_pos,
+                    1,
+                    direction.opposite(),
+                    test_state,
+                    context,
+                    limit,
+                )
             };
             if distance < lowest {
-                result.clear();
+                len = 0;
             }
             if distance <= lowest {
                 if self.can_be_replaced_with(test_fluid, test_pos, new_fluid.kind(), direction) {
-                    result.push((direction, new_fluid));
+                    result[len] = Some((direction, new_fluid));
+                    len += 1;
                 }
                 lowest = distance;
             }
         }
-        result.sort_by_key(|(direction, _)| *direction as u8);
-        result
+        result[..len].sort_by_key(|entry| entry.unwrap().0 as u8);
+        (result, len)
     }
     fn source_neighbour_count(&self, kind: FluidKind, pos: BlockPos) -> i32 {
         HORIZONTAL
@@ -698,12 +739,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.place_liquid(pos, state, target, false);
         } else {
             if !b.is_air(state) {
-                // Only `LavaFluid.beforeDestroyingBlock` hisses instead of dropping.
+                // `FlowingFluid.spreadTo`: `beforeDestroyingBlock` (lava hisses),
+                // then `Level.destroyBlock(pos, true)` — destroy particles, drops
+                // and the block_destroy game event — before the legacy block.
                 if lava {
                     self.level_event(1501, pos, 0);
-                } else {
-                    self.drop_resources(state, pos);
                 }
+                self.destroy_block(pos, true, 512);
             }
             let legacy = b.legacy_block(target);
             self.set_block_and_update(pos, legacy);
@@ -721,7 +763,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             neighbour = 7;
         }
         if neighbour > 0 {
-            for (direction, new_fluid) in self.spread_targets(kind, pos, state) {
+            let (targets, count) = self.spread_targets(kind, pos, state);
+            for &(direction, new_fluid) in targets[..count].iter().flatten() {
                 let neighbour_pos = rel(pos, direction);
                 let neighbour_state = self.state(neighbour_pos);
                 self.spread_to(kind, neighbour_pos, neighbour_state, direction, new_fluid);
@@ -752,14 +795,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             self.spread_to_sides(kind, pos, fluid, state);
         }
     }
-    /// `FlowingFluid.tick` for the fluid at `pos`.
-    pub(crate) fn fluid_tick(&mut self, pos: BlockPos) {
+    /// `FlowingFluid.tick` for the fluid at `pos`. Returns `true` when the tick was
+    /// suppressed by an off mod and should be deferred.
+    pub(crate) fn fluid_tick(&mut self, pos: BlockPos) -> bool {
         let state = self.state(pos);
-        self.fluid_tick_of(pos, state);
+        self.fluid_tick_of(pos, state)
     }
     /// [`Self::fluid_tick`] for `state`, the block at `pos` now: a due tick has just read it to
     /// check that the tick's fluid is still there, and nothing has been written since.
-    pub(crate) fn fluid_tick_of(&mut self, pos: BlockPos, mut state: BlockStateId) {
+    pub(crate) fn fluid_tick_of(&mut self, pos: BlockPos, mut state: BlockStateId) -> bool {
         // Asked before the fluid tick hook as well as after it, as in `tick_due_block`: the hook
         // is dispatched and may cancel either way.
         let suppressed = self.level.template_suppressed(state);
@@ -769,13 +813,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             FluidKind::Water | FluidKind::FlowingWater => "water",
             FluidKind::Lava | FluidKind::FlowingLava => "lava",
             FluidKind::Mod(_) | FluidKind::ModFlowing(_) => kind.name(),
-            FluidKind::Empty => return,
+            FluidKind::Empty => return false,
         };
-        if !self.level.allow_fluid_tick(pos, name)
-            || suppressed
-            || self.level.template_suppressed(state)
-        {
-            return;
+        if !self.level.allow_fluid_tick(pos, name) {
+            return false;
+        }
+        if suppressed || self.level.template_suppressed(state) {
+            return true;
         }
         if !fluid.is_source() {
             let new_fluid = self.new_liquid(kind, pos, state);
@@ -788,7 +832,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     i32::from(new_fluid.amount()),
                 )
             {
-                return;
+                return false;
             }
             if new_fluid.kind() == FluidKind::Empty {
                 fluid = new_fluid;
@@ -802,6 +846,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
         }
         self.spread(kind, pos, state, fluid);
+        false
     }
     fn spread_delay(
         &mut self,
@@ -1009,9 +1054,123 @@ pub(crate) fn merged_face_occludes(
 }
 
 #[cfg(test)]
+use crate::bench_support;
+#[cfg(test)]
+#[path = "../../examples/support/tag_fixture.rs"]
+mod tag_fixture;
+#[cfg(test)]
+use crate as world;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fluid::{ModFluidType, register_mod_fluid};
+
+    /// Scheduled fluid propagation plus a reproducible sample of lava random
+    /// ticks. The overhang steers ignition probes into the named tag predicate.
+    #[test]
+    #[ignore = "headless lava scene; run with --ignored --nocapture"]
+    fn benchmark_lava_flood() {
+        use crate::level::tests::{Fixture, World};
+        use serde_json::json;
+        use std::time::Instant;
+
+        const TICKS: usize = 240;
+        const RANDOM_TICKS_PER_TICK: usize = 8;
+        let repeats = std::env::var("HORIZON_BENCH_REPEATS")
+            .map_or(7, |value| value.parse().expect("HORIZON_BENCH_REPEATS"));
+        assert!(repeats > 0, "HORIZON_BENCH_REPEATS must be positive");
+        let (registry, behaviours) = tag_fixture::load().unwrap();
+        let f = Fixture {
+            registry,
+            behaviours,
+        };
+        let b = &f.behaviours;
+        let sources = (-4..4)
+            .flat_map(|x| (-4..4).map(move |z| BlockPos::new(x * 16 + 8, 1, z * 16 + 8)))
+            .collect::<Vec<_>>();
+        let mut samples = Vec::with_capacity(repeats);
+        let mut fluid_ticks = Vec::with_capacity(repeats);
+        for _ in 0..repeats {
+            let mut w = World::new(&f);
+            let stone = w.id("stone", &[]);
+            let lava = w.id("lava", &[]);
+            let expected = ["0", "2", "4", "6"].map(|level| w.id("lava", &[("level", level)]));
+            assert!(
+                b.tag("minecraft:blocks_lava_fire_spread")
+                    .unwrap()
+                    .contains(b.block(stone))
+            );
+            for &pos in &sources {
+                for dx in -7..=7 {
+                    for dz in -7..=7 {
+                        w.put(pos.offset(dx, -1, dz), stone);
+                    }
+                }
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        w.put(pos.offset(dx, 1, dz), stone);
+                    }
+                }
+                assert!(w.set(pos, lava));
+                assert_eq!(w.get(pos.offset(1, 0, 0)), b.air());
+            }
+
+            let timer = Instant::now();
+            for tick in 0..TICKS {
+                w.tick();
+                let mut sim = b.sim(&mut w.level, &mut w.ticks);
+                for i in 0..RANDOM_TICKS_PER_TICK {
+                    sim.lava_random_tick(
+                        sources[(tick * RANDOM_TICKS_PER_TICK + i) % sources.len()],
+                    );
+                }
+            }
+            samples.push(TICKS as f64 / timer.elapsed().as_secs_f64());
+
+            for &pos in &sources {
+                for dx in -4_i32..=4 {
+                    for dz in -4_i32..=4 {
+                        let distance = (dx.abs() + dz.abs()) as usize;
+                        assert_eq!(
+                            w.get(pos.offset(dx, 0, dz)),
+                            expected.get(distance).copied().unwrap_or(b.air()),
+                            "source at {pos:?}, offset ({dx}, {dz})",
+                        );
+                    }
+                }
+            }
+            let dispatched = w.level.fluid_asks.get();
+            assert!(dispatched >= (sources.len() * 25) as u32);
+            assert!(fluid_ticks.first().is_none_or(|&first| first == dispatched));
+            fluid_ticks.push(dispatched);
+        }
+        let stats = bench_support::stats(&samples);
+        if std::env::var_os("HORIZON_BENCH_JSON").is_some() {
+            println!(
+                "{}",
+                json!({
+                    "benchmark": "lava_flood",
+                    "unit": "ticks/s",
+                    "ticks_per_repeat": TICKS,
+                    "sources": sources.len(),
+                    "block_tags": tag_fixture::TAG_COUNT,
+                    "lava_random_ticks_per_tick": RANDOM_TICKS_PER_TICK,
+                    "scheduled_fluid_ticks": fluid_ticks,
+                    "stats": stats,
+                })
+            );
+        } else {
+            println!(
+                "Lava flood ({} sources, {} scheduled fluid ticks per repeat): median {:.2} ticks/s, MAD {:.2}, MAD/median {:.2}%",
+                sources.len(),
+                fluid_ticks[0],
+                stats["median"].as_f64().unwrap(),
+                stats["mad"].as_f64().unwrap(),
+                stats["mad_over_median"].as_f64().unwrap() * 100.0,
+            );
+        }
+    }
 
     fn mod_fluid(id: &str, tick_delay: i32) -> FluidKind {
         FluidKind::Mod(

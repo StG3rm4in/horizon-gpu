@@ -24,6 +24,20 @@ use std::{
     },
 };
 
+mod pages;
+pub(crate) use pages::{Baked as PageGlyph, FontPages, PageKind, nearest_repeat};
+#[cfg(test)]
+pub(crate) use pages::{marker_font_atlas, marker_text};
+
+struct PageFonts {
+    textures: FontPages,
+    sets: HashMap<String, pages::PageSet>,
+    missing: Option<pages::PageSet>,
+    native_missing: Option<Rect>,
+    gui_metrics: bool,
+    world_text: bool,
+}
+
 /// `FontDescription.DEFAULT`.
 pub const DEFAULT: &str = "minecraft:default";
 
@@ -394,7 +408,7 @@ struct TrueType {
     shift: (f32, f32),
 }
 enum Provider {
-    Space(HashMap<char, f32>),
+    Space(Filter, HashMap<char, f32>),
     Bitmap(Filter, HashMap<char, BitmapGlyph>),
     /// The filter, cache key while unloaded (cleared once read), and the
     /// shared compact glyph table once read.
@@ -443,6 +457,9 @@ pub struct Font {
     region: (u32, u32),
     metrics_only: bool,
     cache: RefCell<Cache>,
+    /// A metrics font that nothing has measured with yet: its sets are still to be read.
+    unread: std::cell::Cell<bool>,
+    pages: RefCell<Option<Box<PageFonts>>>,
     /// Set anew for each font and each `reset_cache` (see `epoch`).
     generation: std::cell::Cell<u64>,
     /// "Force Unicode Font": the `uniform` filter option.
@@ -825,16 +842,6 @@ fn load_bitmap(
     } else {
         format!("{ns}:{name}")
     };
-    // Checked with the whole file (`font_file_error`): rows of one length, none empty.
-    let rows: Vec<Vec<char>> = p["chars"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.as_str().map(|s| s.chars().collect()))
-        .collect();
-    let Some(width) = rows.first().map(Vec::len).filter(|w| *w > 0) else {
-        return out;
-    };
     let in_atlas = sheets.get(&atlas_name).copied();
     // The sheet: its size, and its pixels when they are not in the atlas.
     let (sw, sh, sheet) = match in_atlas {
@@ -854,8 +861,25 @@ fn load_bitmap(
             }
         },
     };
+    // The grid against the sheet, before any row is copied into chars: a
+    // file naming more cells than the sheet has pixels costs the scan of
+    // its strings, not a char per cell. (Checked with the whole file
+    // (`font_file_error`): rows of one length, none empty.)
+    let row_strs: Vec<&str> = p["chars"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str())
+        .collect();
+    let Some(width) = row_strs
+        .first()
+        .map(|r| r.chars().count())
+        .filter(|w| *w > 0)
+    else {
+        return out;
+    };
     let cell_w = sw / width as u32;
-    let cell_h = sh / rows.len() as u32;
+    let cell_h = sh / row_strs.len() as u32;
     // Checked with the whole file (`font_file_error`).
     let (height, ascent) = bitmap_height_ascent(p).unwrap_or((8, 7));
     let (height, ascent) = (height as f32, ascent as f32);
@@ -864,8 +888,12 @@ fn load_bitmap(
     // character is an empty glyph of advance 1, as vanilla's arithmetic ends
     // there, and still kept from later providers.
     if cell_w == 0 || cell_h == 0 {
-        for ch in rows.iter().flatten().filter(|c| **c != '\0') {
-            out.entry(*ch).or_insert(BitmapGlyph::Atlas(Glyph {
+        for ch in row_strs
+            .iter()
+            .flat_map(|r| r.chars())
+            .filter(|c| *c != '\0')
+        {
+            out.entry(ch).or_insert(BitmapGlyph::Atlas(Glyph {
                 rect: None,
                 left: 0.0,
                 top,
@@ -889,7 +917,8 @@ fn load_bitmap(
         .saturating_mul(4);
     let chunk_cols = (SHEET_CHUNK_RAW_BYTES / cell_bytes.max(1)).clamp(1, SHEET_CHUNK_MAX_CELLS);
     let mut sheet_info: Option<Arc<SheetInfo>> = None;
-    for (r, row) in rows.iter().enumerate() {
+    for (r, text) in row_strs.into_iter().enumerate() {
+        let row: Vec<_> = text.chars().collect();
         // Horizontal cell chunks per row: large cells stay single-cell strips so
         // cold lookups never decompress a whole row, while smaller cells batch up
         // to `SHEET_CHUNK_MAX_CELLS` (<= `SHEET_CHUNK_RAW_BYTES`) for LZ4 ratio.
@@ -945,26 +974,15 @@ fn load_bitmap(
                         let chunk_end_col = (chunk_start_col + chunk_cols).min(row.len());
                         let chunk_x = chunk_start_col as u32 * cell_w;
                         let chunk_stride = (chunk_end_col - chunk_start_col) as u32 * cell_w;
-                        let raw = if chunk_start_col == 0 && chunk_stride == *stride {
-                            let start = (y as usize) * (*stride as usize) * 4;
-                            let end = ((y + cell_h) as usize) * (*stride as usize) * 4;
-                            Cow::Borrowed(rgba.get(start..end).unwrap_or_default())
-                        } else {
-                            let row_bytes = chunk_stride as usize * 4;
-                            let mut buf = Vec::with_capacity(row_bytes * cell_h as usize);
-                            for dy in 0..cell_h {
-                                let src = (((y + dy) as usize) * (*stride as usize)
-                                    + chunk_x as usize)
-                                    * 4;
-                                if let Some(line) = src
-                                    .checked_add(row_bytes)
-                                    .and_then(|end| rgba.get(src..end))
-                                {
-                                    buf.extend_from_slice(line);
-                                }
-                            }
-                            Cow::Owned(buf)
-                        };
+                        let raw = strip_pixels(
+                            rgba,
+                            *stride,
+                            chunk_x,
+                            y,
+                            chunk_stride,
+                            cell_h,
+                            chunk_start_col == 0 && chunk_stride == *stride,
+                        );
                         let active_cells = row[chunk_start_col..chunk_end_col]
                             .iter()
                             .filter(|&&cell_ch| cell_ch != '\0')
@@ -991,6 +1009,64 @@ fn load_bitmap(
         }
     }
     out
+}
+/// Extract a horizontal strip of bitmap-font cells without overflowing offsets or sizing a buffer
+/// larger than `rgba` can back.
+fn strip_pixels(
+    rgba: &[u8],
+    stride: u32,
+    chunk_x: u32,
+    y: u32,
+    chunk_stride: u32,
+    cell_h: u32,
+    full_row: bool,
+) -> Cow<'_, [u8]> {
+    if full_row {
+        let start = (y as usize)
+            .checked_mul(stride as usize)
+            .and_then(|n| n.checked_mul(4));
+        let end = y
+            .checked_add(cell_h)
+            .and_then(|row_end| (row_end as usize).checked_mul(stride as usize))
+            .and_then(|n| n.checked_mul(4));
+        let slice = match (start, end) {
+            (Some(start), Some(end)) => rgba.get(start..end).unwrap_or_default(),
+            _ => &[],
+        };
+        return Cow::Borrowed(slice);
+    }
+    let Some(row_stride) = (stride as usize).checked_mul(4).filter(|&n| n > 0) else {
+        return Cow::Owned(Vec::new());
+    };
+    let Some(row_bytes) = (chunk_stride as usize).checked_mul(4) else {
+        return Cow::Owned(Vec::new());
+    };
+    let total_rows = rgba.len() / row_stride;
+    if chunk_x
+        .checked_add(chunk_stride)
+        .is_none_or(|end| end > stride)
+        || y.checked_add(cell_h)
+            .is_none_or(|end| (end as usize) > total_rows)
+    {
+        return Cow::Owned(Vec::new());
+    }
+    let capacity = row_bytes
+        .checked_mul(cell_h as usize)
+        .map_or(0, |bytes| bytes.min(rgba.len()));
+    let mut buf = Vec::with_capacity(capacity);
+    for dy in 0..cell_h {
+        if let Some(src) = (y as usize)
+            .checked_add(dy as usize)
+            .and_then(|row| row.checked_mul(row_stride))
+            .and_then(|off| off.checked_add((chunk_x as usize).checked_mul(4)?))
+            && let Some(line) = src
+                .checked_add(row_bytes)
+                .and_then(|end| rgba.get(src..end))
+        {
+            buf.extend_from_slice(line);
+        }
+    }
+    Cow::Owned(buf)
 }
 /// `TrueTypeGlyphProviderDefinition.load`: a TrueType file (not CFF) under
 /// `font/`, its Unicode characters but the `skip` ones.
@@ -1126,6 +1202,7 @@ impl TrueType {
         &self,
         id: ab_glyph::GlyphId,
         max: (u32, u32),
+        grayscale: bool,
     ) -> Option<(Glyph, Option<(u32, u32, Vec<u8>)>)> {
         let advance = self.advance(id);
         let empty = Glyph {
@@ -1143,17 +1220,16 @@ impl TrueType {
             TrueTypeOutline::Drawable(outline, w, h) => (outline, w, h),
         };
         let bounds = outline.px_bounds();
-        let mut rgba = vec![0u8; w as usize * h as usize * 4];
+        let components = if grayscale { 1 } else { 4 };
+        let mut rgba = vec![0u8; w as usize * h as usize * components];
         outline.draw(|x, y, coverage| {
-            let v = if coverage < 0.1 {
+            let v = if !grayscale && coverage < 0.1 {
                 0
             } else {
                 (coverage.min(1.0) * 255.0).round() as u8
             };
-            let i = ((y * w + x) * 4) as usize;
-            if let Some(px) = rgba.get_mut(i..i + 4) {
-                px.copy_from_slice(&[v; 4]);
-            }
+            let i = (y * w + x) as usize * components;
+            rgba[i..i + components].fill(v);
         });
         let os = self.oversample;
         // GlyphBitmap: bitmap_left / bitmap_top over the oversampling, and
@@ -1306,8 +1382,36 @@ fn font_ids(source: &ResourceSource) -> Vec<String> {
 }
 
 impl Region {
-    /// Place `w x h` pixels in the region (rows left to right); their atlas
-    /// position, or none when it is full.
+    /// Where `w x h` pixels go next (rows left to right, 1 apart), checked
+    /// before they are made: none when no region could hold them, as no font
+    /// texture holds a glyph larger than itself (`FontTexture.add`), or when
+    /// this one has no room left for them now, which notes it full.
+    fn spot(
+        &mut self,
+        w: u32,
+        h: u32,
+        atlas: (u32, u32),
+        region: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        // Not full: emptying the region would not make room either.
+        if w > atlas.0 || h > region.1 {
+            return None;
+        }
+        let (mut x, mut y) = self.cursor;
+        // The pixel between glyphs, none past the atlas edge: an exact fit is
+        // taken (`DynamicAtlasTree.insert`, from `FontTexture.add`).
+        if x + w > atlas.0 {
+            x = 0;
+            y += self.row + 1;
+        }
+        if y + h > region.1 {
+            self.full = true;
+            return None;
+        }
+        Some((x, y))
+    }
+    /// Place `w x h` pixels in the region at their [`Region::spot`]; their
+    /// atlas position, or none when they don't fit.
     fn place(
         &mut self,
         w: u32,
@@ -1316,15 +1420,9 @@ impl Region {
         atlas: (u32, u32),
         region: (u32, u32),
     ) -> Option<(u32, u32)> {
-        let (mut x, mut y) = self.cursor;
-        if x + w + 1 > atlas.0 {
-            x = 0;
-            y += self.row + 1;
+        let (x, y) = self.spot(w, h, atlas, region)?;
+        if y != self.cursor.1 {
             self.row = 0;
-        }
-        if y + h > region.1 {
-            self.full = true;
-            return None;
         }
         let (ax, ay) = (x, region.0 + y);
         self.pending.push(Patch {
@@ -1360,7 +1458,6 @@ impl Font {
     }
     /// Resolve provider files against the game's resources when an overlay lacks them.
     /// Definitions remain the overlay's so pack filters still hide lower definitions.
-    #[allow(clippy::too_many_arguments)]
     pub fn load_over(
         source: &ResourceSource,
         defaults: &ResourceSource,
@@ -1408,7 +1505,6 @@ impl Font {
         };
         Self::load_with(source, &HashMap::new(), &[], (1, 1), (0, 0), white, true)
     }
-    #[allow(clippy::too_many_arguments)]
     fn load_with(
         source: &ResourceSource,
         sprites: &HashMap<String, Rect>,
@@ -1448,30 +1544,60 @@ impl Font {
                 // `Font.random`: `RandomSource.create()`.
                 random: crate::random_source::create(),
             }),
+            unread: std::cell::Cell::new(metrics_only),
+            pages: RefCell::new(None),
             generation: std::cell::Cell::new(next_generation()),
             uniform: false,
             japanese: false,
         };
-        // FontManager.prepare: every font definition of the resources.
-        let mut ids = font_ids(source);
+        // A server's region games each have a metrics font, and most never measure
+        // any text: theirs is read on first use.
+        if !metrics_only {
+            font.load_sets(pixels);
+        }
+        font
+    }
+    /// `FontManager.prepare`: every font definition of the resources.
+    fn load_sets(&self, pixels: &[u8]) {
+        let mut ids = font_ids(&self.source);
         ids.sort_by_key(|id| id != DEFAULT);
         let sets = ids
             .into_iter()
             .map(|id| {
-                let set = font.load_set(&id, pixels);
+                let set = self.load_set(&id, pixels);
                 (id, set)
             })
             .collect();
-        font.cache.borrow_mut().sets = sets;
-        font
+        self.cache.borrow_mut().sets = sets;
+    }
+    /// The cache with the font's sets in it.
+    fn loaded(&self) -> std::cell::RefMut<'_, Cache> {
+        if self.unread.replace(false) {
+            self.load_sets(&[]);
+        }
+        self.cache.borrow_mut()
     }
     /// `FontManager`: a font's providers with references expanded.
     fn load_set(&self, id: &str, pixels: &[u8]) -> FontSet {
+        FontSet {
+            providers: self.load_providers(id, &self.sheets, pixels),
+            glyphs: Default::default(),
+            non_fishy: Default::default(),
+            by_width: None,
+        }
+    }
+
+    fn load_providers(
+        &self,
+        id: &str,
+        sheets: &HashMap<String, Rect>,
+        pixels: &[u8],
+    ) -> Vec<Provider> {
         let all = providers(&self.source, id);
-        let providers = all
-            .iter()
+        all.iter()
             .filter_map(|p| match p["type"].as_str()? {
                 "space" => Some(Provider::Space(
+                    Filter::of(p),
                     p["advances"]
                         .as_object()
                         .into_iter()
@@ -1489,7 +1615,7 @@ impl Font {
                     load_bitmap(
                         &self.source,
                         p,
-                        &self.sheets,
+                        sheets,
                         pixels,
                         self.atlas,
                         self.metrics_only,
@@ -1506,16 +1632,19 @@ impl Font {
                 )),
                 _ => None,
             })
-            .collect();
-        FontSet {
-            providers,
-            glyphs: Default::default(),
-            non_fishy: Default::default(),
-            by_width: None,
-        }
+            .collect()
     }
     /// Forget rasterized glyphs (after changing font options).
     pub fn reset_cache(&self) {
+        self.reset_native_cache();
+        if let Some(pages) = self.pages.borrow_mut().as_mut() {
+            pages.sets.clear();
+            pages.missing = None;
+            pages.textures.reset();
+        }
+    }
+
+    fn reset_native_cache(&self) {
         let mut cache = self.cache.borrow_mut();
         for (_, set) in &mut cache.sets {
             set.glyphs.clear();
@@ -1525,6 +1654,9 @@ impl Font {
         cache.region.cursor = (0, 0);
         cache.region.row = 0;
         cache.region.full = false;
+        if let Some(pages) = self.pages.borrow_mut().as_mut() {
+            pages.native_missing = None;
+        }
         cache.strips.clear();
         self.generation.set(next_generation());
     }
@@ -1535,7 +1667,7 @@ impl Font {
     /// rects.
     pub fn begin_frame(&self) {
         if self.cache.borrow().region.full {
-            self.reset_cache();
+            self.reset_native_cache();
         }
     }
     /// Changes whenever a glyph may come out different: another font, a
@@ -1543,6 +1675,16 @@ impl Font {
     /// out under one epoch can be kept until it changes.
     pub fn epoch(&self) -> u64 {
         self.generation.get() << 2 | u64::from(self.uniform) << 1 | u64::from(self.japanese)
+    }
+    /// Whether the resources define the default font with any provider: a pack's font to draw
+    /// in, whatever characters it covers. None before a pack loads (the boot atlas) or where the
+    /// resources are missing.
+    pub fn has_default(&self) -> bool {
+        self.cache
+            .borrow()
+            .sets
+            .iter()
+            .any(|(id, set)| id == DEFAULT && !set.providers.is_empty())
     }
     /// The glyph for a character in the default font (FontSet.getGlyph).
     pub fn glyph(&self, c: char) -> Glyph {
@@ -1561,9 +1703,102 @@ impl Font {
             self.glyph_of(&format!("minecraft:{id}"), c)
         }
     }
+
+    pub(crate) fn world_text_pages(&self) -> bool {
+        self.pages.borrow().as_ref().is_some_and(|p| p.world_text)
+    }
+
+    pub(crate) fn enable_pages(&self, gui_metrics: bool, world_text: bool) -> FontPages {
+        let textures = FontPages::default();
+        *self.pages.borrow_mut() = Some(Box::new(PageFonts {
+            textures: textures.clone(),
+            sets: HashMap::new(),
+            missing: None,
+            native_missing: None,
+            gui_metrics,
+            world_text,
+        }));
+        textures
+    }
+
+    fn uses_gui_page_metrics(&self) -> bool {
+        self.pages.borrow().as_ref().is_some_and(|p| p.gui_metrics)
+    }
+
+    fn with_page_set<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut pages::PageSet, &mut Cache) -> T,
+    ) -> Option<T> {
+        let mut pages = self.pages.borrow_mut();
+        let pages = pages.as_mut()?;
+        let mut cache = self.loaded();
+        if !pages.sets.contains_key(id) && cache.sets.iter().any(|(key, _)| key == id) {
+            // The shared HUD atlas may hold a cropped or animated sprite.
+            // Read the original provider image on first use.
+            let providers = self.load_providers(id, &HashMap::new(), &[]);
+            let set = pages::PageSet::new(pages.textures.clone(), providers, self.missing);
+            pages.sets.insert(id.to_owned(), set);
+        }
+        let set = if let Some(set) = pages.sets.get_mut(id) {
+            set
+        } else {
+            pages.missing.get_or_insert_with(|| {
+                pages::PageSet::new(pages.textures.clone(), Vec::new(), self.missing)
+            })
+        };
+        Some(f(set, &mut cache))
+    }
+
+    fn request_page(&self, id: &str, c: char, non_fishy: bool) -> Option<PageGlyph> {
+        self.with_page_set(id, |set, cache| set.request(self, cache, c, non_fishy))
+    }
+
+    pub(crate) fn page_glyph(&self, c: char, style: &Style) -> Option<PageGlyph> {
+        self.request_page(style.font.as_deref().unwrap_or(DEFAULT), c, false)
+    }
+
+    pub(crate) fn page_white(&self) -> Option<PageGlyph> {
+        self.with_page_set(DEFAULT, |set, _| set.white)
+    }
+
+    /// Native rendering still needs a missing glyph if a shader variant failed.
+    /// Its matching UVs come from the shared atlas, not from a different page.
+    pub(crate) fn native_missing_rect(&self) -> Option<Rect> {
+        let mut pages = self.pages.borrow_mut();
+        let pages = pages.as_mut()?;
+        if let Some(rect) = pages.native_missing {
+            return Some(rect);
+        }
+        let (x, y) = self.cache.borrow_mut().region.place(
+            5,
+            8,
+            pages::missing_pixels(),
+            self.atlas,
+            self.region,
+        )?;
+        let rect = glyph_rect(x, y, 5, 8, self.atlas);
+        pages.native_missing = Some(rect);
+        Some(rect)
+    }
+
+    pub(crate) fn page_metric(&self, c: char, style: &Style) -> Option<Glyph> {
+        self.with_page_set(style.font.as_deref().unwrap_or(DEFAULT), |set, cache| {
+            set.metric(self, cache, c)
+        })
+    }
+
+    fn glyph_metric(&self, id: &str, c: char) -> Glyph {
+        if self.uses_gui_page_metrics()
+            && let Some(glyph) = self.with_page_set(id, |set, cache| set.metric(self, cache, c))
+        {
+            return glyph;
+        }
+        self.glyph_of(id, c)
+    }
     /// The first active provider's glyph, else the missing glyph.
     fn glyph_of(&self, id: &str, c: char) -> Glyph {
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             region,
@@ -1600,7 +1835,7 @@ impl Font {
         if !fishy_advance(any.advance) {
             return any;
         }
-        let mut cache = self.cache.borrow_mut();
+        let mut cache = self.loaded();
         let Cache {
             sets,
             region,
@@ -1637,7 +1872,7 @@ impl Font {
         let (uniform, japanese) = (self.uniform, self.japanese);
         for provider in &mut set.providers {
             match provider {
-                Provider::Space(advances) => {
+                Provider::Space(filter, advances) if filter.passes(uniform, japanese) => {
                     if let Some(a) = advances.get(&c)
                         && !(non_fishy && fishy_advance(*a))
                     {
@@ -1660,6 +1895,9 @@ impl Font {
                         Some(BitmapGlyph::Sheet(cell))
                             if !(non_fishy && fishy_advance(cell.glyph.advance)) =>
                         {
+                            // Checked against the region before the cell is copied: a glyph is
+                            // uploaded once its slot is found (`FontTexture.add`).
+                            region.spot(cell.w, cell.h, self.atlas, self.region)?;
                             let Some(rgba) = cell.pixels(strips) else {
                                 continue;
                             };
@@ -1693,7 +1931,8 @@ impl Font {
                                 ..self.missing
                             });
                         }
-                        let Some((glyph, bitmap)) = ttf.glyph(id, (self.atlas.0, self.region.1))
+                        let Some((glyph, bitmap)) =
+                            ttf.glyph(id, (self.atlas.0, self.region.1), false)
                         else {
                             continue;
                         };
@@ -1717,32 +1956,14 @@ impl Font {
     fn rasterize_hex(&self, region: &mut Region, h: HexGlyph) -> Option<Glyph> {
         let width = h.right.saturating_sub(h.left) + 1;
         if self.metrics_only {
-            return Some(Glyph {
-                rect: None,
-                left: 0.0,
-                top: 0.0,
-                right: width as f32 / 2.0,
-                bottom: 8.0,
-                advance: hex_advance(&h),
-                offset: 0.5,
-            });
+            return Some(hex_glyph(&h, width));
         }
-        let mut rgba = Vec::with_capacity((width * 16 * 4) as usize);
-        for row in h.rows {
-            for bit in h.left..=h.right {
-                let set = bit < 32 && (row >> (31 - bit)) & 1 != 0;
-                rgba.extend(if set { [255; 4] } else { [0; 4] });
-            }
-        }
-        let (x, y) = region.place(width, 16, rgba, self.atlas, self.region)?;
+        let cols = width.min(32);
+        let rgba = hex_pixels(&h, cols);
+        let (x, y) = region.place(cols, 16, rgba, self.atlas, self.region)?;
         Some(Glyph {
-            rect: Some(glyph_rect(x, y, width, 16, self.atlas)),
-            left: 0.0,
-            top: 0.0,
-            right: width as f32 / 2.0,
-            bottom: 8.0,
-            advance: hex_advance(&h),
-            offset: 0.5,
+            rect: Some(glyph_rect(x, y, cols, 16, self.atlas)),
+            ..hex_glyph(&h, cols)
         })
     }
     /// Starts the random `random_glyph` draws on over from `seed`.
@@ -1760,32 +1981,47 @@ impl Font {
     /// or for a font without any (Force Unicode Font, a TrueType font) its
     /// glyphs below U+0250.
     pub fn random_glyph(&self, style: &Style, advance: f32) -> Glyph {
-        use horizon_core::random::RandomSource;
+        self.obfuscated_glyphs(style, advance, false).0
+    }
+
+    pub(crate) fn obfuscated_glyphs(
+        &self,
+        style: &Style,
+        advance: f32,
+        paged: bool,
+    ) -> (Glyph, Option<PageGlyph>) {
         let id = style.font.as_deref().unwrap_or(DEFAULT);
-        let width = advance.ceil() as i32;
-        let pick = {
-            let mut cache = self.cache.borrow_mut();
-            let Cache {
-                sets,
-                unihex,
-                random,
-                ..
-            } = &mut *cache;
-            let Some((_, set)) = sets.iter_mut().find(|(k, _)| k == id) else {
-                return self.missing;
-            };
-            if set.by_width.is_none() {
-                set.by_width = Some(self.glyphs_by_width(set, unihex));
-            }
-            set.by_width
-                .as_ref()
-                .and_then(|m| m.get(&width))
-                .and_then(|chars| {
-                    let i = random.next_int_bound(chars.len() as i32).ok()?;
-                    chars.get(i as usize).copied()
-                })
+        let pick = self.pick_obfuscated(id, advance);
+        let page = if paged {
+            self.with_page_set(id, |set, cache| {
+                pick.map_or(set.missing, |c| set.request(self, cache, c, true))
+            })
+        } else {
+            None
         };
-        pick.map_or(self.missing, |c| self.glyph_non_fishy(id, c))
+        (
+            pick.map_or(self.missing, |c| self.glyph_non_fishy(id, c)),
+            page,
+        )
+    }
+
+    fn pick_obfuscated(&self, id: &str, advance: f32) -> Option<char> {
+        use horizon_core::random::RandomSource;
+        let width = advance.ceil() as i32;
+        let mut cache = self.loaded();
+        let Cache {
+            sets,
+            unihex,
+            random,
+            ..
+        } = &mut *cache;
+        let (_, set) = sets.iter_mut().find(|(k, _)| k == id)?;
+        if set.by_width.is_none() {
+            set.by_width = Some(self.glyphs_by_width(set, unihex));
+        }
+        let chars = set.by_width.as_ref()?.get(&width)?;
+        let i = random.next_int_bound(chars.len() as i32).ok()?;
+        chars.get(i as usize).copied()
     }
     fn glyphs_by_width(
         &self,
@@ -1797,7 +2033,9 @@ impl Font {
         let mut in_atlas = false;
         for provider in &set.providers {
             match provider {
-                Provider::Space(advances) => chars.extend(advances.keys().copied()),
+                Provider::Space(filter, advances) if filter.passes(uniform, japanese) => {
+                    chars.extend(advances.keys().copied())
+                }
                 Provider::Bitmap(filter, glyphs) if filter.passes(uniform, japanese) => {
                     for (c, g) in glyphs {
                         if matches!(g, BitmapGlyph::Atlas(_)) {
@@ -1832,7 +2070,7 @@ impl Font {
         let (uniform, japanese) = (self.uniform, self.japanese);
         for provider in &mut set.providers {
             match provider {
-                Provider::Space(advances) => {
+                Provider::Space(filter, advances) if filter.passes(uniform, japanese) => {
                     if let Some(a) = advances.get(&c) {
                         return Some(*a);
                     }
@@ -1875,7 +2113,7 @@ impl Font {
         if c == '\u{fffc}' && style.inline_object.is_some() {
             return 8.0;
         }
-        let g = self.glyph_styled(c, style);
+        let g = self.glyph_metric(style.font.as_deref().unwrap_or(DEFAULT), c);
         g.advance + if style.is_bold() { g.offset } else { 0.0 }
     }
     /// Font.width of plain text (legacy codes are formatting, not glyphs).
@@ -1883,9 +2121,18 @@ impl Font {
         if s.contains('§') {
             return self.width_text(&Text::legacy(s));
         }
+        // `Font.width(String)` uses StringSplitter's logical codepoint order.
+        // The native path still measures the shaped glyphs it displays.
+        if self.uses_gui_page_metrics() {
+            return s
+                .chars()
+                .map(|c| self.glyph_metric(DEFAULT, c).advance)
+                .sum::<f32>()
+                .ceil();
+        }
         crate::bidi::visual_str(s)
             .chars()
-            .map(|c| self.glyph(c).advance)
+            .map(|c| self.glyph_metric(DEFAULT, c).advance)
             .sum::<f32>()
             .ceil()
     }
@@ -1893,6 +2140,13 @@ impl Font {
     /// not glyphs. Right-to-left text is measured as it is drawn, shaped.
     pub fn width_text(&self, t: &Text) -> f32 {
         let t = t.resolved();
+        if self.uses_gui_page_metrics() {
+            return t
+                .chars()
+                .map(|(c, s)| self.advance(c, s))
+                .sum::<f32>()
+                .ceil();
+        }
         crate::bidi::visual(&t)
             .chars()
             .map(|(c, s)| self.advance(c, s))
@@ -1914,10 +2168,16 @@ impl Font {
     /// `max_width` (never the first visible one) at the last space so far, or
     /// before that character; the `\n` or space at the break is dropped.
     pub fn split_lines(&self, t: &Text, max_width: f32) -> Vec<(Text, bool)> {
+        let mut out = Vec::new();
+        self.for_each_split_line(t, max_width, |line, wrapped| out.push((line, wrapped)));
+        out
+    }
+
+    fn for_each_split_line(&self, t: &Text, max_width: f32, mut emit: impl FnMut(Text, bool)) {
         let max_width = max_width.max(1.0);
         let chars: Vec<(char, &Style)> = t.chars().collect();
         let n = chars.len();
-        let mut out = Vec::new();
+        let (bounds, bytes) = span_bounds(t);
         let (mut start, mut wrapped, mut force_new_line) = (0, false, false);
         loop {
             // LineBreakFinder over what is left.
@@ -1944,16 +2204,15 @@ impl Font {
             let new_line = chars[at].0 == '\n';
             let skip = usize::from(new_line || chars[at].0 == ' ');
             force_new_line = new_line;
-            out.push((t.slice(start, at), wrapped));
+            emit(slice_range(&bounds, &bytes, n, start, at), wrapped);
             wrapped = !new_line;
             start = at + skip;
         }
         if start < n {
-            out.push((t.slice(start, n), wrapped));
+            emit(slice_range(&bounds, &bytes, n, start, n), wrapped);
         } else if force_new_line {
-            out.push((Text::empty(), false));
+            emit(Text::empty(), false);
         }
-        out
     }
     /// `Font.split`: `StringSplitter.splitLines(text, width, Style.EMPTY)` over
     /// the text's parts with their `§` codes in. A code styles what follows
@@ -1971,7 +2230,11 @@ impl Font {
         let mut out = Vec::new();
         let mut force_new_line = false;
         // One LineBreakFinder per line, over the parts left.
-        while let Some((at, split_style)) = self.line_break(&parts, max_width) {
+        while let Some((at, split_style)) = Self::line_break(
+            parts.iter().map(|(cs, s)| (&s.style, cs.iter().copied())),
+            max_width,
+            |c, style| self.advance(c, style),
+        ) {
             let tail = flat[at];
             let new_line = tail == '\n';
             let skip = usize::from(new_line || tail == ' ');
@@ -1993,68 +2256,78 @@ impl Font {
     }
     /// `StringSplitter.LineBreakFinder` fed by `StringDecomposer.iterateFormatted`:
     /// where the parts break (a character index) and the style there.
-    fn line_break(&self, parts: &[(Vec<char>, Span)], max_width: f32) -> Option<(usize, Style)> {
+    pub(crate) fn line_break<'a>(
+        parts: impl Iterator<Item = (&'a Style, impl Iterator<Item = char>)>,
+        max_width: f32,
+        advance: impl Fn(char, &Style) -> f32,
+    ) -> Option<(usize, Style)> {
         let (mut width, mut had_visible, mut last_space) = (0.0f32, false, None);
         let mut offset = 0;
-        for (contents, part_style) in parts {
-            let mut style = part_style.style.clone();
-            let mut i = 0;
-            while i < contents.len() {
-                let c = contents[i];
+        for (part_style, mut contents) in parts {
+            let mut style = part_style.clone();
+            while let Some(c) = contents.next() {
+                let at = offset;
+                offset += 1;
                 if c == '§' {
                     // A `§` that ends its part ends only that part.
-                    let Some(&code) = contents.get(i + 1) else {
+                    let Some(code) = contents.next() else {
                         break;
                     };
+                    offset += 1;
                     style = legacy_format(&style, code, &Style::default());
-                    i += 2;
                     continue;
                 }
-                let at = offset + i;
                 if c == '\n' {
                     return Some((at, style));
                 }
                 if c == ' ' {
                     last_space = Some((at, style.clone()));
                 }
-                let advance = self.advance(c, &style);
-                width += advance;
+                let step = advance(c, &style);
+                width += step;
                 if had_visible && width > max_width {
                     return Some(last_space.unwrap_or((at, style)));
                 }
-                had_visible |= advance != 0.0;
-                i += 1;
+                had_visible |= step != 0.0;
             }
-            offset += contents.len();
         }
         None
     }
     /// `ComponentRenderUtils.wrapComponents`: the split lines, wrapped ones
     /// indented by an unstyled space; one empty line for empty text.
     pub fn wrap_components(&self, t: &Text, max_width: i32) -> Vec<Text> {
-        let lines: Vec<Text> = self
-            .split_lines(t, max_width as f32)
-            .into_iter()
-            .map(|(line, wrapped)| {
-                if wrapped {
-                    let mut spans = Text::literal(" ").into_spans();
-                    spans.extend(line.into_spans());
-                    Text::from_spans(spans)
-                } else {
-                    line
-                }
-            })
-            .collect();
-        if lines.is_empty() {
-            vec![Text::empty()]
-        } else {
-            lines
+        let mut lines = Vec::new();
+        self.for_each_wrapped_component(t, max_width, |line| lines.push(line));
+        lines
+    }
+
+    /// Emit wrapped lines in reading order without collecting the entire output.
+    pub(crate) fn for_each_wrapped_component(
+        &self,
+        t: &Text,
+        max_width: i32,
+        mut emit: impl FnMut(Text),
+    ) {
+        let mut empty = true;
+        self.for_each_split_line(t, max_width as f32, |line, wrapped| {
+            empty = false;
+            if wrapped {
+                let mut spans = Text::literal(" ").into_spans();
+                spans.extend(line.into_spans());
+                emit(Text::from_spans(spans));
+            } else {
+                emit(line);
+            }
+        });
+        if empty {
+            emit(Text::empty());
         }
     }
     /// StringSplitter.splitLines: wrap at the last space that fits (or
     /// mid-word when none does); `\n` always breaks. Styles are kept.
     pub fn split(&self, t: &Text, max_width: f32) -> Vec<Text> {
         let chars: Vec<(char, Style)> = t.chars().map(|(c, s)| (c, s.clone())).collect();
+        let (bounds, bytes) = span_bounds(t);
         let mut lines = Vec::new();
         let mut start = 0;
         while start < chars.len() {
@@ -2086,7 +2359,7 @@ impl Font {
                     break;
                 }
             }
-            lines.push(t.slice(start, end));
+            lines.push(slice_range(&bounds, &bytes, chars.len(), start, end));
             start = next;
             if start == chars.len() && chars.last().is_some_and(|c| c.0 == '\n') {
                 lines.push(Text::empty());
@@ -2101,7 +2374,7 @@ impl Font {
     pub fn fit(&self, s: &str, width: f32) -> usize {
         let mut w = 0.0;
         for (i, c) in s.chars().enumerate() {
-            w += self.glyph(c).advance;
+            w += self.glyph_metric(DEFAULT, c).advance;
             if w > width {
                 return i;
             }
@@ -2112,7 +2385,7 @@ impl Font {
     pub fn fit_reverse(&self, s: &str, width: f32) -> usize {
         let mut w = 0.0;
         for (i, c) in s.chars().rev().enumerate() {
-            w += self.glyph(c).advance;
+            w += self.glyph_metric(DEFAULT, c).advance;
             if w > width {
                 return i;
             }
@@ -2122,6 +2395,84 @@ impl Font {
     pub fn white(&self) -> Rect {
         self.white
     }
+}
+
+fn hex_glyph(h: &HexGlyph, width: u32) -> Glyph {
+    Glyph {
+        rect: None,
+        left: 0.0,
+        top: 0.0,
+        right: width as f32 / 2.0,
+        bottom: 8.0,
+        advance: hex_advance(h),
+        offset: 0.5,
+    }
+}
+
+fn hex_pixels(h: &HexGlyph, width: u32) -> Vec<u8> {
+    // Columns past the glyph's first thirty-two are always clear (rows
+    // hold 32 bits): a malformed override naming a huge right bound must
+    // not iterate or allocate for them. The advance keeps the exact
+    // bounds; only the drawn bitmap is truncated to real columns.
+    let cols = width.min(32);
+    let mut rgba = Vec::with_capacity((cols * 16 * 4) as usize);
+    for row in h.rows {
+        for i in 0..cols {
+            let bit = h.left.saturating_add(i);
+            let set = bit < 32 && (row >> (31 - bit)) & 1 != 0;
+            rgba.extend(if set { [255; 4] } else { [0; 4] });
+        }
+    }
+    rgba
+}
+
+/// Span table for `slice_range`: each span's first character index, and the
+/// byte offset of every character within its span.
+fn span_bounds(t: &Text) -> (Vec<(usize, &Span)>, Vec<usize>) {
+    let mut bounds = Vec::with_capacity(t.spans.len());
+    let mut bytes = Vec::new();
+    for span in &t.spans {
+        bounds.push((bytes.len(), span));
+        bytes.extend(span.text.char_indices().map(|(b, _)| b));
+    }
+    (bounds, bytes)
+}
+
+/// `Text::slice(from, to)` over a `span_bounds` table: only the spans the
+/// range overlaps are touched. `Text::slice` rescans every character of the
+/// text per call, which line splitting (one slice per line) turns quadratic.
+fn slice_range(
+    bounds: &[(usize, &Span)],
+    bytes: &[usize],
+    total: usize,
+    from: usize,
+    to: usize,
+) -> Text {
+    if from >= to {
+        return Text::from_spans(Vec::new());
+    }
+    let mut spans = Vec::new();
+    let first = bounds
+        .partition_point(|&(start, _)| start <= from)
+        .saturating_sub(1);
+    for (i, &(start, span)) in bounds.iter().enumerate().skip(first) {
+        if start >= to {
+            break;
+        }
+        let end = bounds.get(i + 1).map_or(total, |&(next, _)| next);
+        let (lo_c, hi_c) = (from.max(start), to.min(end));
+        if lo_c >= hi_c {
+            continue;
+        }
+        let lo = bytes[lo_c];
+        let hi = if hi_c == end {
+            span.text.len()
+        } else {
+            bytes[hi_c]
+        };
+        spans.push(span.with_text(span.text[lo..hi].to_string()));
+    }
+    Text::from_spans(spans)
 }
 
 /// `StringSplitter.FlatComponents.splitAt`: the parts before `at` as a line,

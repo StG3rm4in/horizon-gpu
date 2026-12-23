@@ -1,7 +1,8 @@
 //! `LevelChunk.markUnsaved` and `ChunkMap`'s insertion-ordered eager queue.
 use crate::fast_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::BTreeMap,
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
     ops::Deref,
     time::{Duration, Instant},
 };
@@ -17,25 +18,21 @@ pub struct ChunkMark {
     queued: Option<u64>,
 }
 
-/// A chunk's entry in the eager queue, with what each visit asks of it: whether the chunk is
-/// dirty and when its cooldown ends. They copy `dirty` and `next_save` for the key, and every
-/// write to those writes them too, so a visit reads them in the entry instead of looking the key
-/// up in a set and a map: the entries waiting out a cooldown or their chunk's light are visited
-/// again every tick.
-#[derive(Clone, Copy, Debug)]
-struct Queued {
-    key: Key,
-    dirty: bool,
-    next_save: Option<Instant>,
-}
-
 #[derive(Default)]
 pub struct ModifiedChunks {
     dirty: FxHashSet<Key>,
-    // Ordered independently of the dirty set: an autosave leaves queue entries
-    // in place until the eager loop visits them, including cooled-down ones.
-    order: BTreeMap<u64, Queued>,
+    // Ready queue entries in insertion order, independent of the dirty set: an
+    // autosave leaves queue entries in place until the eager loop visits them.
+    order: BTreeMap<u64, Key>,
     queued: FxHashMap<Key, u64>,
+    // Cooldown-blocked dirty chunks, held out of the ready queue until their
+    // wake time (in `next_save`) passes or the cooldown is cleared. `parked`
+    // keeps each one's original sequence, so it rejoins at its old place;
+    // `heap` orders by wake time and also holds stale entries for chunks that
+    // left the parked set or whose cooldown was replaced, told apart by
+    // sequence and wake time.
+    parked: FxHashMap<Key, u64>,
+    heap: BinaryHeap<Reverse<(Instant, u64, Key)>>,
     sequence: u64,
     next_save: FxHashMap<Key, Instant>,
 }
@@ -55,28 +52,12 @@ impl IntoIterator for ModifiedChunks {
 impl ModifiedChunks {
     pub fn insert(&mut self, key: Key) -> bool {
         let changed = self.dirty.insert(key);
-        if changed {
-            if let Some(entry) = self.queued_mut(&key) {
-                // Saved or cleaned since it was queued, and dirty again: it keeps its place.
-                entry.dirty = true;
-            } else {
-                self.sequence += 1;
-                let next_save = self.next_save.get(&key).copied();
-                let entry = Queued {
-                    key,
-                    dirty: true,
-                    next_save,
-                };
-                self.order.insert(self.sequence, entry);
-                self.queued.insert(key, self.sequence);
-            }
+        if changed && !self.queued.contains_key(&key) && !self.parked.contains_key(&key) {
+            self.sequence += 1;
+            self.order.insert(self.sequence, key);
+            self.queued.insert(key, self.sequence);
         }
         changed
-    }
-    /// The queue entry of `key`, if it has one.
-    fn queued_mut(&mut self, key: &Key) -> Option<&mut Queued> {
-        let sequence = self.queued.get(key)?;
-        self.order.get_mut(sequence)
     }
     pub fn extend(&mut self, keys: impl IntoIterator<Item = Key>) {
         for key in keys {
@@ -87,7 +68,11 @@ impl ModifiedChunks {
     pub fn mark(&self, key: Key) -> ChunkMark {
         ChunkMark {
             dirty: self.dirty.contains(&key),
-            queued: self.queued.get(&key).copied(),
+            queued: self
+                .queued
+                .get(&key)
+                .copied()
+                .or_else(|| self.parked.get(&key).copied()),
         }
     }
     /// Puts back what `mark` kept of `key`: a chunk that was clean is clean again, and a queue
@@ -95,56 +80,64 @@ impl ModifiedChunks {
     /// clears a mark, and a save then saw what it saved.
     pub fn restore(&mut self, key: Key, mark: ChunkMark) {
         if !mark.dirty {
-            self.remove(&key);
+            self.dirty.remove(&key);
         }
-        if mark.queued.is_none()
-            && let Some(sequence) = self.queued.remove(&key)
-        {
-            self.order.remove(&sequence);
+        if mark.queued.is_none() {
+            if let Some(sequence) = self.queued.remove(&key) {
+                self.order.remove(&sequence);
+            } else {
+                // Dropping the parked entry strands its heap entry, which
+                // `wake_due` discards as stale.
+                self.parked.remove(&key);
+            }
+        } else if !mark.dirty {
+            // Clean again: a parked entry rejoins the ready queue, so the next
+            // eager pass drops it exactly as it drops an unparked entry.
+            self.unpark(&key);
         }
     }
     pub fn remove(&mut self, key: &Key) -> bool {
         let removed = self.dirty.remove(key);
-        if removed && let Some(entry) = self.queued_mut(key) {
-            entry.dirty = false;
-        }
+        self.unpark(key);
         removed
     }
     pub fn drain(&mut self) -> impl Iterator<Item = Key> + '_ {
-        // The set is empty once the iterator is gone, taken to the end or not.
-        self.order
-            .values_mut()
-            .for_each(|entry| entry.dirty = false);
+        self.unpark_all();
         self.dirty.drain()
     }
     /// Like `drain`: queue entries of chunks no longer dirty go at the next eager pass.
     pub fn clear(&mut self) {
         self.dirty.clear();
-        self.order
-            .values_mut()
-            .for_each(|entry| entry.dirty = false);
+        self.unpark_all();
     }
     /// `ChunkMap.scheduleUnload`: forget the cooldown, including clean chunks.
     pub fn unloaded(&mut self, key: &Key) {
-        if self.next_save.remove(key).is_some()
-            && let Some(entry) = self.queued_mut(key)
-        {
-            entry.next_save = None;
-        }
+        self.next_save.remove(key);
+        self.unpark(key);
     }
     /// `ChunkMap.saveAllChunks(false)`: clear cooldowns, then save all dirty
     /// full chunks without a limit, starting a fresh cooldown for each write.
     pub fn autosaved(&mut self, keys: &[Key], now: Instant) {
         self.next_save.clear();
-        self.next_save
-            .extend(keys.iter().map(|&key| (key, now + COOLDOWN)));
-        for entry in self.order.values_mut() {
-            entry.next_save = self.next_save.get(&entry.key).copied();
+        // Every parked chunk's cooldown is gone: all of them rejoin the ready queue.
+        self.unpark_all();
+        let wake = now + COOLDOWN;
+        self.next_save.extend(keys.iter().map(|&key| (key, wake)));
+        // A still-dirty queued chunk starts its fresh cooldown parked.
+        for &key in keys {
+            if self.dirty.contains(&key)
+                && let Some(sequence) = self.queued.remove(&key)
+            {
+                self.order.remove(&sequence);
+                self.park(key, sequence, wake);
+            }
         }
     }
     /// `ChunkMap.saveChunksEagerly` / `saveChunkIfNeeded`. `available` checks
     /// both haveTime and activeChunkWrites before EACH candidate; `save` takes
     /// an immutable snapshot and queues it. Failed submissions stay dirty.
+    /// Chunks still in cooldown leave the ready queue for the wake heap, so
+    /// later passes visit only due chunks.
     pub fn save_eagerly(
         &mut self,
         now: Instant,
@@ -152,26 +145,97 @@ impl ModifiedChunks {
         mut loaded: impl FnMut(Key) -> bool,
         mut save: impl FnMut(Key) -> bool,
     ) {
+        self.wake_due(now);
+        self.compact_heap_if_bloated();
         let mut saved = 0;
         let mut remove = Vec::new();
-        for (&sequence, entry) in &self.order {
+        let mut park = Vec::new();
+        for (&sequence, &key) in &self.order {
             if saved == 20 || !available() {
                 break;
             }
-            // The entry's copies of `dirty` and `next_save` (see `Queued`).
-            let key = entry.key;
-            if !loaded(key) || !entry.dirty {
+            if !loaded(key) || !self.dirty.contains(&key) {
                 remove.push((sequence, key));
-            } else if entry.next_save.is_none_or(|at| now >= at) && save(key) {
-                self.dirty.remove(&key);
-                self.next_save.insert(key, now + COOLDOWN);
-                remove.push((sequence, key));
-                saved += 1;
+            } else if self.next_save.get(&key).is_none_or(|&at| now >= at) {
+                if save(key) {
+                    self.dirty.remove(&key);
+                    self.next_save.insert(key, now + COOLDOWN);
+                    remove.push((sequence, key));
+                    saved += 1;
+                }
+            } else {
+                park.push((sequence, key));
             }
         }
         for (sequence, key) in remove {
             self.order.remove(&sequence);
             self.queued.remove(&key);
+        }
+        for (sequence, key) in park {
+            self.order.remove(&sequence);
+            self.queued.remove(&key);
+            // The park branch only runs while a cooldown is in force.
+            if let Some(&wake) = self.next_save.get(&key) {
+                self.park(key, sequence, wake);
+            }
+        }
+    }
+    fn park(&mut self, key: Key, sequence: u64, wake: Instant) {
+        self.parked.insert(key, sequence);
+        self.heap.push(Reverse((wake, sequence, key)));
+    }
+    /// Moves a parked chunk back into the ready queue at its original
+    /// sequence. Its heap entry goes stale.
+    fn unpark(&mut self, key: &Key) -> bool {
+        let Some(sequence) = self.parked.remove(key) else {
+            return false;
+        };
+        self.order.insert(sequence, *key);
+        self.queued.insert(*key, sequence);
+        true
+    }
+    fn unpark_all(&mut self) {
+        if self.parked.is_empty() {
+            return;
+        }
+        let parked = std::mem::take(&mut self.parked);
+        for (key, sequence) in parked {
+            self.order.insert(sequence, key);
+            self.queued.insert(key, sequence);
+        }
+        self.heap.clear();
+    }
+    /// Rejoins every parked chunk whose wake time has passed, oldest sequence
+    /// first among equals. Heap entries no longer matching a parked chunk's
+    /// sequence and cooldown are stale and dropped.
+    fn wake_due(&mut self, now: Instant) {
+        while let Some(&Reverse((wake, sequence, key))) = self.heap.peek() {
+            if wake > now {
+                break;
+            }
+            self.heap.pop();
+            if self.parked.get(&key) == Some(&sequence) && self.next_save.get(&key) == Some(&wake) {
+                self.parked.remove(&key);
+                self.order.insert(sequence, key);
+                self.queued.insert(key, sequence);
+            }
+        }
+    }
+    /// Rebuilds the heap from live parked entries once stale ones dominate,
+    /// so repeated park/unpark cycles cannot grow it without bound.
+    fn compact_heap_if_bloated(&mut self) {
+        if self.heap.len() > 2 * self.parked.len() + 64 {
+            let live: Vec<_> = self
+                .parked
+                .iter()
+                .filter_map(|(&key, &sequence)| {
+                    self.next_save
+                        .get(&key)
+                        .map(|&wake| Reverse((wake, sequence, key)))
+                })
+                .collect();
+            self.heap.clear();
+            self.heap.extend(live);
         }
     }
 }
@@ -179,6 +243,7 @@ impl ModifiedChunks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn a_restored_mark_takes_back_the_dirty_flag_and_queue_entry_a_write_made() {
@@ -207,212 +272,265 @@ mod tests {
         assert_eq!(saved, [(1, 1)]);
     }
 
-    /// The queue as it was before its entries copied the dirty flag and the cooldown: a set and
-    /// a map looked up at every visit.
-    #[derive(Default)]
-    struct Lookups {
-        dirty: FxHashSet<Key>,
-        order: BTreeMap<u64, Key>,
-        queued: FxHashMap<Key, u64>,
-        sequence: u64,
-        next_save: FxHashMap<Key, Instant>,
-    }
-    impl Lookups {
-        fn insert(&mut self, key: Key) -> bool {
-            let changed = self.dirty.insert(key);
-            if changed && !self.queued.contains_key(&key) {
-                self.sequence += 1;
-                self.order.insert(self.sequence, key);
-                self.queued.insert(key, self.sequence);
-            }
-            changed
-        }
-        fn mark(&self, key: Key) -> ChunkMark {
-            ChunkMark {
-                dirty: self.dirty.contains(&key),
-                queued: self.queued.get(&key).copied(),
-            }
-        }
-        fn restore(&mut self, key: Key, mark: ChunkMark) {
-            if !mark.dirty {
-                self.dirty.remove(&key);
-            }
-            if mark.queued.is_none()
-                && let Some(sequence) = self.queued.remove(&key)
-            {
-                self.order.remove(&sequence);
-            }
-        }
-        fn autosaved(&mut self, keys: &[Key], now: Instant) {
-            self.next_save.clear();
-            self.next_save
-                .extend(keys.iter().map(|&key| (key, now + COOLDOWN)));
-        }
-        fn save_eagerly(
-            &mut self,
-            now: Instant,
-            mut available: impl FnMut() -> bool,
-            mut loaded: impl FnMut(Key) -> bool,
-            mut save: impl FnMut(Key) -> bool,
-        ) {
-            let mut saved = 0;
-            let mut remove = Vec::new();
-            for (&sequence, &key) in &self.order {
-                if saved == 20 || !available() {
-                    break;
-                }
-                if !loaded(key) || !self.dirty.contains(&key) {
-                    remove.push((sequence, key));
-                } else if self.next_save.get(&key).is_none_or(|&at| now >= at) && save(key) {
-                    self.dirty.remove(&key);
-                    self.next_save.insert(key, now + COOLDOWN);
-                    remove.push((sequence, key));
-                    saved += 1;
-                }
-            }
-            for (sequence, key) in remove {
-                self.order.remove(&sequence);
-                self.queued.remove(&key);
-            }
-        }
-    }
-
-    /// One eager pass, logging what it asks in turn (0: the time and the writers, 1: whether a
-    /// chunk is loaded, 2: a save): the time or the writers run out at the visit `room` names,
-    /// and the save of some chunks fails, as an unlit one's does.
-    fn eager_pass(
-        run: impl FnOnce(
-            &mut dyn FnMut() -> bool,
-            &mut dyn FnMut(Key) -> bool,
-            &mut dyn FnMut(Key) -> bool,
-        ),
-        room: u64,
-        loaded: &FxHashSet<Key>,
-        fails: i32,
-    ) -> Vec<(u8, Key)> {
-        let log = std::cell::RefCell::new(Vec::new());
-        let mut asked = 0;
-        run(
-            &mut || {
-                log.borrow_mut().push((0, (0, 0)));
-                asked += 1;
-                asked <= room
+    #[test]
+    fn cooling_chunks_are_parked_and_only_due_chunks_are_visited() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        let cooling: Vec<Key> = (0..5_000).map(|x| (x, 0)).collect();
+        modified.extend(cooling.iter().copied());
+        modified.autosaved(&cooling, t0);
+        modified.insert((10_000, 0));
+        // Parked chunks stay dirty: membership, length and iteration see them.
+        assert_eq!(modified.len(), 5_001);
+        assert!(modified.contains(&(0, 0)));
+        assert_eq!(modified.iter().count(), 5_001);
+        let visited = Cell::new(0);
+        let mut saved = Vec::new();
+        modified.save_eagerly(
+            t0,
+            || true,
+            |_| {
+                visited.set(visited.get() + 1);
+                true
             },
-            &mut |key| {
-                log.borrow_mut().push((1, key));
-                loaded.contains(&key)
-            },
-            &mut |key| {
-                log.borrow_mut().push((2, key));
-                (key.0 * 7 + key.1).rem_euclid(5) != fails
+            |key| {
+                saved.push(key);
+                true
             },
         );
-        log.into_inner()
+        assert_eq!(saved, [(10_000, 0)]);
+        assert_eq!(visited.get(), 1, "only the due chunk is visited");
+        // At the wake time the parked chunks rejoin in insertion order.
+        saved.clear();
+        modified.save_eagerly(
+            t0 + COOLDOWN,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert_eq!(saved, (0..20).map(|x| (x, 0)).collect::<Vec<_>>());
     }
 
     #[test]
-    fn copied_flags_visit_as_the_lookups_did() {
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
-        let mut rand = |n: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % n
+    fn chunks_parked_by_saving_rejoin_ahead_of_newer_edits() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.extend([(1, 0), (2, 0)]);
+        let mut saved = Vec::new();
+        let run = |modified: &mut ModifiedChunks, now: Instant, saved: &mut Vec<Key>| {
+            modified.save_eagerly(
+                now,
+                || true,
+                |_| true,
+                |key| {
+                    saved.push(key);
+                    true
+                },
+            );
         };
-        let (mut copied, mut looked) = (ModifiedChunks::default(), Lookups::default());
-        let mut loaded: FxHashSet<Key> = FxHashSet::default();
-        loaded.extend((0..12).flat_map(|x| (0..12).map(move |z| (x, z))));
-        let mut now = Instant::now();
-        let (mut asked, mut saves) = (0, 0);
-        for step in 0..20_000 {
-            let key = (rand(12) as i32, rand(12) as i32);
-            let (what, rare) = (rand(32), rand(40) == 0);
-            match what {
-                0..=13 => assert_eq!(copied.insert(key), looked.insert(key), "step {step}"),
-                14 => assert_eq!(
-                    copied.remove(&key),
-                    looked.dirty.remove(&key),
-                    "step {step}"
-                ),
-                // A transaction marks a chunk, writes it and one more, and aborts.
-                15 => {
-                    let mark = copied.mark(key);
-                    assert_eq!(mark, looked.mark(key), "step {step}");
-                    let other = (key.1, key.0);
-                    for write in [key, other] {
-                        copied.insert(write);
-                        looked.insert(write);
-                    }
-                    copied.restore(key, mark);
-                    looked.restore(key, mark);
-                }
-                16 => {
-                    copied.unloaded(&key);
-                    looked.next_save.remove(&key);
-                }
-                // Drained to the end or not, the set is empty after.
-                17 if rare => {
-                    let taken = rand(4) as usize;
-                    let _ = copied.drain().take(taken).count();
-                    let _ = looked.dirty.drain().take(taken).count();
-                }
-                18 if rare => {
-                    copied.clear();
-                    looked.dirty.clear();
-                }
-                19 if rare => {
-                    let mut keys: Vec<Key> = copied.dirty.iter().copied().collect();
-                    keys.sort_unstable();
-                    keys.truncate(rand(keys.len() as u64 + 1) as usize);
-                    copied.autosaved(&keys, now);
-                    looked.autosaved(&keys, now);
-                }
-                20 => {
-                    if !loaded.remove(&key) {
-                        loaded.insert(key);
-                    }
-                }
-                // An eager pass, with time going on a twentieth of a cooldown on average: the
-                // chunks saved stay cooling down for a score of passes.
-                29.. => {
-                    now += Duration::from_millis(rand(1000));
-                    let (room, fails) = (rand(40), rand(5) as i32);
-                    let a = eager_pass(
-                        |t, l, s| copied.save_eagerly(now, t, l, s),
-                        room,
-                        &loaded,
-                        fails,
-                    );
-                    let b = eager_pass(
-                        |t, l, s| looked.save_eagerly(now, t, l, s),
-                        room,
-                        &loaded,
-                        fails,
-                    );
-                    assert_eq!(a, b, "step {step}");
-                    asked += a.iter().filter(|(what, _)| *what == 1).count();
-                    saves += a.iter().filter(|(what, _)| *what == 2).count();
-                }
-                _ => {}
-            }
-            assert_eq!(copied.dirty, looked.dirty, "step {step}");
-            assert_eq!(copied.queued, looked.queued, "step {step}");
-            assert_eq!(copied.next_save, looked.next_save, "step {step}");
-            let order: Vec<(u64, Key)> = copied.order.iter().map(|(&s, e)| (s, e.key)).collect();
-            let expected: Vec<(u64, Key)> = looked.order.iter().map(|(&s, &k)| (s, k)).collect();
-            assert_eq!(order, expected, "step {step}");
-            for entry in copied.order.values() {
-                assert_eq!(
-                    entry.dirty,
-                    copied.dirty.contains(&entry.key),
-                    "step {step}"
-                );
-                assert_eq!(entry.next_save, copied.next_save.get(&entry.key).copied());
-            }
-        }
-        assert!(
-            asked > 10_000 && saves > 2_000,
-            "{asked} visits, {saves} saves"
+        run(&mut modified, t0, &mut saved);
+        assert_eq!(saved, [(1, 0), (2, 0)]);
+        // Re-edited in cooldown: the next pass parks them; a newer due chunk saves.
+        modified.extend([(1, 0), (2, 0), (3, 0)]);
+        saved.clear();
+        run(&mut modified, t0, &mut saved);
+        assert_eq!(saved, [(3, 0)]);
+        modified.insert((4, 0));
+        saved.clear();
+        run(&mut modified, t0 + COOLDOWN, &mut saved);
+        assert_eq!(saved, [(1, 0), (2, 0), (4, 0)]);
+    }
+
+    #[test]
+    fn unloading_a_parked_chunk_makes_it_due_before_its_wake_time() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.insert((1, 0));
+        modified.autosaved(&[(1, 0)], t0);
+        modified.unloaded(&(1, 0));
+        let mut saved = Vec::new();
+        modified.save_eagerly(
+            t0,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
         );
+        assert_eq!(saved, [(1, 0)]);
+    }
+
+    #[test]
+    fn autosave_clears_parked_cooldowns_but_parks_its_still_dirty_keys() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.extend([(1, 0), (2, 0), (3, 0)]);
+        modified.autosaved(&[(1, 0), (2, 0)], t0);
+        modified.autosaved(&[(3, 0)], t0 + Duration::from_secs(1));
+        let mut saved = Vec::new();
+        modified.save_eagerly(
+            t0 + Duration::from_secs(1),
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert_eq!(saved, [(1, 0), (2, 0)]);
+        saved.clear();
+        modified.save_eagerly(
+            t0 + Duration::from_secs(11),
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert_eq!(saved, [(3, 0)]);
+    }
+
+    #[test]
+    fn clear_and_restore_drop_parked_chunks_without_stranding_them() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.extend([(1, 0), (2, 0)]);
+        modified.autosaved(&[(1, 0), (2, 0)], t0);
+        modified.clear();
+        assert!(modified.is_empty());
+        let mut saved = Vec::new();
+        modified.save_eagerly(
+            t0 + COOLDOWN,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert!(saved.is_empty());
+        modified.insert((1, 0));
+        modified.save_eagerly(
+            t0 + COOLDOWN,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert_eq!(saved, [(1, 0)]);
+
+        let mut modified = ModifiedChunks::default();
+        modified.insert((1, 0));
+        modified.autosaved(&[(1, 0)], t0);
+        let clean = modified.mark((9, 9));
+        modified.restore((1, 0), clean);
+        assert!(!modified.contains(&(1, 0)));
+        assert_eq!(modified.mark((1, 0)), clean);
+        saved.clear();
+        modified.save_eagerly(
+            t0 + COOLDOWN,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert!(saved.is_empty(), "a restored-away parked chunk never saves");
+    }
+
+    #[test]
+    fn reinserting_a_parked_chunk_neither_moves_nor_double_saves_it() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.extend([(1, 0), (2, 0)]);
+        modified.autosaved(&[(1, 0), (2, 0)], t0);
+        assert!(!modified.insert((1, 0)));
+        assert_eq!(modified.len(), 2);
+        let mut saved = Vec::new();
+        for _ in 0..2 {
+            modified.save_eagerly(
+                t0 + COOLDOWN,
+                || true,
+                |_| true,
+                |key| {
+                    saved.push(key);
+                    true
+                },
+            );
+        }
+        assert_eq!(saved, [(1, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn removing_a_parked_chunk_keeps_its_place_when_reinserted_before_a_pass() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.extend([(1, 0), (2, 0)]);
+        modified.autosaved(&[(1, 0), (2, 0)], t0);
+        assert!(modified.remove(&(1, 0)));
+        assert!(modified.insert((1, 0)));
+        let mut saved = Vec::new();
+        modified.save_eagerly(
+            t0 + COOLDOWN,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert_eq!(saved, [(1, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn a_failed_save_stays_ready_and_is_retried_before_its_cooldown() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.insert((1, 0));
+        modified.save_eagerly(t0, || true, |_| true, |_| false);
+        assert!(modified.contains(&(1, 0)));
+        let mut saved = Vec::new();
+        modified.save_eagerly(
+            t0,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert_eq!(saved, [(1, 0)]);
+    }
+
+    #[test]
+    fn repeated_park_unpark_cycles_save_once_and_keep_the_heap_bounded() {
+        let t0 = Instant::now();
+        let mut modified = ModifiedChunks::default();
+        modified.insert((1, 0));
+        for step in 0..200 {
+            let now = t0 + Duration::from_millis(step);
+            modified.autosaved(&[(1, 0)], now);
+            modified.unloaded(&(1, 0));
+        }
+        let mut saved = Vec::new();
+        modified.save_eagerly(
+            t0,
+            || true,
+            |_| true,
+            |key| {
+                saved.push(key);
+                true
+            },
+        );
+        assert_eq!(saved, [(1, 0)]);
+        assert!(modified.heap.is_empty(), "stale entries are compacted away");
     }
 }

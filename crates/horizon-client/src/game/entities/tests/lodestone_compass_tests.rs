@@ -40,12 +40,13 @@ fn framed_compass(id: u32, pos: [i32; 3], facing: u8, rotation: i8) -> ItemFrame
         join: Default::default(),
         custom_name: None,
         random: EntityRandom::own(LegacyRandom::new(0)),
+        size_answer: None,
     }
 }
 
 /// A game with the client's item definitions and atlas: resolving a stack to
 /// its model needs both, and `server_game` loads neither.
-fn client_game() -> Game<'static> {
+fn client_game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
@@ -67,7 +68,7 @@ fn client_game() -> Game<'static> {
     let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
     options.resources = root.clone();
     options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
+    let res = resources.insert(loaded.resources);
     Game::new(
         res,
         loaded.pack,
@@ -91,7 +92,7 @@ fn drawn_needle(game: &mut Game<'_>, frame: ItemFrame) -> String {
     // The camera sits at the frame, so the frame passes `shouldRender`.
     let camera = glam::DVec3::from(super::center(&game.item_frames[0]));
     let mut out = Vec::new();
-    game.frame_geometry(camera, &mut out);
+    game.joined_geometry(camera, 1.0, None, &mut out, &mut Vec::new());
     let near =
         |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1.0e-5 && (a[1] - b[1]).abs() < 1.0e-5;
     let drawn: Vec<&str> = game
@@ -119,7 +120,8 @@ fn drawn_needle(game: &mut Game<'_>, frame: ItemFrame) -> String {
 #[test]
 #[ignore = "daily"]
 fn a_framed_lodestone_compass_needle_turns_with_its_frame() {
-    let mut game = client_game();
+    let mut resources = None;
+    let mut game = client_game(&mut resources);
     // `ItemFrame.position` is the block's centre, 0.46875 back along the
     // facing; `getVisualRotationYInDegrees` is 180 + the direction's 2D data
     // value * 90 + the item's rotation * 45. The lodestone at 5 70 16 is
@@ -169,4 +171,41 @@ fn only_a_compass_ticks_its_lodestone_tracker() {
     assert_eq!(target(0), Some(Tag::IntArray(vec![5, 70, 5])));
     // `CompassItem.inventoryTick` -> `LodestoneTracker.tick` clears it.
     assert_eq!(target(1), None);
+}
+
+/// `LodestoneTracker.tick` clears a target out of the world
+/// (`Level.isInWorldBounds`: x at 30,000,000 is outside) even though its
+/// chunk was never loaded; an in-bounds target in an unloaded chunk waits.
+#[test]
+#[ignore = "daily"]
+fn an_out_of_bounds_lodestone_target_is_cleared_without_a_loaded_chunk() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    for (slot, item, pos) in [
+        (0, "minecraft:stick", [30_000_000, 70, 5]),
+        (1, "minecraft:compass", [30_000_000, 70, 5]),
+        (2, "minecraft:compass", [100, 70, 100]),
+    ] {
+        let mut stack = ItemStack::new(item, 1);
+        stack
+            .data_mut()
+            .set_other("minecraft:lodestone_tracker", Some(tracker(pos)));
+        *game.stack_in_mut(slot) = Some(stack);
+    }
+    game.tick_lodestone_compasses();
+    let target = |slot: usize| {
+        game.stack_in(slot)
+            .and_then(|stack| stack.data())
+            .and_then(|data| data.other("minecraft:lodestone_tracker"))
+            .and_then(|tracker| tracker.get("target"))
+            .and_then(|target| target.get("pos").cloned())
+    };
+    // Only a compass ticks its tracker, and only out of the world goes at once.
+    assert_eq!(target(0), Some(Tag::IntArray(vec![30_000_000, 70, 5])));
+    assert_eq!(target(1), None);
+    assert_eq!(
+        target(2),
+        Some(Tag::IntArray(vec![100, 70, 100])),
+        "an in-bounds target in an unloaded chunk waits"
+    );
 }

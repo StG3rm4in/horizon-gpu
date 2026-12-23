@@ -31,17 +31,17 @@ impl Hooks for Wall {
 fn hold(game: &mut super::Game<'_>, conn: u32, to: [f64; 3], yaw: f32) {
     let hub = &mut game.lan.as_mut().unwrap().hub;
     let i = hub.guests.iter().position(|g| g.conn == conn).unwrap();
-    let (teleports, dimension) = (
-        hub.guests[i].teleport_counter,
-        hub.guests[i].dimension.clone(),
-    );
+    let (teleports, dimension) = (hub.guests[i].teleport_counter, hub.guests[i].dimension);
     let report = Accepted {
         to,
         yaw,
         pitch: 0.0,
         flags: 1,
         stands: true,
+        vertical_collision: Some((true, true)),
         floating: false,
+        hover_excused: false,
+        glide_support: false,
         on_ground: true,
         has_position: true,
         has_rotation: true,

@@ -10,7 +10,7 @@ use super::{
     Frame, Frustum, JoinedFrusta, Quads, Renderer, SectionKey, frustum, native_render, resident,
     world_views::ViewCamera,
 };
-use crate::render_views::{MAX_WORLD_VIEWS, WorldViewRefusalReason, WorldViews};
+use crate::render_views::{MAX_DRAWN_WORLD_VIEWS, WorldViewRefusalReason, WorldViews};
 use glam::DVec3;
 
 /// This frame's world views, asked once (`Renderer::camera_frustum`, or `render` itself when it
@@ -24,10 +24,10 @@ pub(super) struct Sections {
     /// Their frusta, relative to the camera they were asked for, joined to that camera's.
     seen: Option<JoinedFrusta>,
     /// Each view's sections, nearest its camera first, origins relative to the frame's camera.
-    visible: [Vec<resident::Visible>; MAX_WORLD_VIEWS],
+    visible: [Vec<resident::Visible>; MAX_DRAWN_WORLD_VIEWS],
     /// Each view's draws in `Renderer::draws`: its solid ones from the first, its translucent
     /// ones from the second, to the third.
-    pub draws: [[u32; 3]; MAX_WORLD_VIEWS],
+    pub draws: [[u32; 3]; MAX_DRAWN_WORLD_VIEWS],
 }
 
 impl Default for Sections {
@@ -37,7 +37,7 @@ impl Default for Sections {
             asked: false,
             seen: None,
             visible: Default::default(),
-            draws: [[0; 3]; MAX_WORLD_VIEWS],
+            draws: [[0; 3]; MAX_DRAWN_WORLD_VIEWS],
         }
     }
 }
@@ -46,11 +46,17 @@ impl Sections {
     /// The views mods ask for (`native_render::world_views`) that a device whose textures are at
     /// most `max_side` pixels a side draws, the views seen in a view before it; none, and no
     /// call, while no mod listens.
-    fn ask(&mut self, max_side: u32) {
+    fn ask(&mut self, max_side: u32, cube: Option<native_render::WorldView>) {
         self.views.begin(max_side);
         if native_render::world_views_hooked() {
             native_render::world_views(&mut self.views);
             self.views.order();
+        }
+        // A panorama capture's face (`cube_capture`) comes after the mods' views, in a place of
+        // its own: they keep all of theirs. A refusal is logged, and the face asked again next
+        // frame.
+        if let Some(face) = cube {
+            let _ = self.views.push_capture(face);
         }
     }
     /// This frame's views, for `draw_world_views`: put back with `put_back`.
@@ -67,16 +73,18 @@ impl Sections {
     pub fn sections_mut(&mut self) -> impl Iterator<Item = &mut resident::Visible> {
         self.visible.iter_mut().flatten()
     }
-    /// `Flat::prepare`'s marks: where the shadow camera's solid and translucent draws begin,
-    /// then each view's solid and translucent ones (`usize::MAX` for a view not asked for).
-    pub fn marks(&self, shadow: [u32; 2]) -> [usize; super::flat::MARKS] {
+    /// `Flat::prepare`'s marks: where the shadow camera's solid (opaque), cutout, and translucent
+    /// draws begin, then each view's solid and translucent ones (`usize::MAX` for a view not asked
+    /// for).
+    pub fn marks(&self, shadow: [u32; 3]) -> [usize; super::flat::MARKS] {
         let mut marks = [usize::MAX; super::flat::MARKS];
         marks[0] = shadow[0] as usize;
         marks[1] = shadow[1] as usize;
+        marks[2] = shadow[2] as usize;
         let views = self.views.views().len();
         for (k, [solid, translucent, _]) in self.draws[..views].iter().enumerate() {
-            marks[2 + 2 * k] = *solid as usize;
-            marks[3 + 2 * k] = *translucent as usize;
+            marks[3 + 2 * k] = *solid as usize;
+            marks[4 + 2 * k] = *translucent as usize;
         }
         marks
     }
@@ -88,6 +96,7 @@ impl Sections {
         resident: &resident::Resident<super::SectionGpu>,
         draws: &mut Vec<[u32; 5]>,
         pages: &mut Vec<(u32, Option<u32>)>,
+        index_quads: u32,
         mut instance: u32,
     ) {
         for (visible, at) in self.visible.iter().zip(&mut self.draws) {
@@ -103,10 +112,17 @@ impl Sections {
             let translucent = draws.len() as u32;
             for (i, v) in visible.iter().enumerate().rev() {
                 let s = resident.get(v.slot);
-                if let Some((index_page, index_start)) = s.sorted_indices {
+                if s.translucent > 0 {
                     let (page, first) = s.translucent_at;
+                    let (index_page, index_start) = match s.sorted_indices {
+                        Some((p, off)) => (p, off as u32),
+                        None if s.translucent <= index_quads => {
+                            (super::UNSORTED_TRANSLUCENT_INDEX, 0)
+                        }
+                        None => continue,
+                    };
                     let i = instance + i as u32;
-                    draws.push([s.translucent * 6, 1, index_start as u32, first as u32, i]);
+                    draws.push([s.translucent * 6, 1, index_start, first as u32, i]);
                     pages.push((page, Some(index_page)));
                 }
             }
@@ -127,9 +143,9 @@ fn view_sections<T>(
     radius: i32,
     out: &mut Vec<resident::Visible>,
 ) {
-    let own = Frustum {
-        planes: frustum(ViewCamera::new(view, view.camera, far).own_view_proj),
-    };
+    let own = Frustum::new(frustum(
+        ViewCamera::new(view, view.camera, far).own_view_proj,
+    ));
     sections.visible(view.camera, radius, &own, |_| true, |_, _| false, out);
     for v in out.iter_mut() {
         v.origin = resident::origin(v.key, sections.min_y(), frame_camera)
@@ -162,12 +178,15 @@ impl Renderer {
         frustum: Frustum,
     ) -> JoinedFrusta {
         let max_side = self.world_view_side;
+        let cube = self.cube_view(camera);
         let sections = &mut self.world_views.sections;
-        sections.ask(max_side);
+        sections.ask(max_side, cube);
         sections.asked = true;
-        let views = sections.views.views().iter().map(|v| Frustum {
-            planes: super::frustum(ViewCamera::new(v, camera, far).view_proj),
-        });
+        let views = sections
+            .views
+            .views()
+            .iter()
+            .map(|v| Frustum::new(super::frustum(ViewCamera::new(v, camera, far).view_proj)));
         let seen = JoinedFrusta::new(frustum, views);
         sections.seen = Some(seen);
         seen
@@ -188,6 +207,9 @@ impl Renderer {
         frame: &Frame,
         radius: i32,
     ) {
+        let cube = (!frame.title)
+            .then(|| self.cube_view(frame.camera))
+            .flatten();
         let sections = &mut self.world_views.sections;
         if frame.title && sections.asked {
             sections
@@ -196,7 +218,7 @@ impl Renderer {
         } else if frame.title {
             sections.views.begin(self.world_view_side);
         } else if !sections.asked {
-            sections.ask(self.world_view_side);
+            sections.ask(self.world_view_side, cube);
         }
         sections.asked = false;
         let views = sections.views.views();

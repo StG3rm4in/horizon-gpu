@@ -4,12 +4,14 @@ La génération du monde sur le GPU et un tick serveur accéléré, pour Horizon
 
 [English](README.md)
 
-Ce dépôt est un fork d'[Horizon](https://github.com/horizon-rust/horizon), une réimplémentation en Rust de Minecraft: Java Edition 26.3 avec un client, un serveur et un lanceur. Le fork vise à préserver la génération du monde de vanilla et le comportement du tick en série en mode `exact`.
+Ce dépôt est un fork d'[Horizon](https://github.com/horizon-rust/horizon), une réimplémentation en Rust de Minecraft: Java Edition 26.4.1 avec un client, un serveur et un lanceur. Le fork vise à préserver la génération du monde de vanilla et le comportement du tick en série en mode `exact`.
 
-1. **La génération du monde sur le GPU.** Dans l'Overworld, NVIDIA CUDA peut calculer la densité finale, les aquifères, le beardifier, les règles de surface, une partie de la génération des minerais, les cellules des géodes d'améthyste, le creusement des grottes, la lumière des chunks générés, les sections compactes et les biomes multi-bruit. Le Nether prend aussi en charge sur GPU la densité, le creusement, les règles de surface et les biomes. L'End prend en charge la densité sur GPU. Dans ces deux dimensions, le sélecteur global de fluides remplace les aquifères actifs. Les biomes de l'End et les sections compactes du Nether restent sur le CPU. Voir les [notes sur le Nether et l'End](../crates/horizon-gpu/NETHER_END.md).
+1. **La génération du monde sur le GPU.** Dans l'Overworld, NVIDIA CUDA peut calculer la densité finale, les aquifères, le beardifier, une partie de la génération des minerais, les cellules des géodes d'améthyste, le creusement des grottes, la lumière des chunks générés et les biomes multi-bruit. Le Nether prend aussi en charge sur GPU la densité, le creusement et les biomes. L'End prend en charge la densité sur GPU ; ses biomes restent sur le CPU. Dans ces deux dimensions, le sélecteur global de fluides remplace les aquifères actifs. **Les règles de surface et les sections compactes restent pour l'instant sur le CPU, dans toutes les dimensions** : Minecraft 26.4 remplit, habille et creuse chaque colonne en un seul parcours, et les noyaux du fork pour ces deux étapes suivent encore l'étape de surface séparée de 26.3. Voir les [notes sur le Nether et l'End](../crates/horizon-gpu/NETHER_END.md).
 2. **Un tick du serveur dédié plus rapide.** Le fork mesure les performances avec 100 bots de charge et compare des builds d'Horizon tick par tick dans des scènes contrôlées.
 
 ## Résultats
+
+**Tous les chiffres ci-dessous ont été mesurés sur Minecraft 26.3.** Rien n'a été mesuré depuis le passage à 26.4.1. Les règles de surface et les sections compactes tournaient alors sur le GPU et tournent maintenant sur le CPU, et la génération CPU de l'amont a changé elle aussi : ces chiffres ne donnent donc pas la vitesse du build actuel.
 
 Le serveur de mesure est équipé d'un Intel i5-10600K (6 cœurs, 12 threads), de 32 Go de mémoire en double canal et d'une NVIDIA RTX 3080.
 
@@ -39,15 +41,15 @@ Les mesures des 23 et 24 novembre utilisent 100 bots avec le comportement `mixed
 
 ## Comment l'exactitude est vérifiée
 
-- **Génération du monde.** `tools/test_chunk_generation_parity.py` compare des chunks échantillonnés à un oracle Java qui utilise le JAR du serveur vanilla. Le projet a relevé zéro différence sur les chemins CPU et GPU pour un échantillon de 785 chunks couvrant 27 biomes et 74 sites de structures, avec la graine 12345 et un site de régression dans le Nether. `tools/gpu_worldgen.py probe` compare les sorties CPU et GPU sur des zones échantillonnées dans les trois dimensions, et la densité fait aussi l'objet d'un autotest au démarrage en plus des modes de comparaison par étape. Ces contrôles vérifient les chunks et zones échantillonnés, et non une équivalence universelle avec vanilla ni la reproductibilité des mondes sauvegardés d'une exécution à l'autre. Voir le [guide des bancs et des vérifications](../crates/horizon-gpu/BENCHMARKS.md).
+- **Génération du monde.** `tools/test_chunk_generation_parity.py` compare des chunks échantillonnés à un oracle Java qui utilise le JAR du serveur vanilla. Sur Minecraft 26.4.1, le projet a relevé zéro différence sur les chemins CPU et GPU pour un échantillon de 785 chunks couvrant 27 biomes et 74 sites de structures, avec la graine 12345 et un site de régression dans le Nether. Horizon de l'amont, pur et sur CPU, sert de seconde référence : les sorties de 73 zones (trois dimensions, deux graines, et les types de monde amplifié et à grands biomes) sont identiques avec toutes les étapes prises en charge sur le GPU. `tools/gpu_worldgen.py probe` compare les sorties CPU et GPU sur des zones échantillonnées dans les trois dimensions, et la densité fait aussi l'objet d'un autotest au démarrage en plus des modes de comparaison par étape. Une étape ne tourne que sur la version de Minecraft où ses noyaux ont été comparés (`crates/horizon-gpu/src/proved.rs`) ; sur toute autre, elle reste sur le CPU et le journal dit pourquoi. Ces contrôles vérifient les chunks et zones échantillonnés, et non une équivalence universelle avec vanilla ni la reproductibilité des mondes sauvegardés d'une exécution à l'autre. Voir le [guide des bancs et des vérifications](../crates/horizon-gpu/BENCHMARKS.md).
 - **Tick du serveur.** Le moteur du serveur dédié intègre un harnais d'empreintes (`tools/tick_digest.py`, piloté par `HORIZON_TICK_DIGEST`). Les passages de validation couvrent 600 ticks et 100 joueurs simulés sur deux scènes — vol en créatif de jour dans l'Overworld, et survie en difficulté élevée la nuit avec combats, générateurs, dangers et passages dans le Nether et l'End — avec des vérifications complètes des blocs et de la lumière des sections tous les 50 ticks. L'empreinte hache une sélection d'état des niveaux qui tickent et des entités suivies : état des générateurs aléatoires, écritures de blocs enregistrées, ticks planifiés de blocs et de fluides, chunks chargés, NBT normalisé des block entities, données de sauvegarde des joueurs suivis et paquets normalisés de la scène. **Il s'agit d'un contrôle de régression entre builds d'Horizon dans le même mode (série contre série, `exact` contre `exact`), pas d'une comparaison avec vanilla** ; la parité vanilla est vérifiée sur la génération du monde avec l'oracle Java ci-dessus.
 
 ## Ce qui a été optimisé
 
 - Les étapes GPU de la génération passent par le CPU lorsque le moteur CUDA est indisponible ou lorsque le travail sort du domaine pris en charge. En dehors de la génération des chunks, le GPU peut aussi traiter des recherches de biomes et des rayons d'exposition aux explosions.
 - La génération et la sauvegarde sur CPU bénéficient de chemins accélérés pour les décorations, de l'écriture NBT directe des chunks et du stockage en ligne des petites listes d'identifiants des palettes.
-- Le tick utilise des chemins rapides pour les mobs immobiles sur des blocs pleins, les contacts avec les blocs et certains tests de proximité des block entities. Il utilise aussi des masques compacts pour les ticks aléatoires, réutilise des calculs au sein des passes d'apparition naturelle et partage les corps de collision des joueurs entre les tours des mobs, ce qui réduit les recherches et les allocations dans les chemins les plus sollicités.
-- Le build peut utiliser l'optimisation guidée par profil (PGO). Lors de la comparaison en mode `exact` du 24 novembre, la durée moyenne a baissé d'environ 12 % sur les passages appariés. Sous Linux, le thread du tick dédié peut aussi être épinglé.
+- Le tick utilise des chemins rapides pour les mobs immobiles sur des blocs pleins et certains tests de proximité des block entities, et réutilise des calculs au sein des passes d'apparition naturelle, ce qui réduit les recherches et les allocations dans les chemins les plus sollicités. Pour les contacts avec les blocs, les masques des ticks aléatoires et les corps de collision des joueurs, le fork utilise désormais les versions de l'amont.
+- Le build peut utiliser l'optimisation guidée par profil (PGO). Lors de la comparaison en mode `exact` du 24 novembre (Minecraft 26.3), la durée moyenne a baissé d'environ 12 % sur les passages appariés. Sous Linux, le thread du tick dédié peut aussi être épinglé.
 
 ## Branches
 
@@ -63,17 +65,21 @@ Suivre le [README de l'amont](../README.md) pour l'installation. Le build du jeu
 
 | Variable | Valeurs | Prérequis / Priorité | Effet |
 |---|---|---|---|
-| `HORIZON_GPU_DENSITY` | `1`, `wait` | Moteur d'exécution CUDA | Active la densité finale prise en charge sur GPU (avec aquifères et beardifier) ; `1` compile en arrière-plan avec repli CPU entre-temps, `wait` attend l'initialisation |
-| `HORIZON_GPU_SURFACE` | `1` | Remplissage GPU | Active les règles de surface prises en charge sur GPU |
-| `HORIZON_GPU_SECTIONS` | `1` | Chemin de surface GPU (`HORIZON_GPU_SURFACE`) | Active les sections compactes sur GPU |
-| `HORIZON_GPU_CAVES` | `1` | `HORIZON_GPU_DENSITY` pour la matière des cellules creusées | Active le creusement pris en charge sur GPU (les masques peuvent tourner sans densité GPU) |
-| `HORIZON_GPU_ORES` | `1` | Moteur d'exécution CUDA | Active les travaux pris en charge sur les amas et filons souterrains de minerais sur GPU |
+| `HORIZON_GPU_DENSITY` | `1`, `wait`, `test` | Moteur d'exécution CUDA | Active la densité finale prise en charge sur GPU (avec aquifères et beardifier) ; `1` compile en arrière-plan avec repli CPU entre-temps, `wait` attend l'initialisation ; `test` compare les densités et les aquifères au CPU, qui construit les chunks |
+| `HORIZON_GPU_SURFACE`, `HORIZON_GPU_SECTIONS` | — | — | Sans effet sur Minecraft 26.4.1 : les règles de surface et les sections compactes restent sur le CPU, et le journal le dit |
+| `HORIZON_GPU_CAVES` | `1`, `test` | `HORIZON_GPU_DENSITY` pour la matière des cellules creusées | Active le creusement pris en charge sur GPU (les masques peuvent tourner sans densité GPU) |
+| `HORIZON_GPU_ORES` | `1`, `test` | Moteur d'exécution CUDA | Active les travaux pris en charge sur les amas et filons souterrains de minerais sur GPU |
 | `HORIZON_GPU_GEODES` | `1`, `test` | Moteur d'exécution CUDA | Active le classement sur GPU des cellules des géodes d'améthyste (décoration `minecraft:amethyst_geode` seulement ; les autres géodes restent sur le CPU) ; `test` compare chaque cellule au CPU |
-| `HORIZON_GPU_LIGHT` | `1` | Moteur d'exécution CUDA | Active le calcul de lumière sur GPU pour les chunks nouvellement générés |
-| `HORIZON_GPU_BIOMES` | `1` | Moteur d'exécution CUDA | Active les biomes multi-bruit sur GPU pour les sources admissibles |
-| `HORIZON_GPU_LOCATE` | `1` | Moteur d'exécution CUDA | Active les recherches de biomes prises en charge sur GPU (dont `/locate biome`) |
-| `HORIZON_GPU_TNT` | `1` | Moteur d'exécution CUDA | Laisse un modèle de coût choisir CUDA pour les rayons d'exposition aux explosions |
-| `HORIZON_PARALLEL_TICK` | `exact`, `0` | — | `exact` partage le travail compatible tout en conservant les flux aléatoires du chemin série ; `0` sélectionne le tick en série |
+| `HORIZON_GPU_LIGHT` | `1`, `test` | Moteur d'exécution CUDA | Active le calcul de lumière sur GPU pour les chunks nouvellement générés |
+| `HORIZON_GPU_BIOMES` | `1`, `test` | Moteur d'exécution CUDA | Active les biomes multi-bruit sur GPU pour les sources admissibles |
+| `HORIZON_GPU_LOCATE` | `1`, `test` | Moteur d'exécution CUDA | Active les recherches de biomes prises en charge sur GPU (dont `/locate biome`) |
+| `HORIZON_GPU_TNT` | `1`, `test` | Moteur d'exécution CUDA | Laisse un modèle de coût choisir CUDA pour les rayons d'exposition aux explosions |
+
+Dans le mode `test` de chaque étape, les résultats du GPU sont comparés à ceux du CPU, qui sont ceux utilisés ; le journal compte les écarts.
+
+| Variable | Valeurs | Prérequis / Priorité | Effet |
+|---|---|---|---|
+| `HORIZON_PARALLEL_TICK` | `exact`, `0`, ou `1`, `auto`, `verify` de l'amont | Prioritaire sur `[engine] parallel_tick` | `exact` partage le travail compatible tout en conservant les flux aléatoires du chemin série ; `0` sélectionne le tick en série ; les autres sont décrits dans [hosting](../docs/hosting.md) |
 | `HORIZON_TICK_CPU` | `<cpu>` | Serveur dédié Linux ; `HORIZON_SERVER_CORE=1` est prioritaire | Épingle le thread du tick dédié sur un cœur CPU |
 
 **Utiliser `parallel-mobs` :** La branche `parallel-mobs` ajoute en option les îlots de mobs et l'apparition naturelle en couloirs sur des threads auxiliaires. Compiler avec `horizon-client/upstream-parallel-mob-islands` (qui implique `upstream-parallel-mobs`) pour les deux, ou `horizon-client/upstream-parallel-mobs` pour les couloirs d'apparition seuls, et activer à l'exécution avec `HORIZON_PARALLEL_TICK=1`, `[engine] parallel_tick = true` dans `server.toml`, ou les réglages Parallel Tick en solo. Ces chemins peuvent utiliser des flux aléatoires par mob ou par chunk hors parité `exact` (et peuvent donc diverger des tirages du mode série et de vanilla) ; sur cette branche, `HORIZON_PARALLEL_TICK=verify` vérifie les ticks à plusieurs groupes admissibles face à une référence à un seul groupe avec graines rejouées.

@@ -220,13 +220,28 @@ impl Text {
     pub fn literal(value: impl Into<String>) -> Self {
         Self::new(TextContent::Literal(value.into()))
     }
-    /// A translatable component. The key and arguments remain unresolved data.
-    pub fn translate(key: impl Into<String>, arguments: Vec<Text>) -> Self {
+    fn translatable(
+        key: impl Into<String>,
+        fallback: Option<String>,
+        arguments: Vec<Text>,
+    ) -> Self {
         Self::new(TextContent::Translatable {
             key: key.into(),
-            fallback: None,
+            fallback,
             arguments,
         })
+    }
+    /// A translatable component. The key and arguments remain unresolved data.
+    pub fn translate(key: impl Into<String>, arguments: Vec<Text>) -> Self {
+        Self::translatable(key, None, arguments)
+    }
+    /// A translatable component with a fallback template used when the key is absent.
+    pub fn translate_with_fallback(
+        key: impl Into<String>,
+        fallback: impl Into<String>,
+        arguments: Vec<Text>,
+    ) -> Self {
+        Self::translatable(key, Some(fallback.into()), arguments)
     }
     /// Append a child without flattening its style or translation.
     pub fn append(mut self, child: Text) -> Self {
@@ -237,6 +252,67 @@ impl Text {
     pub fn with_style(mut self, style: TextStyle) -> Self {
         self.style = style;
         self
+    }
+
+    /// The characters of this component and its children, with no styling, as Adventure's
+    /// `PlainTextComponentSerializer` writes them, apart from translation placeholders (below). A component's own content comes first, then
+    /// its children in order.
+    ///
+    /// A translation has no language file here: its `fallback` template is used with each `%s`
+    /// replaced by the plain text of the next argument, and without a fallback the key is used. Only a
+    /// plain `%s` is replaced: `%1$s` and `%%` stay as written, unlike `render`, so for those forms
+    /// the result is not what Adventure's serializer gives.
+    /// A selector gives its pattern (it is not resolved), a keybind its key name; a score, an NBT
+    /// path and an inline object give nothing, as they need the game's context to resolve.
+    /// Styles, click and hover events are left out.
+    pub fn plain(&self) -> String {
+        // Translation arguments and children share one explicit work stack, so nesting depth
+        // never grows the call stack.
+        enum Work<'a> {
+            Text(&'a Text),
+            Str(&'a str),
+        }
+        let mut out = String::new();
+        let mut pending = vec![Work::Text(self)];
+        while let Some(work) = pending.pop() {
+            let text = match work {
+                Work::Str(piece) => {
+                    out.push_str(piece);
+                    continue;
+                }
+                Work::Text(text) => text,
+            };
+            // Pushed last-first: the content's own parts, then the children, pop in order.
+            let mut ahead = Vec::new();
+            match &text.content {
+                TextContent::Literal(value) => out.push_str(value),
+                TextContent::Translatable {
+                    key,
+                    fallback,
+                    arguments,
+                } => match fallback {
+                    Some(template) => {
+                        let mut arguments = arguments.iter();
+                        let mut rest = template.as_str();
+                        while let Some(at) = rest.find("%s") {
+                            ahead.push(Work::Str(&rest[..at]));
+                            if let Some(argument) = arguments.next() {
+                                ahead.push(Work::Text(argument));
+                            }
+                            rest = &rest[at + 2..];
+                        }
+                        ahead.push(Work::Str(rest));
+                    }
+                    None => out.push_str(key),
+                },
+                TextContent::Keybind(name) => out.push_str(name),
+                TextContent::Selector { pattern, .. } => out.push_str(pattern),
+                TextContent::Score { .. } | TextContent::Nbt { .. } | TextContent::Object(_) => {}
+            }
+            pending.extend(text.children.iter().rev().map(Work::Text));
+            pending.extend(ahead.into_iter().rev());
+        }
+        out
     }
 }
 
@@ -510,6 +586,108 @@ impl crate::NoBackend for TextFormError {
         Self::Unavailable
     }
 }
+
+impl Text {
+    /// The component as plain text on a server, styles dropped: a translation takes its
+    /// template from [`ServerHost::translate`](crate::ServerHost) (else its `fallback`, else
+    /// its key) and fills `%s`, `%1$s` and `%%` from the arguments, as Java's
+    /// `TranslatableContents` does; children follow. A keybind renders as its name and a
+    /// selector as its pattern. A score, NBT value or inline object has nothing to show
+    /// without the game's component context and renders as nothing. The result stops at
+    /// 1 MiB and the walk at 32 levels.
+    pub fn render(&self, host: &dyn crate::ServerHost) -> String {
+        let mut out = String::new();
+        render_into(self, host, &mut out, 0);
+        out
+    }
+}
+
+const RENDER_MAX_BYTES: usize = 1 << 20;
+const RENDER_MAX_DEPTH: usize = 32;
+
+fn render_push(out: &mut String, s: &str) {
+    let room = RENDER_MAX_BYTES.saturating_sub(out.len());
+    let mut end = s.len().min(room);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&s[..end]);
+}
+
+fn render_into(text: &Text, host: &dyn crate::ServerHost, out: &mut String, depth: usize) {
+    if depth > RENDER_MAX_DEPTH || out.len() >= RENDER_MAX_BYTES {
+        return;
+    }
+    match &text.content {
+        TextContent::Literal(value) => render_push(out, value),
+        TextContent::Translatable {
+            key,
+            fallback,
+            arguments,
+        } => {
+            let template = host
+                .translate(key)
+                .or_else(|| fallback.clone())
+                .unwrap_or_else(|| key.clone());
+            let args: Vec<String> = arguments
+                .iter()
+                .map(|argument| {
+                    let mut rendered = String::new();
+                    render_into(argument, host, &mut rendered, depth + 1);
+                    rendered
+                })
+                .collect();
+            render_template(&template, &args, out);
+        }
+        TextContent::Keybind(name) => render_push(out, name),
+        TextContent::Selector { pattern, .. } => render_push(out, pattern),
+        TextContent::Score { .. } | TextContent::Nbt { .. } | TextContent::Object(_) => {}
+    }
+    for child in &text.children {
+        render_into(child, host, out, depth + 1);
+    }
+}
+
+/// `TranslatableContents.decomposeTemplate`: `%s`, `%n$s` and `%%`; any other `%` stays.
+fn render_template(template: &str, args: &[String], out: &mut String) {
+    let mut next = 0usize;
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            let mut buf = [0u8; 4];
+            render_push(out, c.encode_utf8(&mut buf));
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+            digits.push(d);
+            chars.next();
+        }
+        match chars.next() {
+            Some('%') if digits.is_empty() => render_push(out, "%"),
+            Some('$') if !digits.is_empty() => {
+                if chars.next() == Some('s') {
+                    let index = digits.parse::<usize>().unwrap_or(1).saturating_sub(1);
+                    render_push(out, args.get(index).map_or("", String::as_str));
+                }
+            }
+            Some('s') if digits.is_empty() => {
+                render_push(out, args.get(next).map_or("", String::as_str));
+                next += 1;
+            }
+            Some(other) => {
+                render_push(out, "%");
+                render_push(out, &digits);
+                let mut buf = [0u8; 4];
+                render_push(out, other.encode_utf8(&mut buf));
+            }
+            None => render_push(out, "%"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_tests;
 
 impl Text {
     /// Validate component paths, opaque NBT containers and typed profile fields
@@ -1034,288 +1212,7 @@ impl TryFrom<TextForm> for Text {
     }
 }
 
+pub(crate) mod json;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn named(name: &str) -> TextProfile {
-        TextProfile {
-            name: Some(name.into()),
-            ..Default::default()
-        }
-    }
-    #[test]
-    fn recursive_fields_styles_and_metadata_survive_typed_rows() {
-        let mut root =
-            Text::translate("key", vec![Text::literal("first"), Text::literal("second")]);
-        let mut player = Text::new(TextContent::Object(TextObject::Player {
-            profile: TextProfile {
-                name: Some("Test".into()),
-                id: Some([1, 2]),
-                properties: vec![TextProfileProperty {
-                    name: "textures".into(),
-                    value: "data".into(),
-                    signature: Some("signed".into()),
-                    metadata: Tag::compound([("property-extra", Tag::Int(8))]),
-                }],
-                metadata: Tag::compound([(
-                    "future-profile",
-                    Tag::List(vec![Tag::String("kept".into())]),
-                )]),
-            },
-            hat: false,
-            fallback: Some(Box::new(Text::translate("head", vec![]))),
-        }));
-        player.style.hover = Some(TextHover::Text(Box::new(Text::literal("hover"))));
-        let mut atlas = Text::new(TextContent::Object(TextObject::Atlas {
-            atlas: "minecraft:blocks".into(),
-            sprite: "test:icon".into(),
-            fallback: None,
-        }));
-        atlas.style.hover = Some(TextHover::Entity {
-            kind: "test:entity".into(),
-            id: [3, 4],
-            name: Some(Box::new(Text::literal("name"))),
-        });
-        root.children = vec![
-            Text::new(TextContent::Selector {
-                pattern: "@a".into(),
-                separator: Some(Box::new(Text::literal(", "))),
-            }),
-            Text::new(TextContent::Nbt {
-                path: "x".into(),
-                interpret: true,
-                source: TextNbtSource::Storage("test:data".into()),
-                separator: Some(Box::new(Text::literal("/"))),
-            }),
-            player,
-            atlas,
-        ];
-        root.style.bold = Some(false);
-        root.metadata = Tag::compound([("future", Tag::Byte(7))]);
-        root.style.metadata = Tag::compound([("future-style", Tag::IntArray(vec![1, 2]))]);
-        let form = TextForm::try_from(&root).unwrap();
-        assert!(matches!(
-            form.nodes[0].content,
-            TextNodeContent::Translatable { .. }
-        ));
-        assert_eq!(Text::try_from(form).unwrap(), root);
-    }
-    #[test]
-    fn malformed_relations_duplicates_and_missing_hover_markers_refuse() {
-        let form =
-            TextForm::try_from(&Text::literal("root").append(Text::literal("child"))).unwrap();
-        for relation in [
-            TextRelation::Argument,
-            TextRelation::Separator,
-            TextRelation::Fallback,
-            TextRelation::HoverText,
-            TextRelation::HoverEntityName,
-        ] {
-            let mut bad = form.clone();
-            bad.nodes[1].relation = relation;
-            assert_eq!(Text::try_from(bad), Err(TextFormError::Malformed));
-        }
-        for parent in [Some(0), Some(1), None] {
-            let mut bad = form.clone();
-            bad.nodes[1].parent = parent;
-            if parent == Some(0) {
-                continue;
-            }
-            assert_eq!(Text::try_from(bad), Err(TextFormError::Malformed));
-        }
-        let mut bad = form.clone();
-        bad.nodes[0].parent = Some(0);
-        assert_eq!(Text::try_from(bad), Err(TextFormError::Malformed));
-        let mut valid = form;
-        valid.nodes[0].style.hover = Some(TextNodeHover::Text);
-        valid.nodes[1].relation = TextRelation::HoverText;
-        assert!(Text::try_from(valid.clone()).is_ok());
-        let mut duplicate = valid.clone();
-        duplicate.nodes.push(valid.nodes[1].clone());
-        assert_eq!(Text::try_from(duplicate), Err(TextFormError::Malformed));
-        valid.nodes.pop();
-        assert_eq!(Text::try_from(valid), Err(TextFormError::Malformed));
-    }
-    #[test]
-    fn fallback_absence_and_component_styles_remain_distinct() {
-        for fallback in [
-            None,
-            Some(Text::literal("styled").with_style(TextStyle {
-                bold: Some(false),
-                ..Default::default()
-            })),
-            Some(Text::translate("test.head", vec![])),
-        ] {
-            for player in [true, false] {
-                let object = if player {
-                    TextObject::Player {
-                        profile: named("Test"),
-                        hat: true,
-                        fallback: fallback.clone().map(Box::new),
-                    }
-                } else {
-                    TextObject::Atlas {
-                        atlas: "minecraft:blocks".into(),
-                        sprite: "test:icon".into(),
-                        fallback: fallback.clone().map(Box::new),
-                    }
-                };
-                let text = Text::new(TextContent::Object(object));
-                assert_eq!(
-                    Text::try_from(TextForm::try_from(&text).unwrap()).unwrap(),
-                    text
-                );
-            }
-        }
-    }
-    #[test]
-    fn profile_limits_cover_both_vanilla_property_codecs() {
-        let mut profile = named("Test");
-        profile.properties = (0..17)
-            .map(|_| TextProfileProperty {
-                name: "textures".into(),
-                value: "v".into(),
-                ..Default::default()
-            })
-            .collect();
-        let text = |profile| {
-            Text::new(TextContent::Object(TextObject::Player {
-                profile,
-                hat: true,
-                fallback: None,
-            }))
-        };
-        assert!(TextForm::try_from(&text(profile.clone())).is_ok()); // one unsigned map key, not17 signed entries
-        profile.properties[0].signature = Some("signed".into());
-        assert_eq!(
-            TextForm::try_from(&text(profile.clone())),
-            Err(TextFormError::Malformed)
-        );
-        profile.properties.clear();
-        profile.name = Some("seventeen-chars!!!".into());
-        assert_eq!(
-            TextForm::try_from(&text(profile)),
-            Err(TextFormError::Malformed)
-        );
-    }
-    fn nested_tag(depth: usize) -> Tag {
-        (0..depth).fold(Tag::Byte(7), |t, _| Tag::List(vec![t]))
-    }
-    #[test]
-    fn every_opaque_slot_obeys_the_512_container_boundary() {
-        for depth in [512, 513] {
-            for slot in 0..7 {
-                let mut text = Text::literal("root");
-                let metadata = || Tag::compound([("test:deep", nested_tag(depth - 1))]);
-                match slot {
-                    0 => text.metadata = metadata(),
-                    1 => text.style.metadata = metadata(),
-                    2 | 3 => {
-                        let mut profile = named("Test");
-                        if slot == 2 {
-                            profile.metadata = metadata();
-                        } else {
-                            let property = TextProfileProperty {
-                                name: "textures".into(),
-                                value: "value".into(),
-                                metadata: metadata(),
-                                ..Default::default()
-                            };
-                            profile.properties.push(property);
-                        }
-                        text.content = TextContent::Object(TextObject::Player {
-                            profile,
-                            hat: true,
-                            fallback: None,
-                        });
-                    }
-                    4 => {
-                        text.style.click = Some(TextClick::Custom {
-                            id: "test:x".into(),
-                            payload: Some(nested_tag(depth)),
-                        })
-                    }
-                    5 => text.style.click = Some(TextClick::ShowDialog(nested_tag(depth))),
-                    _ => {
-                        text.style.hover = Some(TextHover::Item {
-                            id: "minecraft:stone".into(),
-                            count: 1,
-                            components: Some(nested_tag(depth)),
-                        })
-                    }
-                }
-                let form = TextForm::try_from(&text);
-                if depth == 512 {
-                    assert_eq!(Text::try_from(form.unwrap()).unwrap(), text, "slot {slot}");
-                } else {
-                    assert_eq!(form, Err(TextFormError::TooDeep), "slot {slot}");
-                }
-            }
-        }
-        let mut row = TextNode::new(TextNodeContent::Literal("root".into()));
-        row.metadata = Tag::compound([("test:deep", nested_tag(512))]);
-        assert_eq!(
-            Text::try_from(TextForm { nodes: vec![row] }),
-            Err(TextFormError::TooDeep)
-        );
-    }
-    #[test]
-    fn mixed_component_and_tag_depths_have_no_100_container_gap() {
-        std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(|| {
-                let mut tree = Text::literal("leaf");
-                tree.metadata = Tag::compound([("deep", nested_tag(511))]);
-                tree.style.metadata = Tag::compound([("deep-style", nested_tag(511))]);
-                tree.style.click = Some(TextClick::Custom {
-                    id: "test:click".into(),
-                    payload: Some(nested_tag(512)),
-                });
-                tree.style.hover = Some(TextHover::Item {
-                    id: "test:item".into(),
-                    count: 1,
-                    components: Some(nested_tag(512)),
-                });
-                for _ in 1..512 {
-                    tree = Text::literal("parent").append(tree);
-                }
-                let form = TextForm::try_from(&tree).unwrap();
-                assert_eq!(form.nodes.len(), 512);
-                let decoded = Text::try_from(form).unwrap();
-                let mut leaf = &decoded;
-                for _ in 1..512 {
-                    leaf = &leaf.children[0];
-                }
-                assert!(matches!(leaf.metadata.get("deep"), Some(Tag::List(_))));
-                let too_deep = Text::literal("root").append(tree);
-                assert_eq!(TextForm::try_from(&too_deep), Err(TextFormError::TooDeep));
-                std::mem::forget(too_deep);
-                std::mem::forget(decoded);
-                let mut bad = TextNode::new(TextNodeContent::Literal("bad".into()));
-                bad.metadata = Tag::compound([("deep", nested_tag(4096))]);
-                // The consuming decoder must iteratively release refused input too.
-                assert_eq!(
-                    Text::try_from(TextForm { nodes: vec![bad] }),
-                    Err(TextFormError::TooDeep)
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-    #[test]
-    fn opaque_nonfinite_and_surrogates_are_data_until_json_emission() {
-        let mut text = Text::literal("data");
-        text.metadata = Tag::compound([
-            ("number", Tag::Float(f32::NAN.to_bits())),
-            (
-                "string",
-                Tag::String(horizon_core::nbt::JavaString(vec![0xd800])),
-            ),
-        ]);
-        assert_eq!(
-            Text::try_from(TextForm::try_from(&text).unwrap()).unwrap(),
-            text
-        );
-    }
-}
+mod tests;

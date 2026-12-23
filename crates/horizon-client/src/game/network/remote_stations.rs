@@ -23,8 +23,12 @@ impl Game<'_> {
     ) {
         if let Some(r) = self.remote.as_mut() {
             r.menu.set(Some((container, menu)));
+            r.menu_state_id = 0;
             r.set_menu_title(Some(title));
         }
+        self.mount_menu_reset();
+        self.book = None;
+        self.mod_screen = None;
         self.craft_size = 2;
         self.container = None;
         self.station = Some(Station::new_kind(kind, pos));
@@ -46,7 +50,9 @@ impl Game<'_> {
 
     /// The server set station slot `internal`: the client menu's
     /// `Slot.set` runs its container's `setChanged`, so the loom lists the
-    /// patterns its inputs allow and the stonecutter the recipes of its input.
+    /// patterns its inputs allow, the stonecutter the recipes of its input and
+    /// the merchant the offer its payment buys, which a result take uses up
+    /// (`MerchantContainer.updateSellItem`).
     pub(super) fn remote_station_slot_changed(&mut self, internal: usize) {
         if !self.station.as_ref().is_some_and(|s| {
             matches!(
@@ -57,6 +63,7 @@ impl Game<'_> {
                     | Kind::Anvil
                     | Kind::Smithing
                     | Kind::Cartography
+                    | Kind::Merchant
             )
         }) {
             return;
@@ -92,6 +99,7 @@ impl Game<'_> {
             (Kind::Loom, 0) => s.loom.selected = usize::try_from(value).ok(),
             // StonecutterMenu.selectedRecipeIndex.
             (Kind::Stonecutter, 0) => s.selected = usize::try_from(value).ok(),
+            (Kind::Smithing, 0) => s.smithing_error = value != 0,
             // AnvilMenu.cost. A cost outside this short is corrected by
             // `remote_anvil_wide_cost`, which arrives after this packet.
             (Kind::Anvil, 0) => s.anvil.cost = i32::from(value),

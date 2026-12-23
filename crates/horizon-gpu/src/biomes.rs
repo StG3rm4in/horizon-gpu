@@ -4,7 +4,7 @@
 //! climate column by column, `kbi_search` searches each quart in the climate tree without a
 //! starting point, then `kbi_order` applies, chunk by chunk and in fill order, the previous search
 //! result (`ClimateSearch::last`). The CPU builds each `BiomeChunk` from the region.
-use super::{Context, codegen, context, load_module, priority_stream};
+use super::{Context, Stage, codegen, context, load_module, priority_stream, proved};
 use crate::cuda::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
     PushKernelArg,
@@ -120,6 +120,7 @@ impl BiomeGpu {
         height: i32,
         region: i32,
     ) -> Result<Self, String> {
+        proved::admit(Stage::Biomes)?;
         let (n, ne) = (tree.links.len(), tree.entry_ids.len());
         if n == 0 || tree.spaces.len() != n {
             return Err("climate tree".into());

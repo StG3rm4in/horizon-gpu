@@ -5,13 +5,22 @@ use super::Game;
 use horizon_client::legacy_combat;
 
 impl Game<'_> {
-    /// Whether the hits this game resolves follow 1.8.9: legacy rules are on and this game
-    /// is the server (its own server thread, a LAN host, a dedicated server).
+    /// Whether the hits this game resolves follow 1.8.9: the server's legacy rules are on and
+    /// this game is the server (its own server thread, a LAN host, a dedicated server). The rule
+    /// is the server's (`horizon_hooks::server_rules`), not this window's option: a client of a
+    /// server never resolves hits, it only shows them. A server latches it once per tick
+    /// (`tick_server_body`), so a rule toggled mid-attack cannot split one hit between 1.8.9's
+    /// damage and 26.3's sweep or knockback.
     pub(super) fn legacy_rules(&self) -> bool {
-        self.remote.is_none() && self.pvp_legacy_rules()
+        self.remote.is_none()
+            && if self.is_logical_server() {
+                self.legacy_combat.get()
+            } else {
+                self.pvp_legacy_rules()
+            }
     }
 
-    /// `melee_damage` under legacy rules: (damage, attack strength, critical, enchanted).
+    /// `melee_damage_with_admission` under legacy rules: (damage, attack strength, critical, enchanted).
     /// The strength is always full: 1.8.9 had no cooldown.
     pub(super) fn legacy_melee_damage(
         &mut self,
@@ -30,7 +39,8 @@ impl Game<'_> {
         let spin = self.player.as_ref().map_or(0.0, |p| p.auto_spin_attack_dmg);
         let mut base = if spin > 0.0 { spin } else { attribute };
         // A mace's smash: not in 1.8.9, kept as 26.3 adds it.
-        base += self.smash_damage_bonus(target_kind);
+        // The legacy path names no victim entity to take ORIGIN from.
+        base += self.smash_damage_bonus(target_kind, None);
         let enchant = match (&held, living) {
             (Some(s), true) => legacy_combat::enchant_bonus(s.enchantments(), target_kind),
             _ => 0.0,
@@ -53,6 +63,7 @@ impl Game<'_> {
                 "minecraft:attack_damage",
                 1.0,
                 Slot::MainHand,
+                None,
             ) - 1.0
         })
     }

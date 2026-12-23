@@ -31,9 +31,20 @@ pub(super) fn all(
     base: Option<&Diff>,
 ) -> Result<Vec<Section>, Error> {
     let mut parts = vec![phases(view, side, options, base)?];
+    if side == Side::Server
+        && !options.slow
+        && options.thread.is_none()
+        && view.resolve_thread(side, Some("Region workers")).is_ok()
+    {
+        let workers = SummaryOptions {
+            thread: Some("Region workers".into()),
+            ..SummaryOptions::default()
+        };
+        parts.push(phases(view, side, &workers, None)?);
+    }
     parts.extend(super::hot::sections(view, side, options));
     parts.extend([
-        worst(view, side),
+        worst(view, side, options),
         net(view, side),
         gpu(view, side),
         memory(view, side),
@@ -171,16 +182,23 @@ fn phases(
         .unwrap_or(0)
         .clamp(12, NAME_WIDTH_CAP)
         + 2;
-    let share = if side == Side::Client {
+    // `--slow` always reads the main thread's ring, whatever thread was named.
+    let regional = !options.slow && options.thread.as_deref() == Some("Region workers");
+    let share = if regional {
+        "%region"
+    } else if side == Side::Client {
         "%frame"
     } else {
         "%MSPT"
     };
-    let what = if options.slow {
+    let what = if regional {
+        format!("Region workers ({} ticks)", table.units)
+    } else if options.slow {
         format!("slow {unit} phases")
     } else {
         format!("{unit} phases")
     };
+    let width = width.max(what.len());
     let mut lines = vec![Line::heading(match base {
         Some(_) => format!(
             "{:<w$}{:>8}{:>8}  verdict",
@@ -201,7 +219,6 @@ fn phases(
     })];
     for (row, depth) in ordered {
         let wall = table.per_unit(row.wall_ms);
-        let cpu = table.per_unit(row.cpu_ms);
         let id = ids::span(&row.name);
         let label = format!("{}{}", "  ".repeat(depth), row.name);
         let text = if let Some(d) = base {
@@ -213,10 +230,14 @@ fn phases(
             format!("  {label:<width$}{wall:>8.1}{delta:>8}  {verdict:<8}  [{id}]")
         } else {
             let pct = mean.map_or_else(|| "-".to_string(), |m| format!("{:.1}", wall / m * 100.0));
-            format!(
-                "  {label:<width$}{wall:>8.1}{pct:>8}{cpu:>8.1}{:>8.1}   [{id}]",
-                (wall - cpu).max(0.0)
-            )
+            let (cpu, waited) = match row.cpu_ms {
+                Some(cpu_ms) => {
+                    let cpu = table.per_unit(cpu_ms);
+                    (format!("{cpu:.1}"), format!("{:.1}", (wall - cpu).max(0.0)))
+                }
+                None => ("-".to_string(), "-".to_string()),
+            };
+            format!("  {label:<width$}{wall:>8.1}{pct:>8}{cpu:>8}{waited:>8}   [{id}]")
         };
         lines.push(Line::ranked(text, row.wall_ms));
     }
@@ -252,9 +273,10 @@ fn culprits(spans: &[TickSpan]) -> Vec<&TickSpan> {
     shown
 }
 
-fn worst(view: &View, side: Side) -> Vec<Line> {
+fn worst(view: &View, side: Side, options: &SummaryOptions) -> Vec<Line> {
+    let thread = view.resolve_thread(side, options.thread.as_deref()).ok();
     let mut units: Vec<TickUnit> = view
-        .tick_units(side, View::main_unit(side))
+        .thread_units(side, View::main_unit(side), thread)
         .into_iter()
         .filter(|u| u.t >= 0.0)
         .collect();

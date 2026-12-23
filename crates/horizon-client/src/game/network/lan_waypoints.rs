@@ -1,5 +1,7 @@
 //! The locator bar of the players on a served world (lan/waypoints.rs): what
-//! each player looks like to their level's waypoint manager this tick.
+//! each player looks like to their level's waypoint manager this tick, and
+//! the mobs of the level in play (`ServerLevel` tracks every
+//! `WaypointTransmitter` with a transmit range, not only players).
 use super::{Game, commands::Target};
 use horizon_client::{
     items::ItemStack,
@@ -24,19 +26,27 @@ fn transmit_range(
     }
 }
 
-/// A player's computed `waypoint_transmit_range` and `waypoint_receive_range`
+/// A guest's computed `waypoint_transmit_range` and `waypoint_receive_range`
 /// (`LivingEntity.getAttributeValue`), `None` each without a body or the
-/// attribute.
-fn waypoint_attributes(
-    motion: Option<&mut horizon_client::motion::PlayerMotion>,
-) -> [Option<f64>; 2] {
-    let Some(m) = motion else {
+/// attribute. The values are a function of the body's attributes alone, so they are kept
+/// with the attributes' revision (it changes with every write to them) and read again only
+/// when it differs: this ran for every player every tick, two lookups each.
+fn guest_waypoint_attributes(g: &horizon_client::lan::guest::Guest) -> [Option<f64>; 2] {
+    let Some(m) = g.motion.as_deref() else {
         return [None, None];
     };
-    [
-        m.attribute("minecraft:waypoint_transmit_range").ok(),
-        m.attribute("minecraft:waypoint_receive_range").ok(),
-    ]
+    let revision = m.attributes.revision();
+    if let Some((at, ranges)) = g.waypoint_ranges.get()
+        && at == revision
+    {
+        return ranges;
+    }
+    let ranges = [
+        m.attribute_value("minecraft:waypoint_transmit_range"),
+        m.attribute_value("minecraft:waypoint_receive_range"),
+    ];
+    g.waypoint_ranges.set(Some((revision, ranges)));
+    ranges
 }
 
 impl Game<'_> {
@@ -50,26 +60,13 @@ impl Game<'_> {
         };
         let mut players: Vec<(&str, waypoints::Player)> = Vec::new();
         let mut respawned = Vec::new();
-        // `PlayerMotion::attribute` needs `&mut`, which `GuestList` only hands
-        // out per connection: read both ranges first, in the same row order.
-        let conns: Vec<u32> = host
+        for g in host
             .hub
             .guests
             .iter()
             .filter(|g| g.placed && g.participates_online())
-            .map(|g| g.conn)
-            .collect();
-        let ranges: Vec<[Option<f64>; 2]> = conns
-            .iter()
-            .map(|c| waypoint_attributes(host.hub.guests.motion_mut(*c)))
-            .collect();
-        for (g, [transmit, receive]) in host
-            .hub
-            .guests
-            .iter()
-            .filter(|g| g.placed && g.participates_online())
-            .zip(ranges)
         {
+            let [transmit, receive] = guest_waypoint_attributes(g);
             // PlayerList.respawn makes a new ServerPlayer.
             if g.dead {
                 host.waypoint_dead.insert(g.uuid);
@@ -101,13 +98,85 @@ impl Game<'_> {
                             team.color.as_deref().and_then(waypoints::team_rgb),
                         )
                     }),
-                    // `/waypoint modify` and a mod's writes, kept by connection.
-                    icon: self
-                        .cmds
-                        .waypoint_icons
-                        .get(&Target::Guest(g.conn))
-                        .cloned()
-                        .unwrap_or_default(),
+                    icon: g.waypoint_icon.clone(),
+                },
+            ));
+        }
+        // The level in play's mobs: a transmitter with no connection of its
+        // own (it receives nothing) while its transmit range is over 0, as
+        // `ServerLevel.EntityCallbacks` tracks it and an attribute write
+        // (`/attribute`, a mod) untracks it again. Only this level's mobs
+        // are in play here; other levels' are not loaded.
+        let level = self.dim.id();
+        for m in self.mobs.iter().filter(|m| !m.removed) {
+            // The common case first: no map built and a type default of 0
+            // cannot transmit, whatever wrote attributes would have built one.
+            let default = m
+                .kind
+                .attributes
+                .get("minecraft:waypoint_transmit_range")
+                .copied()
+                .unwrap_or(0.0);
+            if default <= 0.0
+                && m.extra.armor_attributes.is_none()
+                && m.extra.live.built().is_none()
+                && !m.extra
+                    .live
+                    .unbuilt_names("minecraft:waypoint_transmit_range")
+            {
+                continue;
+            }
+            if m.is_invisible()
+                || m.extra
+                    .effects
+                    .iter()
+                    .any(|e| e.id == "minecraft:invisibility")
+            {
+                continue;
+            }
+            let transmit =
+                horizon_client::mobs::armor::waypoint_transmit_range(m, &self.motion.attributes);
+            if transmit <= 0.0 {
+                continue;
+            }
+            let Some(uuid4) = self.persist.uuid_of(m.id) else {
+                continue;
+            };
+            let uuid = uuid4
+                .iter()
+                .fold(0u128, |acc, &i| acc << 32 | u128::from(i as u32));
+            players.push((
+                level,
+                waypoints::Player {
+                    uuid,
+                    conn: None,
+                    position: [m.position.x, m.position.y, m.position.z],
+                    spectator: false,
+                    transmit_range: transmit,
+                    receive_range: 0.0,
+                    ranges_known: true,
+                    first_tick: m.first_tick,
+                    view_distance: 0,
+                    team: self
+                        .score
+                        .board
+                        .players_team(&horizon_client::save::uuid_text(uuid4))
+                        .map(|team| {
+                            (
+                                team.name.clone(),
+                                team.color.as_deref().and_then(waypoints::team_rgb),
+                            )
+                        }),
+                    // `/waypoint modify` and a mod's writes, kept by mob id.
+                    icon: if self.cmds.waypoint_icons.is_empty() {
+                        waypoints::Icon::default()
+                    } else {
+                        self.cmds
+                            .waypoint_icons
+                            .get(&Target::Mob(m.id))
+                            .cloned()
+                            .unwrap_or_default()
+                    },
                 },
             ));
         }
@@ -124,18 +193,29 @@ impl Game<'_> {
             }
         }
         levels.sort();
+        // One level (the usual): hand over the players without cloning them.
+        let only_level = levels.len() == 1;
         let mut out = Vec::new();
         for level in levels {
-            let here: Vec<waypoints::Player> = players
-                .iter()
-                .filter(|(l, _)| *l == level)
-                .map(|(_, p)| p.clone())
-                .collect();
-            let away: Vec<(u128, u32)> = players
-                .iter()
-                .filter(|(l, _)| *l != level)
-                .filter_map(|(_, p)| Some((p.uuid, p.conn?)))
-                .collect();
+            let (here, away): (Vec<waypoints::Player>, Vec<(u128, u32)>) = if only_level {
+                let here = std::mem::take(&mut players)
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .collect();
+                (here, Vec::new())
+            } else {
+                let here = players
+                    .iter()
+                    .filter(|(l, _)| *l == level)
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                let away = players
+                    .iter()
+                    .filter(|(l, _)| *l != level)
+                    .filter_map(|(_, p)| Some((p.uuid, p.conn?)))
+                    .collect();
+                (here, away)
+            };
             let manager = host.waypoints.entry(level.clone()).or_default();
             out.extend(manager.tick_level(&here, &away, &respawned, locator_bar));
             // Nobody left in the level: nothing to remember there.

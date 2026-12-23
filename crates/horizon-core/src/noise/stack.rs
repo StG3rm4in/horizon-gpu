@@ -36,10 +36,10 @@ pub trait Noise: Any + std::fmt::Debug + Send + Sync {
         }
         let [sx, sy, sz] = volume.sizes();
         let mut index = 0;
-        for z in 0..sz {
-            let z = f64::from(volume.coordinate(2, z)) * xz_scale;
-            for x in 0..sx {
-                let x = f64::from(volume.coordinate(0, x)) * xz_scale;
+        for x in 0..sx {
+            let x = f64::from(volume.coordinate(0, x)) * xz_scale;
+            for z in 0..sz {
+                let z = f64::from(volume.coordinate(2, z)) * xz_scale;
                 for y in 0..sy {
                     let y = f64::from(volume.coordinate(1, y)) * y_scale;
                     buffer[index] += amplitude * self.get3(x, y, z);
@@ -61,6 +61,15 @@ pub trait Noise: Any + std::fmt::Debug + Send + Sync {
         _needed: &[u64],
     ) -> Result<(), DensityError> {
         self.add_to_volume(buffer, volume, xz_scale, y_scale, amplitude)
+    }
+    /// Evaluates `self.get3(xs[i], ys[i], zs[i])` for `i` in
+    /// `0..out.len().min(xs.len()).min(ys.len()).min(zs.len())`, writing each result to `out[i]`
+    /// bit-for-bit identically to scalar [`Noise::get3`] and leaving any unpaired trailing
+    /// elements of `out` unchanged.
+    fn sample_points(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f32]) {
+        for (slot, ((&x, &y), &z)) in out.iter_mut().zip(xs.iter().zip(ys).zip(zs)) {
+            *slot = self.get3(x, y, z);
+        }
     }
 }
 
@@ -97,6 +106,10 @@ impl Noise for PerlinNoise {
         needed: &[u64],
     ) -> Result<(), DensityError> {
         PerlinNoise::add_to_needed(self, buffer, volume, xz_scale, y_scale, amplitude, needed)
+    }
+    fn sample_points(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f32]) {
+        let isa = super::perlin::perlin_wisdom_isa();
+        self.sample_points_with_isa(xs, ys, zs, out, isa);
     }
 }
 impl Noise for SmearedPerlinNoise {
@@ -316,6 +329,49 @@ impl Noise for NoiseStack {
             }
         }
         value
+    }
+    fn sample_points(&self, xs: &[f64], ys: &[f64], zs: &[f64], out: &mut [f32]) {
+        let len = out.len().min(xs.len()).min(ys.len()).min(zs.len());
+        if len == 0 {
+            return;
+        }
+        let out = &mut out[..len];
+        let (xs, ys, zs) = (&xs[..len], &ys[..len], &zs[..len]);
+        match &self.fast {
+            FastLayers::Perlin(layers) => {
+                out.fill(0.0);
+                let isa = super::perlin::perlin_wisdom_isa();
+                if self.y0_fast_path && ys.iter().all(|&y| y == 0.0) {
+                    for layer in layers {
+                        layer.noise.add_points_y0_with_isa(
+                            xs,
+                            zs,
+                            layer.frequency,
+                            layer.amplitude,
+                            out,
+                            isa,
+                        );
+                    }
+                } else {
+                    for layer in layers {
+                        layer.noise.add_points_with_isa(
+                            xs,
+                            ys,
+                            zs,
+                            layer.frequency,
+                            layer.amplitude,
+                            out,
+                            isa,
+                        );
+                    }
+                }
+            }
+            _ => {
+                for i in 0..len {
+                    out[i] = self.get3(xs[i], ys[i], zs[i]);
+                }
+            }
+        }
     }
     fn add_to_volume(
         &self,

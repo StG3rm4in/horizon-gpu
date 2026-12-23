@@ -349,8 +349,6 @@ impl Launcher {
             .relative()
             .w_full()
             .h(px(20.))
-            .border_2()
-            .border_color(t.outline)
             .bg(t.well)
             .cursor_pointer()
             .child(
@@ -475,12 +473,12 @@ impl Launcher {
                     .h(px(4.))
                     .w_full()
                     .rounded_full()
-                    .overflow_hidden()
                     .bg(ui::white(0.12))
                     .child(
                         div()
                             .h_full()
                             .w(relative(f))
+                            .when(f > 0., |d| d.min_w(px(4.)))
                             .rounded_full()
                             .bg(ui::color(ui::look().accent_soft)),
                     ),
@@ -829,6 +827,7 @@ impl Launcher {
                     Some(
                         ui::toggle(
                             SharedString::from(format!("hook-{label}")),
+                            tr(label),
                             on,
                             self.look.accent,
                             self.look.on_accent,

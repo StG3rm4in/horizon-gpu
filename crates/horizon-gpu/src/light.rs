@@ -8,7 +8,7 @@
 //! Section cache (`HORIZON_GPU_LIGHT_CACHE`, see LIGHT.md): a section a batch has already sent
 //! stays on the GPU, and the next batches (its 8 neighbours) read it there instead of copying it
 //! again.
-use super::{Context, context, load_module};
+use super::{Context, Stage, context, load_module, proved};
 use crate::cuda::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
     PushKernelArg,
@@ -301,6 +301,7 @@ impl LightGpu {
         if masks.len() != types * types || info.is_empty() || !(1..=254).contains(&sections) {
             return Err("light tables".into());
         }
+        proved::admit(Stage::Light)?;
         let ctx = context()?;
         let (major, min) = ctx.compute_capability().ctx("GPU compute capability")?;
         let arch: &'static str = Box::leak(format!("sm_{major}{min}").into_boxed_str());

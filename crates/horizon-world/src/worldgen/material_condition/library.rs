@@ -49,9 +49,29 @@ impl MaterialRuleLibrary {
         definitions: &BTreeMap<String, String>,
         conditions: &MaterialConditionRegistry,
         blocks: &BlockStateJsonCodec<'_>,
+        densities: DensityRegistry,
+        seed: i64,
+        legacy: bool,
+    ) -> Result<Self, DecodeError> {
+        Self::from_json_mapped(
+            definitions,
+            conditions,
+            blocks,
+            densities,
+            seed,
+            legacy,
+            None,
+        )
+    }
+    /// [`Self::from_json`] for a level whose noises read at `coordinate_map`'s columns.
+    pub fn from_json_mapped(
+        definitions: &BTreeMap<String, String>,
+        conditions: &MaterialConditionRegistry,
+        blocks: &BlockStateJsonCodec<'_>,
         mut densities: DensityRegistry,
         seed: i64,
         legacy: bool,
+        coordinate_map: Option<std::sync::Arc<dyn horizon_core::density::CoordinateMap>>,
     ) -> Result<Self, DecodeError> {
         if definitions.len() > 8192 {
             return Err(DecodeError::Field("material rule registry size"));
@@ -80,7 +100,8 @@ impl MaterialRuleLibrary {
         Ok(Self {
             definitions: loader.values,
             roots,
-            compiler: DensityCompiler::new_seeded(densities.into_graph(), seed, legacy),
+            compiler: DensityCompiler::new_seeded(densities.into_graph(), seed, legacy)
+                .with_coordinate_map(coordinate_map),
             compiled: BTreeMap::new(),
         })
     }
@@ -114,12 +135,12 @@ impl MaterialRuleLibrary {
     ) -> Result<Arc<dyn DensitySampler>, DecodeError> {
         Ok(self.compiler.get_sampler(id)?)
     }
-    /// Compile a router decoded into the density registry passed to `from_json`.
-    /// Its roots share cache IDs with all material and aquifer samplers.
     /// The world-seeded compiler, read by the GPU final density translation.
     pub fn compiler(&self) -> &DensityCompiler {
         &self.compiler
     }
+    /// Compile a router decoded into the density registry passed to `from_json`.
+    /// Its roots share cache IDs with all material and aquifer samplers.
     pub fn compile_router(&mut self, router: NoiseRouter) -> Result<RouterSamplers, DecodeError> {
         Ok(router.compile(&mut self.compiler)?)
     }
@@ -172,6 +193,11 @@ impl MaterialRuleLibrary {
                     self.roots[roots[1]],
                     self.roots[roots[2]],
                 ]),
+                two_d: [
+                    self.compiler.graph().domain_axes(self.roots[roots[0]])? & 2 == 0,
+                    self.compiler.graph().domain_axes(self.roots[roots[1]])? & 2 == 0,
+                    self.compiler.graph().domain_axes(self.roots[roots[2]])? & 2 == 0,
+                ],
             },
         });
         self.compiled.insert(key, value.clone());

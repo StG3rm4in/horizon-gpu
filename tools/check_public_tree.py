@@ -3,11 +3,14 @@
 
 import argparse
 import collections
+import hashlib
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
 import tempfile
+import time
 
 PRIVATE_ROOTS = {".local", "decompiled", "minecraft", "assets", "run", "logs"}
 PRIVATE_EXTENSIONS = {".jar", ".class", ".jfr", ".hprof", ".java"}
@@ -138,6 +141,69 @@ def candidate_blobs(revisions, baseline):
     return sorted(candidates)
 
 
+PREFETCH_CHUNK = 2000
+PREFETCH_ATTEMPTS = 4
+
+
+def promisor_remotes():
+    """Names of the remotes this clone fetched missing objects from (a blob-less clone's origin); none otherwise."""
+    result = subprocess.run(["git", "config", "--get-regexp", r"^remote\..*\.promisor$"], capture_output=True)
+    names = []
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        key, _, value = line.partition(" ")
+        if value.strip() == "true":
+            names.append(key[len("remote."):-len(".promisor")])
+    return names
+
+
+def missing_objects(shas):
+    """The ids among `shas` the object database lacks, without fetching any of them."""
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    result = subprocess.run(["git", "--no-replace-objects", "cat-file", "--batch-check"],
+                            input=("\n".join(shas) + "\n").encode("ascii"), capture_output=True, env=env)
+    if result.returncode != 0 and b"lazy fetching disabled" in result.stderr:
+        # Some git versions (2.43 does) stop at the first promised object instead of printing it as missing:
+        # ask about each one alone.
+        return [sha for sha in shas
+                if subprocess.run(["git", "--no-replace-objects", "cat-file", "-e", sha],
+                                  capture_output=True, env=env).returncode != 0]
+    if result.returncode != 0:
+        raise RuntimeError(f"git cat-file --batch-check failed: {result.stderr.decode('utf-8', 'replace').strip()}")
+    return [line.split()[0] for line in result.stdout.decode("utf-8", "replace").splitlines()
+            if line.endswith(" missing")]
+
+
+def prefetch_blobs(shas):
+    """Fetch the blobs a blob-less clone lacks in a few large requests, before the scan reads them.
+
+    The scan's `git cat-file --batch` otherwise fetches each missing blob on its own (about 2 s each): 2,577 of them took
+    6 minutes in CI, and one network timeout in that run killed cat-file and the whole check (2026-12-18, #22313). Here a
+    failed request is retried, and what still cannot be fetched is an error, never skipped: a blob that is not read is not
+    scanned.
+    """
+    if not shas:  # Nothing new to read: an empty id list would otherwise be read as one blank, "missing" object.
+        return
+    missing = missing_objects(shas)
+    if not missing:
+        return
+    remotes = promisor_remotes()
+    if not remotes:
+        return  # Not a partial clone: the scan reports the missing blob itself.
+    # What git's own lazy fetch runs: no negotiation (we want these ids whatever we have), and nothing else touched.
+    command = ["git", "-c", "fetch.negotiationAlgorithm=noop", "fetch", remotes[0], "--no-tags", "--no-write-fetch-head",
+               "--recurse-submodules=no", "--filter=blob:none", "--stdin"]
+    for start in range(0, len(missing), PREFETCH_CHUNK):
+        chunk = missing[start:start + PREFETCH_CHUNK]
+        for attempt in range(1, PREFETCH_ATTEMPTS + 1):
+            result = subprocess.run(command, input=("\n".join(chunk) + "\n").encode("ascii"), capture_output=True)
+            if result.returncode == 0:
+                break
+            if attempt == PREFETCH_ATTEMPTS:
+                detail = result.stderr.decode("utf-8", "replace").strip()
+                raise RuntimeError(f"git fetch of {len(chunk)} blobs failed {attempt} times: {detail}")
+            time.sleep(5 * attempt)
+
+
 def table_blobs(shas):
     """Blob ids among `shas` that hold a retired data fixer table.
 
@@ -205,29 +271,119 @@ def table_blobs(shas):
             return found
 
 
-def table_blobs_in_revisions(revisions, range_spec):
-    """Paths whose newly introduced blobs hold retired data fixer tables, even if later deleted."""
+CLEAN_BLOBS = "public-tree-clean-blobs"  # in the repository's git directory, shared by its worktrees
+OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def table_rule_key():
+    """The table rule as this process loaded it: table_blobs' code and the fingerprints it applies. A blob's verdict
+    depends on its bytes and these alone, and a blob id fixes its bytes."""
+    code = table_blobs.__code__
+    # Not marshal: its output varies with reference counts. The bytecode is the interpreter's: sys.version keys it.
+    rule = repr((code.co_code, code.co_consts, code.co_names, code.co_varnames,
+                 [(regex.pattern, regex.flags) for regex in FINGERPRINT_RES], TABLE_ENTRIES, sys.version))
+    return hashlib.sha256(rule.encode()).hexdigest()
+
+
+def clean_blobs_path():
+    return Path(os.fsdecode(git_output("rev-parse", "--git-common-dir").removesuffix(b"\n"))) / CLEAN_BLOBS
+
+
+def known_clean_blobs(key):
+    """Blob ids an earlier push found to hold no table under this same rule; none on any failure."""
+    try:
+        lines = clean_blobs_path().read_text(encoding="ascii").splitlines()
+    except (OSError, RuntimeError, UnicodeDecodeError):
+        return set()
+    if not lines or lines[0] != key:
+        return set()
+    return {line for line in lines[1:] if OBJECT_ID.fullmatch(line)}
+
+
+def remember_clean_blobs(key, blobs):
+    """Best effort: a failure only costs the next push its time. Its own file per writer, renamed into place."""
+    try:
+        path = clean_blobs_path()
+        with tempfile.NamedTemporaryFile("w", encoding="ascii", dir=path.parent, prefix=CLEAN_BLOBS + ".",
+                                         delete=False) as temporary:
+            temporary.write("".join(f"{line}\n" for line in [key, *sorted(blobs)]))
+        try:
+            os.replace(temporary.name, path)
+        except OSError:
+            os.unlink(temporary.name)
+            raise
+    except (OSError, RuntimeError):
+        pass
+
+
+def table_blobs_in_revisions(revisions, range_spec, remember=False):
+    """Paths whose newly introduced blobs hold retired data fixer tables, even if later deleted.
+
+    remember (pre-push only): skip the blobs an earlier push found clean, and record the ones found clean now. Reading
+    every blob main ever added took 28+ minutes on 2026-11-26; which commits are scanned is unchanged. Never in CI: a
+    runner keeps .git between jobs, and a pull request's job could leave a record there."""
     baseline = baseline_blobs(revisions, range_spec)
     candidates = candidate_blobs(revisions, baseline)
-    guilty = table_blobs(sorted({blob for _, blob in candidates}))
+    blobs = {blob for _, blob in candidates}
+    key = table_rule_key() if remember else None
+    known = known_clean_blobs(key) if remember else set()
+    unknown = blobs - known
+    prefetch_blobs(sorted(unknown))
+    guilty = table_blobs(sorted(unknown))
+    if remember and unknown - guilty:
+        remember_clean_blobs(key, known | (unknown - guilty))
     return {path for path, blob in candidates if blob in guilty}
 
 
+_HISTORY_CHUNK_SIZE = 64 * 1024
+
+
 def paths_in_repository(history=False, revisions=None):
+    """Distinct non-empty tracked paths: the index, or every path in the selected history.
+
+    History streams through a pipe in bounded chunks: a long history repeats a few thousand
+    paths millions of times, and materialising it whole cost ~1.9 GiB. Only the partial path
+    after the last NUL carries across a chunk boundary; each completed path joins the result
+    set directly, so no caller needs a second copy.
+    """
     if not history:
         result = subprocess.check_output(["git", "ls-files", "-z"])
-        return result.decode("utf-8").split("\0")
+        return {path for path in result.decode("utf-8").split("\0") if path}
     # An empty push (including deletions only) must not fall back to HEAD or --all.
     if revisions is not None and not revisions:
-        return []
+        return set()
     roots = ["--all"] if revisions is None else revisions
     # Include diffs against merge parents so merge-resolution-only artifacts are caught.
     # --no-renames: a rename is listed as a deletion and an addition, so both paths still show, and git skips its
     # rename search on every large merge diff (53 s -> 8 s on main's whole history).
     # Git pushes the stored objects, not the history presented by local replace refs.
-    result = subprocess.check_output(["git", "--no-replace-objects", "log", "--format=", "--name-only",
-                                      "-z", "-m", "--no-renames", *roots, "--"])
-    return [path.lstrip("\n") for path in result.decode("utf-8").split("\0")]
+    found = set()
+    # File-backed stderr cannot fill up and block git while stdout is drained (see table_blobs).
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(["git", "--no-replace-objects", "log", "--format=", "--name-only",
+                                    "-z", "-m", "--no-renames", *roots, "--"],
+                                   stdout=subprocess.PIPE, stderr=errors)
+        try:
+            pending = b""
+            while chunk := process.stdout.read(_HISTORY_CHUNK_SIZE):
+                fields = (pending + chunk).split(b"\0")
+                pending = fields.pop()
+                for field in fields:
+                    path = field.decode("utf-8").lstrip("\n")
+                    if path:
+                        found.add(path)
+            if pending:
+                path = pending.decode("utf-8").lstrip("\n")
+                if path:
+                    found.add(path)
+        finally:
+            process.stdout.close()
+            process.wait()
+        if process.returncode != 0:
+            errors.seek(0)
+            detail = errors.read().decode("utf-8", "replace").strip()
+            raise RuntimeError(f"git log failed: {detail}")
+    return found
 
 
 def pushed_revisions(stream):
@@ -253,14 +409,14 @@ def main():
                  else ["HEAD"] if args.history else None)
     history = args.history or args.pre_push or bool(args.range)
     # Millions of entries in a long history repeat a few thousand paths: judge each path once.
-    rejected = sorted(path for path in set(paths_in_repository(history, revisions)) if path and prohibited(path))
+    rejected = sorted(path for path in paths_in_repository(history, revisions) if path and prohibited(path))
     tables = set()
     if history:
         # History/range/push modes judge only the selected committed objects. The index can hold
         # staged work that is not published, so inspecting it here would reject a deletion-only or
         # empty push for unrelated staged content. No revisions means no table scan at all.
         if revisions:
-            tables.update(table_blobs_in_revisions(revisions, args.range))
+            tables.update(table_blobs_in_revisions(revisions, args.range, remember=args.pre_push))
     else:
         tables.update(copied_tables())
     if tables:

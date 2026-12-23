@@ -8,7 +8,12 @@
 //!
 //! Enabled by the `HORIZON_GPU_DENSITY` environment variable:
 //! - `1`: compilation in the background, the CPU serves the chunks meanwhile;
-//! - `wait`: compilation before the first chunk (parity tests).
+//! - `wait`: compilation before the first chunk (parity tests);
+//! - `test`: as `wait`, and each chunk is compared with the CPU, whose blocks it keeps (`compare`).
+//!
+//! The kernels follow one version of the game, bit for bit: `proved` names the version each stage
+//! was compared with the CPU for. With another one the stage stays on the CPU and says so once in
+//! the log; its `test` value works whatever the version.
 //!
 //! The other stages have their own variables (`HORIZON_GPU_SURFACE`, `HORIZON_GPU_ORES`,
 //! `HORIZON_GPU_CAVES`, `HORIZON_GPU_LIGHT`, `HORIZON_GPU_SECTIONS`, `HORIZON_GPU_BIOMES`), whose
@@ -51,10 +56,15 @@
 mod biomes;
 mod caves;
 mod codegen;
+mod compare;
 mod exposure;
+mod folds;
 mod geodes;
 mod light;
 mod locate;
+mod proved;
+#[cfg(test)]
+mod transcript;
 
 // The CUDA API: cudarc with the `cuda` feature, else a stand-in that reports CUDA as absent.
 #[cfg(feature = "cuda")]
@@ -72,6 +82,7 @@ pub use geodes::{
 };
 pub use light::{LightGpu, LightInput, LightJob, LightSection};
 pub use locate::{LOCATE_BATCH, LocateGpu, LocateSamples};
+pub use proved::{Stage, StageMode, admit, stage_mode};
 
 pub use caves::{
     CAVE_CANYON, CAVE_MASK_WORDS, CAVE_ROOM, CAVE_TUNNEL, CaveGpu, CaveItem, CaveJob, CaveTarget,
@@ -206,6 +217,17 @@ pub struct GpuFinalDensity {
 struct Shared {
     name: String,
     engine: OnceLock<Option<Engine>>,
+    /// `HORIZON_GPU_DENSITY=test`: the chunks are only compared, the CPU makes them all.
+    test: Option<compare::Comparison>,
+}
+impl Shared {
+    /// The engine that makes chunks: none in test mode.
+    fn at_work(&self) -> Option<&Engine> {
+        match (&self.test, self.engine.get()) {
+            (None, Some(Some(m))) => Some(m),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Debug for GpuFinalDensity {
@@ -221,9 +243,11 @@ impl std::fmt::Debug for GpuFinalDensity {
 }
 
 impl GpuFinalDensity {
-    /// `None` unless `HORIZON_GPU_DENSITY` is `1` or `wait`, or if a graph node has no CUDA translation.
-    /// `cpu` is the reference sampler of the self-test. A legacy random source (the Nether, the
-    /// End) only changes how the compiler draws its noises, which the GPU reads from it.
+    /// `None` unless `HORIZON_GPU_DENSITY` is `1`, `wait` or `test`, if the kernels are not proved
+    /// for this version of the game (`proved`; `test` works for any), or if a graph node has no
+    /// CUDA translation. `cpu` is the reference sampler of the self-test and of the test mode. A
+    /// legacy random source (the Nether, the End) only changes how the compiler draws its noises,
+    /// which the GPU reads from it.
     pub fn new(
         compiler: &DensityCompiler,
         root: FunctionId,
@@ -236,20 +260,36 @@ impl GpuFinalDensity {
         aquifer: Option<AquiferSetup>,
     ) -> Option<Self> {
         let mode = std::env::var("HORIZON_GPU_DENSITY").ok()?;
-        // `1` or `wait`, as the other stages take `1` or `test`: `false` or `off` keep the CPU too.
-        if mode != "1" && mode != "wait" {
-            if !mode.is_empty() && mode != "0" {
-                log::warn!(
-                    "HORIZON_GPU_DENSITY={mode}: neither 1 nor wait, final_density stays on the CPU"
-                );
+        // `1`, `wait` or `test`, as the other stages take `1` or `test`: `false` or `off` keep the
+        // CPU too.
+        let asked = match mode.as_str() {
+            "1" | "wait" => StageMode::On,
+            "test" => StageMode::Test,
+            other => {
+                if !other.is_empty() && other != "0" {
+                    log::warn!(
+                        "HORIZON_GPU_DENSITY={other}: neither 1, wait nor test, final_density stays on the CPU"
+                    );
+                }
+                return None;
             }
-            return None;
-        }
+        };
+        let asked = match proved::admit_as(Stage::Density, asked) {
+            Ok(mode) => mode,
+            Err(why) => {
+                // The other stages hand their refusal to a caller that prints it: the probe has
+                // no log
+                eprintln!("GPU final_density ({name}): staying on the CPU: {why}");
+                return None;
+            }
+        };
         let _ = legacy;
         let r = env_or("HORIZON_GPU_REGION", 8).clamp(1, 32);
         let capacity = env_or("HORIZON_GPU_REGIONS_MAX", 128).max(1) as usize;
         let t = Instant::now();
-        let prog = match codegen::generate(compiler, root, seed, [16 * r, height, 16 * r]) {
+        // A region starts on a chunk's corner, at `min_y`: all its minima are multiples of this
+        let align = [16, min_y.saturating_abs(), 16];
+        let prog = match codegen::generate(compiler, root, seed, [16 * r, height, 16 * r], align) {
             Ok(p) => p,
             Err(e) => {
                 let msg = format!(
@@ -274,9 +314,11 @@ impl GpuFinalDensity {
         if let Some(f) = std::env::var_os("HORIZON_GPU_DUMP") {
             let _ = std::fs::write(f, &prog.src);
         }
-        // Aquifers: HORIZON_GPU_AQUIFERS=0 leaves them on the CPU
+        // Aquifers: HORIZON_GPU_AQUIFERS=0 leaves them on the CPU, and so do kernels not proved for
+        // this version
         let aquifer_prog = aquifer
             .filter(|_| std::env::var("HORIZON_GPU_AQUIFERS").map_or(true, |v| v != "0"))
+            .filter(|_| proved::admit_as(Stage::Aquifer, asked).is_ok())
             .and_then(|a| match codegen::generate_aquifer(compiler, a.roots, seed) {
                 Ok(src) => Some((a, src)),
                 Err(e) => {
@@ -287,13 +329,36 @@ impl GpuFinalDensity {
         let shared = Arc::new(Shared {
             name: name.to_owned(),
             engine: OnceLock::new(),
+            test: (asked == StageMode::Test).then(|| compare::Comparison::new(cpu.clone(), min_y)),
         });
         let p = shared.clone();
         let work = move || {
             let t = Instant::now();
-            let m = Engine::start(prog, aquifer_prog, r, capacity, min_y, height)
-                .and_then(|m| m.auto_test(&*cpu).map(|()| m));
+            let m = Engine::start(prog, aquifer_prog, r, capacity, min_y, height).and_then(|m| {
+                match m.auto_test(&*cpu) {
+                    // The test mode goes on: it counts the chunks and names the cells that differ
+                    Err(e) if p.test.is_some() => {
+                        log::error!("GPU final_density ({}), test: {e}", p.name);
+                        eprintln!("GPU final_density ({}), test: {e}", p.name);
+                        Ok(m)
+                    }
+                    result => result.map(|()| m),
+                }
+            });
             match m {
+                Ok(m) if p.test.is_some() => {
+                    eprintln!(
+                        "GPU final_density ({}): test mode, ready in {:.1} s{}",
+                        p.name,
+                        t.elapsed().as_secs_f64(),
+                        if m.aq.is_some() {
+                            ", with the aquifers"
+                        } else {
+                            ""
+                        }
+                    );
+                    let _ = p.engine.set(Some(m));
+                }
                 Ok(m) => {
                     let msg = format!(
                         "GPU final_density ({}): ready in {:.1} s, self-test identical to the CPU{}",
@@ -322,7 +387,7 @@ impl GpuFinalDensity {
                 }
             }
         };
-        if mode == "wait" {
+        if mode != "1" {
             work();
         } else if let Err(e) = std::thread::Builder::new()
             .name("horizon-gpu".into())
@@ -335,17 +400,70 @@ impl GpuFinalDensity {
     }
 
     /// Writes the chunk's final density into `out` (16 x height x 16, `fill_noise` order).
-    /// `false`: GPU not ready yet, disabled or failed; the CPU must compute this chunk.
+    /// `false`: GPU not ready yet, disabled or failed; the CPU must compute this chunk. In test mode
+    /// always `false`, `out` untouched: the chunk's densities are compared with the CPU's.
     pub fn fill_chunk(&self, chunk_x: i32, chunk_z: i32, out: &mut [f32]) -> bool {
-        match self.shared.engine.get() {
-            Some(Some(m)) => m.chunk(chunk_x, chunk_z, out),
-            _ => false,
-        }
+        let Some(Some(m)) = self.shared.engine.get() else {
+            return false;
+        };
+        let Some(test) = &self.shared.test else {
+            return m.chunk(chunk_x, chunk_z, out);
+        };
+        let mut gpu = vec![0.0f32; out.len()];
+        let done = m.chunk(chunk_x, chunk_z, &mut gpu);
+        test.density(
+            &self.shared.name,
+            [chunk_x, chunk_z],
+            done.then_some(&gpu[..]),
+        );
+        false
+    }
+
+    /// Whether this dimension only compares its chunks (`HORIZON_GPU_DENSITY=test`): the callers
+    /// then hand the CPU's codes to [`Self::test_codes`].
+    pub fn testing(&self) -> bool {
+        self.shared.test.is_some()
+    }
+
+    /// Test mode: compares the codes the GPU gives a chunk (`chunk_blocks`, or `chunk_blocks_beard`
+    /// with `beard`) with `cpu`, those of the CPU's density and aquifer in the same order, and the
+    /// Y above which there is only air (`TerrainAquifer::air_above_y`). True when they are the same;
+    /// false too outside of the test mode and when the GPU has no answer.
+    pub fn test_codes(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        beard: Option<&Beardifier>,
+        cpu: &[i8],
+        air_above: Option<i32>,
+    ) -> bool {
+        let Some(test) = &self.shared.test else {
+            return false;
+        };
+        let mut gpu = vec![0i8; cpu.len()];
+        let answer = match self.shared.engine.get() {
+            Some(Some(m)) => m.aq.as_ref().and_then(|aq| {
+                let skip = match beard {
+                    Some(b) => m.chunk_codes_beard(chunk_x, chunk_z, b, &mut gpu, None, None),
+                    None => m.chunk_codes(chunk_x, chunk_z, &mut gpu, None, None),
+                }?;
+                Some(skip.max(aq.sea))
+            }),
+            _ => None,
+        };
+        test.codes(
+            &self.shared.name,
+            [chunk_x, chunk_z],
+            answer.map(|limit| (&gpu[..], limit)),
+            (cpu, air_above),
+        )
     }
 
     /// Codes of each block of the chunk (`fill_noise` order): 0 density > 0, 1 air, 2 default
-    /// fluid, 3 lava, 8 default block decided by the aquifer's pressure, +4 scheduled fluid update.
-    /// Returns the chunk's skip_sampling_above_y, or `None` (no GPU, no aquifers, or failed).
+    /// fluid, 3 lava, 8 default block decided by the aquifer's pressure, +4 scheduled fluid update
+    /// (on a fluid only: the terrain ignores the update of an air block).
+    /// Returns the chunk's skip_sampling_above_y, or `None` (no GPU, no aquifers, failed, or test
+    /// mode).
     /// `caves`: the chunk's carver batch, whose cells the GPU aquifer then computes too.
     pub fn chunk_blocks(
         &self,
@@ -354,8 +472,8 @@ impl GpuFinalDensity {
         out: &mut [i8],
         caves: Option<&mut CaveJob>,
     ) -> Option<i32> {
-        match self.shared.engine.get() {
-            Some(Some(m)) if m.aq.is_some() => m.chunk_codes(chunk_x, chunk_z, out, None, caves),
+        match self.shared.at_work() {
+            Some(m) if m.aq.is_some() => m.chunk_codes(chunk_x, chunk_z, out, None, caves),
             _ => None,
         }
     }
@@ -371,8 +489,8 @@ impl GpuFinalDensity {
         out: &mut [i8],
         caves: Option<&mut CaveJob>,
     ) -> Option<i32> {
-        match self.shared.engine.get() {
-            Some(Some(m)) if m.aq.is_some() => {
+        match self.shared.at_work() {
+            Some(m) if m.aq.is_some() => {
                 m.chunk_codes_beard(chunk_x, chunk_z, beard, out, None, caves)
             }
             _ => None,
@@ -398,7 +516,7 @@ impl GpuFinalDensity {
         mut sections: Option<&mut Vec<u32>>,
     ) -> (Option<i32>, Option<bool>) {
         let with_sections = sections.is_some();
-        let Some(Some(m)) = self.shared.engine.get() else {
+        let Some(m) = self.shared.at_work() else {
             return (None, None);
         };
         if m.aq.is_none() {
@@ -476,6 +594,13 @@ impl Drop for Shared {
             && m.stats.chunks.load(Relaxed) > 0
         {
             eprintln!("{}", m.summary());
+        }
+        if let Some(test) = &self.test {
+            eprintln!(
+                "GPU final_density ({}), test: {}",
+                self.name,
+                test.summary()
+            );
         }
     }
 }
@@ -603,7 +728,7 @@ struct Engine {
     f_cv: Vec<(usize, Option<(CudaFunction, usize)>, CudaFunction, usize)>,
     f_chunk: CudaFunction,
     aq: Option<Aquifers>,
-    grid_step: Vec<[i32; 3]>,
+    grids: Vec<codegen::Grid>,
     size: usize,
     r: i32,
     min_y: i32,
@@ -674,9 +799,19 @@ fn nvrtc_version() -> Option<(i32, i32)> {
     })
 }
 
+fn no_rounded_sum(ptx: &str) -> Result<(), String> {
+    match folds::rounded_sum(ptx) {
+        None => Ok(()),
+        Some(sum) => Err(format!(
+            "a sum of constants the driver may round wrongly ({sum})"
+        )),
+    }
+}
+
 /// The module of `src`, from the PTX disk cache if possible (NVRTC takes about 12 s). The key
 /// covers the source, the architecture, NVRTC's version and its options; a cached PTX the driver
-/// refuses (damaged, or left by another toolchain) is compiled again and replaced.
+/// refuses (damaged, or left by another toolchain) is compiled again and replaced. A module with a
+/// sum of constants the driver may round wrongly is refused (`folds`).
 fn load_module(
     ctx: &Arc<CudaContext>,
     src: &str,
@@ -695,6 +830,7 @@ fn load_module(
     if let Some(f) = &file
         && let Ok(text) = std::fs::read_to_string(f)
     {
+        no_rounded_sum(&text)?;
         match ctx.load_module(Ptx::from_src(text)) {
             Ok(module) => return Ok(module),
             Err(e) => log::warn!(
@@ -713,6 +849,7 @@ fn load_module(
     };
     let ptx = compile_ptx_with_opts(src, options).ctx("compilation NVRTC")?;
     let text = ptx.to_src();
+    no_rounded_sum(&text)?;
     let module = ctx.load_module(ptx).ctx("module load")?;
     // Written whole under a unique temporary name, then renamed: no reader sees half a file
     if let (Some(d), Some(f)) = (&dir, &file) {
@@ -769,7 +906,8 @@ impl Engine {
             f_ax.push((f(&format!("kax_{k}"))?, gr, nb));
         }
         let mut f_cv = Vec::new();
-        for k in (1..prog.grids.len()).chain(std::iter::once(0)) {
+        // A grid of corners is numbered after the grid that reads it: the last one goes first
+        for k in (0..prog.grids.len()).rev() {
             let gr = prog.grids[k];
             let k2d = if prog.edges[k] > 0 {
                 Some((f(&format!("k2d_{k}"))?, gr.columns() * prog.edges[k]))
@@ -810,7 +948,7 @@ impl Engine {
             ctx,
             f_ax,
             f_cv,
-            grid_step: prog.grids.iter().map(|g| g.step).collect(),
+            grids: prog.grids,
             size: prog.size,
             r,
             min_y,
@@ -1362,18 +1500,7 @@ impl Engine {
     /// The whole region on stream `st`: axis tables, corner grids, block grid.
     fn compute(&self, rx: i32, rz: i32, st: &Arc<CudaStream>) -> Result<RegionData, String> {
         let min = [rx * self.r * 16, self.min_y, rz * self.r * 16];
-        let mins: Vec<[i32; 3]> = self
-            .grid_step
-            .iter()
-            .enumerate()
-            .map(|(k, step)| {
-                if k == 0 {
-                    min
-                } else {
-                    std::array::from_fn(|i| min[i].div_euclid(step[i]) * step[i])
-                }
-            })
-            .collect();
+        let mins = codegen::origins(&self.grids, min);
         let mut mem = st.alloc_zeros::<f32>(self.size).ctx("region memory")?;
         for (f, gr, nb) in &self.f_ax {
             let mut b = st.launch_builder(f);
@@ -2001,7 +2128,7 @@ pub struct SurfaceExtensions<'a> {
 struct Volume {
     f_ax: Vec<Launch>,
     f_cv: Vec<(usize, Option<(CudaFunction, usize)>, CudaFunction, usize)>,
-    step: Vec<[i32; 3]>,
+    grids: Vec<codegen::Grid>,
     size: usize,
 }
 impl Volume {
@@ -2017,7 +2144,8 @@ impl Volume {
             f_ax.push((f(&format!("kax_{k}"))?, gr, nb));
         }
         let mut f_cv = Vec::new();
-        for k in (1..prog.grids.len()).chain(std::iter::once(0)) {
+        // A grid of corners is numbered after the grid that reads it: the last one goes first
+        for k in (0..prog.grids.len()).rev() {
             let gr = prog.grids[k];
             let k2d = if prog.edges[k] > 0 {
                 Some((f(&format!("k2d_{k}"))?, gr.columns() * prog.edges[k]))
@@ -2029,30 +2157,19 @@ impl Volume {
         Ok(Self {
             f_ax,
             f_cv,
-            step: prog.grids.iter().map(|g| g.step).collect(),
+            grids: prog.grids,
             size: prog.size,
         })
     }
-    /// All the program's grids at origin `min`; the block grid is at the start of `mem`, at ((z *
-    /// CGX) + x) * CGY + y.
+    /// All the program's grids at origin `min`; the block grid is at the start of `mem`, at ((x *
+    /// CGZ) + z) * CGY + y.
     fn grid(
         &self,
         st: &Arc<CudaStream>,
         mem: &mut CudaSlice<f32>,
         min: [i32; 3],
     ) -> Result<(), String> {
-        let mins: Vec<[i32; 3]> = self
-            .step
-            .iter()
-            .enumerate()
-            .map(|(k, step)| {
-                if k == 0 {
-                    min
-                } else {
-                    std::array::from_fn(|i| min[i].div_euclid(step[i]) * step[i])
-                }
-            })
-            .collect();
+        let mins = codegen::origins(&self.grids, min);
         st.memset_zeros(mem).ctx("program memory")?;
         for (f, gr, nb) in &self.f_ax {
             let mut b = st.launch_builder(f);
@@ -2132,6 +2249,10 @@ struct SurfaceStats {
 }
 
 /// A world's surface on the GPU: final states of a chunk after filling and surface.
+///
+/// Its kernels are Minecraft 26.3's, where the surface is a stage of its own between the fill and
+/// the carvers. 26.4 has one walk per column for the three (`build_terrain_fused`): `proved` keeps
+/// this off, `test` included. Its volumes and grids follow 26.4's flat order all the same.
 pub struct SurfaceGpu {
     ctx: Arc<CudaContext>,
     _module: Arc<crate::cuda::driver::CudaModule>,
@@ -2153,8 +2274,8 @@ pub struct SurfaceGpu {
     vh: i32,
     sections: OnceLock<Option<SectionsGpu>>,
 }
-/// The preliminary surface of a region (y = 0 plane, by z then x, on the host) and the densities of
-/// its veins (on the GPU: one grid per root, at ((z * SF_VR) + x) * SF_VH + y - SF_VLO).
+/// The preliminary surface of a region (y = 0 plane, by x then z, on the host) and the densities of
+/// its veins (on the GPU: one grid per root, at ((x * SF_VR) + z) * SF_VH + y - SF_VLO).
 struct RegionSurface {
     plan: Vec<f32>,
     veins: CudaSlice<f32>,
@@ -2201,6 +2322,7 @@ impl SurfaceGpu {
         setup: &SurfaceSetup,
         seed: i64,
     ) -> Result<Self, String> {
+        proved::admit(Stage::Surface)?;
         let prog = codegen::generate_surface(compiler, setup, seed).map_err(|e| e.to_string())?;
         if let Some(f) = std::env::var_os("HORIZON_GPU_DUMP_SURFACE") {
             let f = std::path::PathBuf::from(f);
@@ -2253,6 +2375,7 @@ impl SurfaceGpu {
         self.sections
             .get_or_init(|| {
                 let r = (|| -> Result<SectionsGpu, String> {
+                    proved::admit(Stage::Sections)?;
                     let (major, min) = self
                         .ctx
                         .compute_capability()
@@ -2448,9 +2571,9 @@ impl SurfaceGpu {
         phase(0)?;
         let (ox, oz) = ((chunk_x - rx * r) * 16, (chunk_z - rz * r) * 16);
         let mut pl = [0f32; 256];
-        for lz in 0..16 {
-            for lx in 0..16 {
-                pl[(lz * 16 + lx) as usize] = region.plan[((oz + lz) * 16 * r + ox + lx) as usize];
+        for lx in 0..16 {
+            for lz in 0..16 {
+                pl[(lx * 16 + lz) as usize] = region.plan[((ox + lx) * 16 * r + oz + lz) as usize];
             }
         }
         st.memcpy_htod(&pl[..], &mut res.pl)
@@ -2644,6 +2767,10 @@ pub struct OreBlob {
     pub start: [i32; 3],
     pub size_xz: i32,
     pub size_y: i32,
+    /// The distance the pruning takes between two neighbouring spheres (`OreAttempt::segment`).
+    pub segment: f64,
+    /// The level's lowest and highest Y, which the cells are clamped to (`OreAttempt::level`).
+    pub level: [i32; 2],
 }
 
 #[derive(Default)]
@@ -2658,7 +2785,8 @@ struct OreStats {
 }
 
 /// The cells of the ore blobs on the GPU (`HORIZON_GPU_ORES`): the sphere pruning of
-/// OreFeature.doPlace, then the mask of the cells of each row (x, y) of the blob's box.
+/// OreFeature.doPlace and the Y interval of each column, then the mask of the cells of each row
+/// (x, y) of the blob's box.
 /// A chunk's batch is sent at the start of its decoration and read at the ore step.
 pub struct OreGpu {
     ctx: Arc<CudaContext>,
@@ -2667,7 +2795,7 @@ pub struct OreGpu {
     pool: Mutex<Vec<OreResources>>,
     stats: OreStats,
 }
-/// The buffers of a batch, in 32-bit words: as input the blobs (8 words each) then the spheres (8
+/// The buffers of a batch, in 32-bit words: as input the blobs (12 words each) then the spheres (8
 /// words each), as output the errors (1 word per blob) then the rows.
 struct OreResources {
     st: Arc<CudaStream>,
@@ -2721,6 +2849,11 @@ impl Drop for OreGpu {
 }
 impl OreGpu {
     pub fn new() -> Result<Self, String> {
+        proved::admit(Stage::Ores)?;
+        Self::load()
+    }
+    /// [`Self::new`] without the guard, for the tests that prove the kernel.
+    fn load() -> Result<Self, String> {
         let ctx = context()?;
         let (major, min) = ctx.compute_capability().ctx("GPU compute capability")?;
         let arch: &'static str = Box::leak(format!("sm_{major}{min}").into_boxed_str());
@@ -2766,9 +2899,9 @@ impl OreGpu {
         };
         let [b, s, m] = cap;
         Ok(OreResources {
-            input: st.alloc_zeros::<u32>(8 * b + 8 * s).ctx("blobs")?,
+            input: st.alloc_zeros::<u32>(12 * b + 8 * s).ctx("blobs")?,
             output: st.alloc_zeros::<u32>(b + m).ctx("rows")?,
-            h_input: unsafe { self.ctx.alloc_pinned_with_flags::<u32>(8 * b + 8 * s, 0) }
+            h_input: unsafe { self.ctx.alloc_pinned_with_flags::<u32>(12 * b + 8 * s, 0) }
                 .ctx("host buffer")?,
             h_output: unsafe { self.ctx.alloc_pinned_with_flags::<u32>(b + m, 0) }
                 .ctx("host buffer")?,
@@ -2789,7 +2922,7 @@ impl OreGpu {
                 || b.size_y > 255
                 || b.first as usize + b.count as usize > spheres.len()
             {
-                return Err("blob hors limites".into());
+                return Err("blob out of bounds".into());
             }
             rows.push(total);
             total += (b.size_xz * b.size_y) as usize;
@@ -2805,11 +2938,12 @@ impl OreGpu {
             });
         }
         let mut res = self.resource([nb, spheres.len(), total])?;
-        let (n_input, n_output) = (8 * nb + 8 * spheres.len(), nb + total);
+        let (n_input, n_output) = (12 * nb + 8 * spheres.len(), nb + total);
         {
             let h = res.h_input.as_mut_slice().ctx("host buffer")?;
             let (heads, rest) = h.split_at_mut(4 * nb);
-            let (starts, sp) = rest.split_at_mut(4 * nb);
+            let (starts, rest) = rest.split_at_mut(4 * nb);
+            let (limits, sp) = rest.split_at_mut(4 * nb);
             for (i, b) in blobs.iter().enumerate() {
                 heads[4 * i..4 * i + 4].copy_from_slice(&[
                     b.first,
@@ -2822,6 +2956,13 @@ impl OreGpu {
                     b.start[1] as u32,
                     b.start[2] as u32,
                     0,
+                ]);
+                let segment = b.segment.to_bits();
+                limits[4 * i..4 * i + 4].copy_from_slice(&[
+                    segment as u32,
+                    (segment >> 32) as u32,
+                    b.level[0] as u32,
+                    b.level[1] as u32,
                 ]);
             }
             // The doubles in little-endian, as on the GPU
@@ -2933,8 +3074,10 @@ mod nvrtc_tests {
             options: NVRTC_OPTIONS.iter().map(|&o| o.into()).collect(),
             ..Default::default()
         };
-        if let Err(e) = compile_ptx_with_opts(src, options) {
-            panic!("{name} does not compile: {e:?}");
+        match compile_ptx_with_opts(src, options) {
+            // `load_module` would refuse it
+            Ok(ptx) => assert_eq!(super::folds::rounded_sum(&ptx.to_src()), None, "{name}"),
+            Err(e) => panic!("{name} does not compile: {e:?}"),
         }
     }
 
@@ -2954,6 +3097,7 @@ mod nvrtc_tests {
             ("ores.cu", include_str!("ores.cu")),
             ("geodes.cu", super::geodes::SOURCE),
             ("light.cu", include_str!("light.cu")),
+            ("exposure.cu", include_str!("exposure.cu")),
         ] {
             compile(name, src);
         }
@@ -2977,10 +3121,36 @@ mod nvrtc_tests {
                 right: factor,
             })
             .unwrap();
-        let program =
-            super::codegen::generate(&DensityCompiler::new(graph), root, 0, [16, 384, 16])
-                .expect("codegen writes the graph's CUDA");
+        let program = super::codegen::generate(
+            &DensityCompiler::new(graph),
+            root,
+            0,
+            [16, 384, 16],
+            [16, 64, 16],
+        )
+        .expect("codegen writes the graph's CUDA");
         compile("final_density", &program.src);
+    }
+
+    /// The nodes 26.4 brings or changes compile, in the graphs whose values `transcript` compares
+    /// with the CPU on a card: every mode of an upscale, nested ones, the columns' pass, the
+    /// gradients, clamps and splines.
+    #[test]
+    fn the_nodes_of_26_4_compile_with_nvrtc() {
+        if super::nvrtc_version().is_none() {
+            assert!(
+                std::env::var_os("HORIZON_REQUIRE_NVRTC").is_none(),
+                "HORIZON_REQUIRE_NVRTC is set, but no NVRTC library was found"
+            );
+            eprintln!("no NVRTC library: the 26.4 nodes' compilation is not checked");
+            return;
+        }
+        for (name, graph, root) in super::transcript::graphs() {
+            let compiler = DensityCompiler::new(graph);
+            let program = super::codegen::generate(&compiler, root, 0, [32; 3], [16, 32, 16])
+                .unwrap_or_else(|e| panic!("codegen does not write {name}: {e}"));
+            compile(name, &program.src);
+        }
     }
 
     /// What codegen writes for the other stages compiles too, for the same small graph: the
@@ -3041,6 +3211,10 @@ mod nvrtc_tests {
         codegen(
             "the point roots",
             super::codegen::generate_points(&compiler, &[root], 0),
+        );
+        codegen(
+            "the biome searches",
+            super::codegen::generate_locate(&compiler, [root; 6], 0),
         );
         // The temperature noises as vanilla seeds them (Biome's TEMPERATURE_NOISE, the three
         // octaves of FROZEN_TEMPERATURE_NOISE, BIOME_INFO_NOISE), simplex noises alike.

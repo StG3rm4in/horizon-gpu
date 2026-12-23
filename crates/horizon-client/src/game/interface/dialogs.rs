@@ -10,7 +10,7 @@ use horizon_client::{
     clipboard::EditShortcut,
     confirm_screen::Confirm,
     dialog::{AfterAction, Body, Click, Control, Dialog, InputValue, Kind},
-    dialog_screen::{BOX, Layout, Part, WARNING_SPRITES, text_height, waiting_button},
+    dialog_screen::{BOX, Layout, LayoutCache, Part, WARNING_SPRITES, text_height, waiting_button},
     font::Font,
     hud::{HudBatch, rgba},
     multiline_edit::MultiLineEdit,
@@ -34,6 +34,8 @@ struct Open {
     dragging: Option<usize>,
     /// The multiline input the pointer is selecting in.
     selecting: Option<usize>,
+    /// Where its parts go, laid out once for each screen size.
+    layout: LayoutCache,
 }
 
 /// A dialog a clicked command closed, kept for its confirmation's no.
@@ -91,6 +93,11 @@ pub(super) struct DialogState {
 }
 
 impl DialogState {
+    /// The open dialog, for the mod API read.
+    pub(super) fn open_dialog(&self) -> Option<&Dialog> {
+        self.open.as_ref().map(|open| &open.dialog)
+    }
+
     /// `Minecraft.pause` over these screens: `DialogScreen.isPauseScreen` is
     /// the dialog's own `pause` (`CommonDialogData.pause`, true by default),
     /// `WaitingForResponseScreen` overrides it false, and the warning above
@@ -269,6 +276,7 @@ impl Game<'_> {
                 scroll: ui::Scroll::default(),
                 dragging: None,
                 selecting: None,
+                layout: LayoutCache::default(),
             });
             game.dialogs.waiting = None;
             game.keys.clear();
@@ -288,12 +296,24 @@ impl Game<'_> {
     }
 
     /// Every dialog screen goes (a disconnect, or the level loading screen).
-    pub(super) fn close_dialogs(&mut self) {
+    pub(in crate::game) fn close_dialogs(&mut self) {
         self.dialogs = DialogState::default();
     }
 
     fn dialog_closed(&mut self) {
-        if self.player.is_some() && self.screen == super::Screen::Playing && self.title.is_none() {
+        if self.player.is_some()
+            && self.screen == super::Screen::Playing
+            && self.title.is_none()
+            && !self.screen_over_playing()
+        {
+            // `DialogScreen` closes to its previous screen: null here, so
+            // `Gui.setScreen(null)`'s resume and grab both apply. A dialog
+            // opened from a book leaves the book up (`close_book`'s guard):
+            // resuming here would unpause the world under it, and the next
+            // sound tick would not pause again (`pause`/`sound_paused` are
+            // already true). The book's own close resumes instead.
+            self.audio.resume();
+            self.sound_paused = self.pause;
             self.capture(true);
         }
     }
@@ -440,13 +460,15 @@ impl Game<'_> {
         }
     }
 
+    /// The open dialog's layout, from its `LayoutCache`: the body is wrapped
+    /// once per screen size, and the copy only shares each line's text, so a
+    /// frame neither wraps it again nor copies its spans (#19102). Mods hook
+    /// this, so draw, click, scroll and drag all ask it.
     fn dialog_layout(&self) -> Option<Layout> {
         let open = self.dialogs.open.as_ref()?;
-        Some(Layout::new(
-            &open.dialog,
-            &self.gui.atlas.font,
-            self.gui_size(),
-        ))
+        let font = &self.gui.atlas.font;
+        let kept = open.layout.get(&open.dialog, font, self.gui_size());
+        Some(Layout::clone(&kept))
     }
 
     pub(super) fn draw_dialog(&mut self, batch: &mut HudBatch) {
@@ -455,7 +477,7 @@ impl Game<'_> {
         }
         widgets::cover_frame();
         let (w, h) = (batch.width, batch.height);
-        let cursor = self.cursor;
+        let cursor = self.cursor.pixel();
         let atlas = &self.gui.atlas;
         draw_background(batch, atlas, self.player.is_some());
         if self.dialogs.warning {
@@ -564,8 +586,9 @@ impl Game<'_> {
         let in_area = |y: f32| y >= ay && y < ay + ah;
         let mut tooltip = None;
         let mut item_tip = None;
-        // The hovered text's style, drawn last as componentHoverEffect draws it.
-        let mut hovered = None;
+        // The hovered text's style and clickable state, applied last as
+        // `GuiGraphicsExtractor.extractDeferredElements` does.
+        let mut text_hover = horizon_client::dialog_screen::TextHover::default();
         let mut start = None;
         let mut mark = None;
         for (part, clipped) in layout.placed(open.scroll.amount) {
@@ -581,23 +604,11 @@ impl Game<'_> {
             match part {
                 Part::Line(text, x, y) => {
                     batch.text_styled(atlas, &text, x, y, u32::MAX, true);
-                    // AbstractStringWidget: only the styled glyph under the
-                    // pointer requests a hand, not the whole message widget.
-                    let under = |wanted: fn(&horizon_client::text::Style) -> bool| {
-                        horizon_client::dialog_screen::line_style_at(
-                            &atlas.font,
-                            &text,
-                            x,
-                            y,
-                            cursor,
-                            wanted,
-                        )
-                    };
-                    if (!clipped || in_area(cursor.1))
-                        && let Some(style) = under(|_| true)
-                    {
-                        widgets::widget_cursor(style.click.is_some(), true);
-                        hovered = Some(style);
+                    // AbstractStringWidget: only a clickable glyph under the
+                    // pointer requests a hand, and only a hoverable glyph sets
+                    // the tooltip (`GuiGraphicsExtractor.RenderingTextCollector.accept`).
+                    if !clipped || in_area(cursor.1) {
+                        text_hover.visit_line(&atlas.font, &text, x, y, cursor);
                     }
                 }
                 Part::Field { input, rect } => {
@@ -614,12 +625,14 @@ impl Game<'_> {
                             if widgets::narrating() {
                                 edit.message = label;
                             }
-                            edit.draw(batch, atlas, None);
+                            let hovered = edit.hovered_at(cursor) && in_area(cursor.1);
+                            edit.draw_hovered(batch, atlas, None, hovered);
                         }
                         Some(Some(Field::Multi(edit))) => {
                             [edit.x, edit.y, edit.width, edit.height] = rect;
                             edit.set_focused(focused);
-                            edit.draw(batch, atlas);
+                            let hovered = edit.hovered(cursor) && in_area(cursor.1);
+                            edit.draw_hovered(batch, atlas, hovered);
                             // MultiLineEditBox.updateWidgetNarration: as an EditBox.
                             widgets::narratable(|| {
                                 widgets::Narratable::edit_box(label, edit.value(), rect)
@@ -791,14 +804,17 @@ impl Game<'_> {
         if let Some(stack) = item_tip {
             self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
         }
-        if let Some(style) = hovered {
+        if text_hover.clickable {
+            widgets::widget_cursor(true, true);
+        }
+        if let Some(style) = text_hover.hovered {
             self.component_hover_effect(batch, &style, cursor);
         }
     }
 
     /// A left click on a dialog screen.
     pub(super) fn dialog_click(&mut self) -> Result<()> {
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         if self.dialogs.warning {
             let (title, message, _) = warning_texts();
             let answer = Confirm::new(&self.gui.atlas.font, self.gui_size(), &title, &message)
@@ -921,9 +937,10 @@ impl Game<'_> {
                     action = Some(Some(index));
                 }
                 // AbstractStringWidget.setComponentClickHandler: the click event
-                // of the styled text under a centred message line.
-                Part::Line(line, x, y) if text_click.is_none() => {
-                    text_click = horizon_client::dialog_screen::line_style_at(
+                // of the last clickable glyph under the cursor
+                // (`ActiveTextCollector.ClickableStyleFinder`).
+                Part::Line(line, x, y) => {
+                    if let Some(click) = horizon_client::dialog_screen::line_style_at(
                         &self.gui.atlas.font,
                         &line,
                         x,
@@ -931,7 +948,10 @@ impl Game<'_> {
                         cursor,
                         |style| style.click.is_some(),
                     )
-                    .and_then(|style| style.click);
+                    .and_then(|style| style.click)
+                    {
+                        text_click = Some(click);
+                    }
                 }
                 _ => {}
             }
@@ -979,7 +999,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         let stick_scroll = self.pad_stick_scroll();
         // A focus step past the body's edge scrolls the body, not a box it's leaving.
         let step_scroll = self.pad_step_scroll();
@@ -1035,7 +1055,8 @@ impl Game<'_> {
 
     /// The pointer moved with a slider held (`AbstractSliderButton.onDrag`).
     pub(super) fn dialog_drag(&mut self) {
-        let (cursor, shift) = (self.cursor, self.modifiers.shift_key());
+        let cursor = self.cursor.input();
+        let (cursor, shift) = (cursor, self.modifiers.shift_key());
         if let Some(open) = self.dialogs.open.as_mut()
             && let Some(Some(Field::Multi(edit))) =
                 open.selecting.and_then(|i| open.fields.get_mut(i))
@@ -1049,7 +1070,7 @@ impl Game<'_> {
         let Some(layout) = self.dialog_layout() else {
             return;
         };
-        let x = self.cursor.0;
+        let x = cursor.0;
         let Some(open) = self.dialogs.open.as_mut() else {
             return;
         };
@@ -1103,7 +1124,9 @@ impl Game<'_> {
             }
             return Ok(());
         }
-        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        // `EditBox`/`MultiLineEditBox.keyPressed` on the text inputs: the
+        // word modifier is `hasControlDownWithQuirk`.
+        let ctrl = self.has_control_down_with_quirk();
         let shift = self.modifiers.shift_key();
         let Some(open) = self.dialogs.open.as_mut() else {
             return Ok(());
@@ -1239,111 +1262,18 @@ fn draw_background(batch: &mut HudBatch, atlas: &horizon_client::hud::HudAtlas, 
 }
 
 #[cfg(test)]
-mod background_tests {
-    use super::*;
-    use horizon_client::hud::{HudAtlas, Rect};
-
-    #[test]
-    fn a_configuration_dialog_keeps_the_panorama_visible() {
-        let mut atlas =
-            HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-                std::path::PathBuf::from("/nonexistent-horizon-dialog-background-test"),
-            ))
-            .unwrap();
-        atlas.sprites.remove("gui/menu_background");
-        let mut batch = HudBatch::scratch([640, 480]);
-        draw_background(&mut batch, &atlas, false);
-        assert_eq!(
-            batch.vertices.len(),
-            6,
-            "only the menu overlay covers the panorama"
-        );
-        assert!(batch.vertices.iter().all(|v| v.color >> 24 == 160));
-    }
-
-    #[test]
-    fn dialogs_keep_the_menu_and_in_world_pack_backgrounds() {
-        let mut atlas =
-            HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-                std::path::PathBuf::from("/nonexistent-horizon-dialog-background-test"),
-            ))
-            .unwrap();
-        for (name, u) in [
-            ("gui/menu_background", 0.1),
-            ("gui/inworld_menu_background", 0.6),
-        ] {
-            atlas.sprites.insert(
-                name.into(),
-                Rect {
-                    u0: u,
-                    v0: 0.2,
-                    u1: u + 0.1,
-                    v1: 0.3,
-                    w: 32,
-                    h: 32,
-                },
-            );
-        }
-        for (in_world, u) in [(false, 0.1), (true, 0.6)] {
-            let mut batch = HudBatch::scratch([640, 480]);
-            draw_background(&mut batch, &atlas, in_world);
-            assert!(!batch.vertices.is_empty());
-            assert!(
-                batch
-                    .vertices
-                    .iter()
-                    .all(|v| v.uv[0] >= u && v.uv[0] <= u + 0.1)
-            );
-            assert!(batch.vertices.iter().all(|v| v.color == u32::MAX));
-        }
-    }
-}
+#[path = "dialogs/background_tests.rs"]
+mod background_tests;
 #[cfg(test)]
-mod pause_tests {
-    use super::*;
+#[path = "dialogs/pause_tests.rs"]
+mod pause_tests;
+#[cfg(test)]
+#[path = "dialogs/covered_screen_tests.rs"]
+mod covered_screen_tests;
+#[cfg(test)]
+#[path = "dialogs/hover_tests.rs"]
+mod hover_tests;
 
-    fn dialog(pause: bool) -> Dialog {
-        let s = |value: &str| Tag::String(value.into());
-        Dialog::parse(&Tag::compound([
-            ("type", s("notice")),
-            ("title", s("Hi")),
-            ("pause", Tag::Byte(i8::from(pause))),
-        ]))
-        .unwrap()
-    }
-
-    fn state(pause: bool) -> DialogState {
-        DialogState {
-            open: Some(Open {
-                dialog: dialog(pause),
-                values: Vec::new(),
-                fields: Vec::new(),
-                focus: None,
-                scroll: ui::Scroll::default(),
-                dragging: None,
-                selecting: None,
-            }),
-            waiting: None,
-            warning: false,
-        }
-    }
-
-    /// `DialogScreen.isPauseScreen` is `dialog.common().pause()`, true by
-    /// default, so a server's dialog stops a single-player world unless it
-    /// asks otherwise. The waiting screen and the warning override it.
-    #[test]
-    fn a_dialog_pauses_the_world_only_while_its_pause_says_so() {
-        assert!(state(true).pauses_world());
-        assert!(!state(false).pauses_world());
-        // No dialog screen at all.
-        assert!(!DialogState::default().pauses_world());
-        // DialogScreen.WarningScreen extends ConfirmScreen: true.
-        let mut warning = state(false);
-        warning.warning = true;
-        assert!(warning.pauses_world());
-        // WaitingForResponseScreen.isPauseScreen is false.
-        let mut waiting = state(true);
-        waiting.waiting = Some(Instant::now());
-        assert!(!waiting.pauses_world());
-    }
-}
+#[cfg(test)]
+#[path = "dialogs/quirk_tests.rs"]
+mod quirk_tests;

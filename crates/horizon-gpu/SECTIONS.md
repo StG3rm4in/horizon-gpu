@@ -1,5 +1,8 @@
 # Compact sections on the GPU (`HORIZON_GPU_SECTIONS`)
 
+These kernels start from the blocks of the GPU surface, which follows Minecraft 26.3 (`SURFACE.md`): on
+26.4.1 both stay off, their test mode included (`src/proved.rs`). What follows describes them as they were.
+
 ## What it costs
 
 `/pregen` profile of 15/11, everything on the GPU: `fill_noise_states`, which

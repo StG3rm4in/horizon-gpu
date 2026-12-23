@@ -95,6 +95,29 @@ level_reset = true
 
 Without it, `reset_vanilla` is refused with `NotPermitted`, whatever other mods declare.
 
+Set `level_unload` in the `[native]` section (default off) to let the mod save and close a vanilla or startup level
+with `RuntimeLevels::unload_world`, keeping its files:
+
+```toml
+[native]
+level_unload = true
+```
+
+Without it, `unload_world` is refused with `NotPermitted`, whatever other mods declare.
+
+Set `http` in the `[native]` section (default off) to let the mod fetch URLs with `host.http_get`. On a server it is
+half of the permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also list each host, and
+by default none does. On a client it reaches public hosts only. See
+[HTTP requests](../how-to/world/http-requests.md) and [WebSockets](../how-to/world/websockets.md).
+
+```toml
+[native]
+http = true
+websocket = true
+```
+
+`websocket` (default off) allows `host.websocket_open` on a client; it reaches public `ws`/`wss` hosts only.
+
 A wasm mod adds `[wasm]` instead, written by `cargo horizon-mod build --wasm`
 ([Building to `mod.wasm`](../how-to/wasm-mods.md)):
 
@@ -125,8 +148,8 @@ base = { version = "^1", optional = false, side = "both", order = "after", reaso
 Versions refer to `horizon-mod.toml`, not Cargo metadata. `optional` defaults to false;
 `side` defaults to `"both"`; `order` is `"after"` (default), `"before"` or `"none"`.
 After means the dependency's listeners/content precede the owner's; before reverses that
-**dispatch** edge; none removes it. Reason is at most 512 bytes and URL must start with
-`https://`. Unknown fields and malformed values refuse the manifest; there is no `kind`
+**dispatch** edge; none removes it. URL must start with
+`https://`. Unknown fields, positional arrays, and malformed values refuse the manifest; there is no `kind`
 key or alternate optional spelling.
 
 Side is the **installation**, not the logical side executing a hook: an integrated server
@@ -143,9 +166,21 @@ checks, or manufacture a missing library. Physical libraries still resolve depen
 or refuse by name. Content constraints do not require an API package.
 See [Dependencies between mods](../concepts/dependencies.md).
 
-Top-level `[properties]` holds free-form values other mods read: strings, integers, floats and booleans only,
-at most 64 keys and 8 KiB (keys and strings by length, 8 bytes per number, 1 per boolean); a table, an array
-or a larger table refuses the package. A mod reads any loaded package's manifest through
+Native mods can request Cargo features from native API libraries in the detailed dependency
+form. The library defines them in its own Cargo.toml.
+
+```toml
+[dependencies]
+physics = { version = "^1", features = ["dim3", "f32"], default-features = false }
+```
+
+Cargo combines feature requests from the active dependents. Each dependency enables the
+library's defaults unless it sets `default-features = false`. One dependent can still enable
+defaults when another opts out. Feature selections affect the native build's identity.
+SDK and game crates keep their pinned feature sets.
+
+Top-level `[properties]` holds free-form values other mods read: strings, integers, floats and booleans only;
+a table or an array refuses the package. A mod reads any loaded package's manifest through
 `context.mods().get(id)`: `PackageInfo` gives `name`, `description`, `authors`, `license`, `homepage`,
 `issues`, `icon_path`, `runtime` (`Native`, `Wasm`, or `None` for content), `dependencies` and
 `property(key)`. Each readonly `PackageDependency` exposes `id()`, `version()`, `kind()`,
@@ -182,7 +217,7 @@ shaders = { version = "*", reason = "Flickers with the water shader", url = "htt
 ```
 
 An `[incompatible]` or `[discouraged]` entry is a semver requirement on the other mod's version, or a
-table with `version` (every version when left out), `reason` (at most 512 bytes), `url` (`https://`
+table with `version` (every version when left out), `reason`, `url` (`https://`
 only) and `side` (`"both"`, the default, `"client"` or `"server"`, the dedicated server). A rule
 about a mod that isn't loaded holds nothing. A matching incompatible mod refuses startup with the
 owner's reason and link; a matching discouraged mod loads with a warning in the log and on
@@ -228,10 +263,56 @@ earlier recipe at the same id. A jar may use any namespace. Only its passive
 `assets/` and `data/` participate: Java classes and the jar's own pack metadata are
 not loaded.
 
+**Taking part of a jar.** A `[[jar]]` table may add `take`, a list of path prefixes, to layer only those
+files of the jar:
+
+```toml
+[[jar]]
+id = "original_mod"
+version = "6.0.10"
+sha512 = "…"
+take = ["assets/original_mod", "assets/minecraft/atlases"]
+```
+
+Without `take` the whole jar is layered. With it, only files at or under one of its entries reach the
+asset pack and the data pack; the rest of the jar (another version's `data/`, foreign namespaces) never
+loads. Entries are compared case-sensitively and whole segment by whole segment, so `assets/create` keeps
+`assets/create/lang/en_us.json` but not `assets/create_extra/`. Each entry starts with `assets/` or `data/`,
+names at least a namespace, and may go deeper, down to a single file. The manifest is refused for an empty
+list, a leading, trailing or doubled `/`, a `.` or `..` segment, `\`, a glob character (`*`, `?`, `[`, `]`,
+`{`, `}`), a repeated entry or one another entry already covers. There are no globs and no excludes.
+`use-jar --take` also refuses an entry that matches no file in the jar; the game, which trusts the hash,
+only logs one. Two mods listing the same file each layer their own `take`.
+
+**Client-only jars.** A jar whose `take` names no `data/` prefix is needed on clients only. Dedicated
+servers, `--headless` runs (headless game tests among them) and the launcher's `server`, the server export
+and their `--allow-jar-downloads` paths leave it out: they never fetch, open or name it in an error. A
+client still refuses to load without it. A jar without `take`, or with any `data/` entry, is needed on both
+sides. A file shared by several mods is client-only only when every owner's `take` leaves out `data/`. There
+is no separate side key.
+
+**A file Modrinth does not carry.** The launcher looks a jar up on Modrinth by its SHA-512; a file Modrinth
+does not index (a CurseForge jar, whose lookup needs an API key but whose CDN address a pack manifest already
+states) names that address instead:
+
+```toml
+[[jar]]
+id = "original_mod"
+version = "6.0.10"
+sha512 = "…"
+url = "https://edge.forgecdn.net/files/1234/567/original_mod-6.0.10.jar"
+```
+
+The scheme must be `https`, with no port and no user info; the manifest is refused otherwise. This keeps the
+address a plain file on a web server, not a request into whatever runs on the player's machine — it does not
+restrict which host, so a manifest may name any host it likes; the SHA-512 is what decides which bytes are kept. The address is not part of the file's identity: two mods listing the
+same `sha512` need not agree on it, and the first owner that names one supplies it for every owner.
+`cargo horizon-mod use-jar --url <https://…>` records it.
+
 Original jars stay in `<game home>/jars/<sha512>.jar`; no bytes are copied into a
 mod. The launcher checks and supplies exact files, and the existing ZIP readers
 write only the decoded resource cache. The complete ordered reference list,
-including version, contributes to the composed root's stamp, so changing it
+including version and `take`, contributes to the composed root's stamp, so changing it
 rebuilds on the next resource load. Server `/reload` uses the accepted inputs of
 that composed root, not another package scan.
 
@@ -242,7 +323,16 @@ requirement fails as a whole; it never publishes code without the matching data.
 A missing input during `/reload` reports the typed failure to the command source
 and keeps the previous data and composed root. Content-only mods have no code to
 strand: each whole mod can instead be refused, with the reason in its Mods screen panel, including
-every owner of a shared missing file. The game never downloads jars.
+every owner of a shared missing file.
+
+**When the launcher fetches.** The launcher fetches every jar the cache does not hold: one whose table names a
+`url` from that address, the rest from Modrinth by SHA-512. The player is asked before the first download, so a
+fetch never happens behind their back. Each file is written beside its destination and renamed only once its
+SHA-512 matches, nothing larger than 512 MiB is kept, and a transfer that takes longer than 15 minutes is
+abandoned. A pinned address allows its own host and no other: a redirect to a different host, to plain `http`
+or to a port is refused before it is contacted. The game itself never downloads, so a jar
+that cannot be fetched stays missing: the refusal above names it, the content mod owning it is refused, and the
+game goes on without it with the reason in its Mods screen panel.
 
 ## Source paths
 
@@ -268,7 +358,7 @@ the mod list. The scaffold does not create a default icon.
 | What | Limit |
 | --- | --- |
 | A registry file, as downloaded | 64 MiB |
-| Selected native source files, excluding the manifest, icon and resources | 511 files, 64 MiB unpacked in total |
-| Content files | 65,536 files, 16 MiB each, 512 MiB in total |
+| Selected native source files, excluding the manifest, icon and resources | 262,144 files, 64 MiB unpacked in total |
+| Content files | 262,144 files (override with `HORIZON_MAX_CONTENT_FILES`; an invalid or zero value falls back to 262,144), 16 MiB each, 512 MiB in total |
 | `horizon-mod.toml` | 32 MiB |
 | `icon.png` | 256 KiB encoded, 512 × 512 pixels |

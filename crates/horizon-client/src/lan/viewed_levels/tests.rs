@@ -660,6 +660,18 @@ fn columns_of(got: &[Got], level: i32, kind: i32) -> Vec<(i32, i32)> {
         .collect()
 }
 
+#[track_caller]
+fn travel_to_nether(hub: &mut Hub, world: &mut World, rx: &Receiver<Out>) {
+    run_level(hub, world);
+    assert_eq!(
+        wrapped_columns(&got(rx), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
+        9
+    );
+    in_ctx(world, |ctx| {
+        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
+    });
+}
+
 /// A travel (`change_level`, Respawn keep 3) into the Nether the client views: the Nether's
 /// sent chunks are the player's own and are not sent again; the Overworld's two sent chunks are
 /// a view of level 0, forgotten wrapped once they lingered 52 ticks, then closed. A second
@@ -673,14 +685,7 @@ fn a_travel_into_a_viewed_level_swaps_it_with_the_level_left() {
         .update(0, |g| g.sent_chunks.extend([(0, 0), (1, 0)]));
     hub.set_dimension(NETHER);
     let mut nether_world = lit_columns(1);
-    run_level(&mut hub, &mut nether_world);
-    assert_eq!(
-        wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
-        9
-    );
-    in_ctx(&mut nether_world, |ctx| {
-        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
-    });
+    travel_to_nether(&mut hub, &mut nether_world, &rx[0]);
     let g = &hub.guests[0];
     assert_eq!(g.dimension, NETHER);
     let mut own: Vec<_> = g.sent_chunks.iter().copied().collect();
@@ -765,15 +770,7 @@ fn a_revision_1_client_is_not_switched() {
         .update(0, |g| g.sent_chunks.extend([(0, 0), (1, 0)]));
     hub.set_dimension(NETHER);
     let mut nether_world = lit_columns(1);
-    run_level(&mut hub, &mut nether_world);
-    assert_eq!(
-        wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
-        9,
-        "a revision-1 client still views levels"
-    );
-    in_ctx(&mut nether_world, |ctx| {
-        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
-    });
+    travel_to_nether(&mut hub, &mut nether_world, &rx[0]);
     let g = &hub.guests[0];
     assert!(g.viewed.views.is_empty(), "no view kept, none taken over");
     assert!(g.sent_chunks.is_empty());
@@ -926,6 +923,33 @@ fn a_viewed_sound_reaches_a_viewer_holding_its_chunk_within_its_distance() {
     );
     assert_eq!((sound.x, sound.y, sound.z), (452, 512, 66));
     assert_eq!((sound.source, sound.volume, sound.pitch), (4, 2.0, 1.25));
+    // The excluded connection hears nothing in its viewed level either, as
+    // `Level.playSound(except, ...)` leaves it out in its own level; excluding
+    // someone else changes nothing.
+    let excluded = hub.guests[0].conn;
+    hub.sound(
+        "minecraft:block.anvil.land",
+        at,
+        2.0,
+        1.25,
+        4,
+        Some(excluded),
+    );
+    assert_eq!(got(&rx[0]), [], "the excluded viewer hears nothing");
+    hub.sound(
+        "minecraft:block.anvil.land",
+        at,
+        2.0,
+        1.25,
+        4,
+        Some(excluded + 1_000),
+    );
+    let sent = got(&rx[0]);
+    assert_eq!(
+        wrapped_sounds(&sent).len(),
+        1,
+        "excluding another connection changes nothing"
+    );
     assert_eq!(got(&rx[1]), [], "2 does not hold chunk (3, 0)");
     assert_eq!(got(&rx[2]), [], "3 answered revision 2");
     // A sound bound to an entity the view does not track is not sent to it.
@@ -942,6 +966,13 @@ fn a_viewed_sound_reaches_a_viewer_holding_its_chunk_within_its_distance() {
         None,
     );
     assert_eq!(got(&rx[0]), []);
+    // The excluded viewer (connection 1) gets no wrapped copy either, though it holds the chunk.
+    hub.sound("minecraft:block.anvil.land", at, 2.0, 1.25, 4, Some(1));
+    assert_eq!(
+        got(&rx[0]),
+        [],
+        "the excluded viewer is left out of the wrapped copy"
+    );
 }
 
 /// With no client viewing a level, or none holding a sound's chunk, no wrapped copy of the sound
@@ -951,7 +982,7 @@ fn a_viewed_sound_reaches_a_viewer_holding_its_chunk_within_its_distance() {
 fn with_no_viewer_no_copy_is_built() {
     let (mut hub, rx) = hub_with(&[1], 2);
     let built = || -> Vec<u8> { panic!("a copy was built") };
-    hub.send_viewed_sound(NETHER, [8.5, 64.0, 8.5], 16.0, None, built);
+    hub.send_viewed_sound(NETHER, [8.5, 64.0, 8.5], 16.0, None, None, built);
     hub.set_viewed_areas(1, "test:portal", nether(1)).unwrap();
     hub.set_dimension(NETHER);
     run_level(&mut hub, &mut lit_columns(2));
@@ -959,8 +990,15 @@ fn with_no_viewer_no_copy_is_built() {
         wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
         9
     );
-    hub.send_viewed_sound("minecraft:the_end", [8.5, 64.0, 8.5], 16.0, None, built);
-    hub.send_viewed_sound(NETHER, [40.5, 64.0, 8.5], 16.0, None, built);
+    hub.send_viewed_sound(
+        "minecraft:the_end",
+        [8.5, 64.0, 8.5],
+        16.0,
+        None,
+        None,
+        built,
+    );
+    hub.send_viewed_sound(NETHER, [40.5, 64.0, 8.5], 16.0, None, None, built);
     assert_eq!(got(&rx[0]), []);
 }
 
@@ -1095,14 +1133,7 @@ fn a_travel_out_of_a_level_opened_after_login_does_not_swap_an_older_client() {
     hub.set_viewed_areas(1, "test:portal", nether(1)).unwrap();
     hub.set_dimension(NETHER);
     let mut nether_world = lit_columns(1);
-    run_level(&mut hub, &mut nether_world);
-    assert_eq!(
-        wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
-        9
-    );
-    in_ctx(&mut nether_world, |ctx| {
-        hub.change_level(0, [8.5, 64.0, 8.5], 0.0, None, false, 0, ctx);
-    });
+    travel_to_nether(&mut hub, &mut nether_world, &rx[0]);
     let g = &hub.guests[0];
     assert_eq!(g.dimension, NETHER);
     assert!(

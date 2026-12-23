@@ -39,7 +39,7 @@ pub fn shadow_params(entity: &str) -> (f32, f32) {
         | "stray" | "wither_skeleton" | "bogged" | "creeper" | "enderman" | "villager"
         | "wandering_trader" | "witch" | "pillager" | "vindicator" | "evoker" | "illusioner"
         | "blaze" | "breeze" | "snow_golem" | "copper_golem" | "strider" | "wolf" | "axolotl"
-        | "tnt" | "falling_block" | "end_crystal" => 0.5,
+        | "tnt" | "falling_block" | "end_crystal" | "ender_dragon" => 0.5,
         "cave_spider" => 0.56,
         "creaking" => 0.6,
         "pig" | "cow" | "mooshroom" | "sheep" | "goat" | "llama" | "trader_llama"
@@ -185,7 +185,6 @@ fn bounds(camera: DVec3, pos: DVec3, radius: f32) -> (glam::Vec3, glam::Vec3) {
 }
 
 /// Shadow quads for an entity at `pos` (interpolated feet position).
-#[allow(clippy::too_many_arguments)]
 pub fn shadow(
     world: &World,
     facts: &BlockFacts,
@@ -490,7 +489,10 @@ mod tests {
             crate::test_resources::server_loop_context(),
             level,
             None,
+            |_| {},
         );
+        // The flag follows the effect at sync (`updateDataBeforeSync`).
+        crate::mobs::ai::update_data_before_sync(&mut potion);
         let mobs = [seen, flagged, potion];
         let casters: Vec<_> = mob_casters(&mobs, 0.5).collect();
         assert_eq!(

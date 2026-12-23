@@ -10,14 +10,18 @@ import hashlib
 import json
 import os
 import re
-import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 from pathlib import Path
+
+if __package__:
+    from .environment import patched_environment, workflow_bash
+else:
+    from environment import patched_environment, workflow_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -28,9 +32,39 @@ FORK_GUARD = "github.event.pull_request.head.repo.full_name == github.repository
 VERIFY_PARTS = ("verify-scope", "verify-tree", "verify-lint", "verify-server", "verify-launcher", "verify-test",
                 "verify-mod-api")
 WINDOWS_WASM_JOB = "verify-windows-wasm-cache"
-VERIFY_NEEDS = (*VERIFY_PARTS, WINDOWS_WASM_JOB)
-# On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
-BASH = shutil.which("bash")
+# The Linux ARM64 cross-check runs on GitHub's hosted Ubuntu, as the Windows part does.
+LINUX_ARM64_JOB = "verify-linux-arm64"
+# native-clippy runs on hosted Windows/macOS, so verify judges it alongside the pooled parts above.
+VERIFY_NEEDS = (*VERIFY_PARTS, WINDOWS_WASM_JOB, LINUX_ARM64_JOB, "native-clippy")
+BASH = workflow_bash()
+
+
+def bash_at_least(major: int, minor: int) -> bool:
+    """Whether the selected bash is this version or later. `set -u` treats an empty array as unbound before 4.4, and
+    macOS ships 3.2; the plan step expands one."""
+    if not BASH:
+        return False
+    result = subprocess.run([BASH, "-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
+                            capture_output=True, text=True)
+    try:
+        return tuple(int(part) for part in result.stdout.strip().split(".")) >= (major, minor)
+    except ValueError:
+        return False
+
+
+def gnu_date() -> bool:
+    """Whether the spacing step's `date -u -d` reads its stamps: BSD's (macOS's) date takes no -d, and BusyBox's
+    takes `@0` but not the `YYYY-MM-DDTHH:MM:SSZ` stamps the step reads. Probed in the bash the test runs it under,
+    whose PATH is where the step's `date` comes from."""
+    if not BASH:
+        return False
+    try:
+        return subprocess.run([BASH, "-c", "date -u -d 2000-01-01T00:00:00Z +%s"],
+                              capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
 # verify's parts: our checks runners only with SELF_HOSTED_CI=all, Blacksmith's otherwise.
 ONLY_WITH_ALL = re.compile(r"^\$\{\{ vars\.SELF_HOSTED_CI == 'all' && fromJSON\('\[\"self-hosted\", \"linux\", "
                            r"\"horizon-checks\"\]'\) \|\| 'blacksmith-\d+vcpu-ubuntu-2404' \}\}$")
@@ -68,6 +102,24 @@ def runs_on(block):
                     folded.append(l.strip())
                 value = " ".join(folded)
             return value
+    return ""
+
+
+def job_if(block):
+    """The job's if value, a folded (`>-`) one included, whitespace collapsed."""
+    lines = block.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith("if:"):
+            value = line.split("if:", 1)[1].strip()
+            if value in (">-", ">", "|"):
+                indent = len(line) - len(line.lstrip()) + 2
+                folded = []
+                for l in lines[i + 1:]:
+                    if not l.startswith(" " * indent):
+                        break
+                    folded.append(l.strip())
+                value = " ".join(folded)
+            return " ".join(value.split())
     return ""
 
 
@@ -136,6 +188,80 @@ class OwnRunnerTests(unittest.TestCase):
         self.assertIn(f"needs: [{', '.join(VERIFY_NEEDS)}]", ci["verify"])
         # Never skipped: GitHub counts a skipped required check as passed.
         self.assertIn("if: always()", ci["verify"])
+
+    def test_automatic_pr_parity_queues_only_with_a_game_runner(self):
+        # No repository runner advertises horizon-game now (#21695): an automatic parity job (a harness change, no
+        # label) would wait a day for one and fail. It queues only with SELF_HOSTED_PARITY=true; a run-parity or
+        # frame-identity label (parity-scope's explicit) still queues it on purpose.
+        ci = dict(jobs((WORKFLOWS / "ci.yml").read_text()))
+        self.assertIn("explicit:", ci["parity-scope"])
+        # The whole condition: a `||` in place of the `&&` would queue automatic parity
+        # with SELF_HOSTED_PARITY unset, which no runner would pick up.
+        self.assertEqual(
+            job_if(ci["parity"]),
+            "needs.parity-scope.outputs.run == 'true' && "
+            "(vars.SELF_HOSTED_PARITY == 'true' || needs.parity-scope.outputs.explicit == 'true')",
+        )
+        if not BASH:
+            return
+        # Also pin the producer script in parity-scope: a harness-only change must emit explicit=false
+        # (so it does not bypass the SELF_HOSTED_PARITY gate), while run-parity / frame-identity emit explicit=true.
+        lines = ci["parity-scope"].splitlines()
+        run_idx = next(i for i, l in enumerate(lines) if l.strip() == "run: |")
+        indent = len(lines[run_idx]) - len(lines[run_idx].lstrip()) + 2
+        script_lines = []
+        for l in lines[run_idx + 1:]:
+            if l.strip() and not l.startswith(" " * indent):
+                break
+            script_lines.append(l[indent:] if len(l) >= indent else "")
+        script = "\n".join(script_lines)
+
+        def run_scope(changed_files, labels="", self_hosted_parity=""):
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "github_output"
+                out_file.touch()
+                stub = (
+                    'git() {\n'
+                    '  if [ "$1" = "merge-base" ]; then echo "base"; return 0; fi\n'
+                    '  if [ "$1" = "diff" ]; then printf "%s\\n" "$TEST_CHANGED"; return 0; fi\n'
+                    '  return 1\n'
+                    '}\n'
+                )
+                env = {
+                    **os.environ,
+                    "BASE_SHA": "base",
+                    "LABELS": labels,
+                    "SELF_HOSTED_PARITY": self_hosted_parity,
+                    "GITHUB_OUTPUT": str(out_file),
+                    "TEST_CHANGED": changed_files,
+                }
+                res = subprocess.run([BASH, "-euo", "pipefail", "-c", stub + script],
+                                     env=env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                outputs = dict(
+                    line.split("=", 1) for line in out_file.read_text().splitlines() if "=" in line
+                )
+                return outputs, res.stdout
+
+        # Harness-only change, no label, gate unset -> run=true, explicit=false, logs skip reason.
+        out, log = run_scope("tools/test_mob_ai_parity.py")
+        self.assertEqual(out, {"run": "true", "explicit": "false"})
+        self.assertIn("Automatic parity is off", log)
+
+        # Harness-only change, no label, gate enabled case-insensitively -> run=true, explicit=false, no skip log.
+        out, log = run_scope("tools/differences/example.toml", self_hosted_parity="TRUE")
+        self.assertEqual(out, {"run": "true", "explicit": "false"})
+        self.assertNotIn("Automatic parity is off", log)
+
+        # Deliberate labels -> explicit=true even without harness changes or SELF_HOSTED_PARITY.
+        for label in ("run-parity", "frame-identity"):
+            out, log = run_scope("crates/horizon-core/src/lib.rs", labels=label)
+            self.assertEqual(out, {"run": "true", "explicit": "true"}, label)
+            self.assertNotIn("Automatic parity is off", log, label)
+
+        # Unrelated change, no label -> run=false, explicit=false.
+        out, _ = run_scope("crates/horizon-core/src/lib.rs")
+        self.assertEqual(out, {"run": "false", "explicit": "false"})
 
     def test_forks_reach_only_the_checks_runners(self):
         # An approved fork's pull request ending in 0 runs on horizon-checks like this repository's own (GitHub's
@@ -382,6 +508,7 @@ class HostedParityTests(unittest.TestCase):
             self.assertEqual(Path(f"{out}.home").read_text(), "")
             self.assertFalse(marker.exists())
 
+    @unittest.skipUnless(BASH, "needs bash")
     def test_the_plans_key_values_are_checked_before_they_name_anything(self):
         # They come from the tested tree (the plan job): the step's own check, run with good and bad values.
         script = self.step("Cache keys")["run"].split("\nh() {", 1)[0]
@@ -538,6 +665,7 @@ class HostedParityTests(unittest.TestCase):
             self.assertNotIn("concurrency", job, name)
 
     @unittest.skipUnless(BASH, "needs bash")
+    @unittest.skipUnless(bash_at_least(4, 4), "the plan step expands an empty array under set -u: needs bash 4.4")
     def test_a_push_plans_every_harness_and_tests_its_own_commit(self):
         # The plan step's selection, with tools/parity_plan.py replaced by a stub that prints its arguments.
         run = self.step("The harnesses, in shards by probe", self.plan)["run"].split("\npython3 - <<'EOF'", 1)[0]
@@ -685,6 +813,8 @@ class HostedParityTests(unittest.TestCase):
             (folder / ".local/parity-runner/state.json").write_text(json.dumps({"harnesses": records}))
             env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
                    "RUNNER_TEMP": str(folder), "HARNESSES": "food light sculk crafter", "SHARD": "3"}
+            if "TZ" in os.environ:
+                env["TZ"] = os.environ["TZ"]
             subprocess.run([sys.executable, "-c", program], cwd=folder, env=env, check=True)
             written = json.loads((folder / "parity-hosted-logs/results-3.json").read_text())
             self.assertEqual(written, {"food": {"status": "pass", "retried": True},
@@ -717,6 +847,8 @@ class HostedParityTests(unittest.TestCase):
         self.assertEqual(marker["if"], "steps.spacing.outputs.marker == 'true'")
 
     @unittest.skipUnless(BASH, "needs bash")
+    @unittest.skipUnless(gnu_date(), "the spacing step reads stamps with GNU date -d, which BSD's date lacks and "
+                                     "BusyBox's cannot parse")
     def test_a_push_runs_in_full_only_three_hours_after_the_last_full_push(self):
         step = self.step("Whether this run is due", self.workflow["jobs"]["spacing"]["steps"])
         run = step["run"]
@@ -777,7 +909,7 @@ class HostedParityTests(unittest.TestCase):
         self.assertEqual(self.workflow["jobs"]["run"]["env"]["PARITY_SOLO"], "1")
         sys.path.insert(0, str(ROOT / "tools"))
         import parity
-        with mock.patch.dict(os.environ, {"PARITY_SOLO": "1"}):
+        with patched_environment({"PARITY_SOLO": "1"}):
             self.assertEqual(parity.solo_harnesses({"solo": {"remote_fireball": "two windows"}}), {"remote_fireball"})
 
     def test_the_crates_are_fetched_before_any_harness_and_after_the_secret_steps(self):
@@ -805,24 +937,25 @@ class VerifyGateTests(unittest.TestCase):
     """verify, the check main requires, when verify-scope leaves a part out (#18843): a part left out passes, and one
     that failed, was cancelled or was never decided for fails."""
 
-    PASSED = {"SCOPE": "success", "TREE": "success", "LINT": "success", "SERVER": "success", "LAUNCHER": "success",
-              "TEST": "success", "MODAPI": "success", "EVENT": "pull_request", "RUST_ANSWER": "true",
-              "LAUNCHER_ANSWER": "true", "MODAPI_ANSWER": "true",
-              "WINDOWS_WASM_CACHE": "success", "WINDOWS_WASM_CACHE_ANSWER": "true"}
+    PASSED = {"SCOPE": "success", "TREE": "success", "LINT": "success", "NATIVE": "success", "SERVER": "success",
+              "LAUNCHER": "success", "TEST": "success", "MODAPI": "success", "EVENT": "pull_request",
+              "RUST_ANSWER": "true", "LAUNCHER_ANSWER": "true", "MODAPI_ANSWER": "true",
+              "WINDOWS_WASM_CACHE": "success", "WINDOWS_WASM_CACHE_ANSWER": "true", "ARM64": "success"}
     # Each part verify-scope can leave out: its result's variable, its job, the answer that decides it, that answer's
     # output, and whether the merge queue leaves the part out too.
     GATED = [("LINT", "verify-lint", "RUST_ANSWER", "rust", True),
              ("SERVER", "verify-server", "RUST_ANSWER", "rust", True),
              ("LAUNCHER", "verify-launcher", "LAUNCHER_ANSWER", "launcher", True),
              ("TEST", "verify-test", "RUST_ANSWER", "rust", False),
-             ("MODAPI", "verify-mod-api", "MODAPI_ANSWER", "mod_api", False)]
+             ("MODAPI", "verify-mod-api", "MODAPI_ANSWER", "mod_api", False),
+             ("ARM64", LINUX_ARM64_JOB, "RUST_ANSWER", "rust", True)]
 
     @classmethod
     def setUpClass(cls):
         sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
         import yaml
         cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
-        (cls.gate,) = cls.jobs["verify"]["steps"]
+        (cls.gate,) = [step for step in cls.jobs["verify"]["steps"] if step.get("id") == "verify-parts"]
         (cls.answers,) = [step for step in cls.jobs["verify-scope"]["steps"] if step.get("id") == "answers"]
 
     def bash(self, script, env):
@@ -840,8 +973,10 @@ class VerifyGateTests(unittest.TestCase):
         # Without always() a failed or skipped part would skip verify, which GitHub counts as passed.
         self.assertEqual(self.jobs["verify"]["if"], "always()")
         for name, part in [("SCOPE", "verify-scope"), ("TREE", "verify-tree"), ("LINT", "verify-lint"),
-                           ("SERVER", "verify-server"), ("LAUNCHER", "verify-launcher"), ("TEST", "verify-test"),
-                           ("MODAPI", "verify-mod-api"), ("WINDOWS_WASM_CACHE", WINDOWS_WASM_JOB)]:
+                           ("NATIVE", "native-clippy"), ("SERVER", "verify-server"),
+                           ("LAUNCHER", "verify-launcher"), ("TEST", "verify-test"),
+                           ("MODAPI", "verify-mod-api"), ("WINDOWS_WASM_CACHE", WINDOWS_WASM_JOB),
+                           ("ARM64", LINUX_ARM64_JOB)]:
             self.assertEqual(self.gate["env"][name], "${{ needs.%s.result }}" % part)
         self.assertEqual(self.gate["env"]["EVENT"], "${{ github.event_name }}")
         self.assertEqual(self.gate["env"]["RUST_ANSWER"], "${{ needs.verify-scope.outputs.rust }}")
@@ -873,18 +1008,32 @@ class VerifyGateTests(unittest.TestCase):
                                                "MOD_API": "${{ steps.rust.outputs.mod_api }}",
                                                "WINDOWS_WASM_CACHE": "${{ steps.rust.outputs.windows_wasm_cache }}"})
 
-    def test_windows_cache_tests_run_natively_only_on_selected_pull_requests(self):
+    def test_windows_cache_and_store_tests_run_as_parallel_legs_on_selected_pull_requests_and_pushes(self):
         job = self.jobs[WINDOWS_WASM_JOB]
         self.assertEqual(job["needs"], "verify-scope")
+        # A push (main's own) is what saves each leg's cache; verify-scope still selects the legs on a pull request.
         self.assertEqual(job["if"],
-                         "github.event_name == 'pull_request' && needs.verify-scope.outputs.windows_wasm_cache != 'false'")
+                         "(github.event_name == 'pull_request' || github.event_name == 'push') && "
+                         "needs.verify-scope.outputs.windows_wasm_cache != 'false'")
+        self.assertEqual(job["name"], "verify (Windows Wasm cache, ${{ matrix.leg }})")
         self.assertEqual(job["runs-on"], "windows-latest")
         self.assertEqual(job["permissions"], {"contents": "read"})
-        checkout, version, toolchain, test = job["steps"]
+        self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"include": [
+            {"leg": "mod-wasm", "cache-key": "windows-mod-wasm-cache"},
+            {"leg": "chunk-store", "cache-key": "windows-chunk-store-cache"}]}})
+        checkout, version, toolchain, cache, test, store_test = job["steps"]
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertIn("tools/ci/rust-version", version["run"])
         self.assertEqual(toolchain["with"]["toolchain"], "${{ steps.rust.outputs.version }}-x86_64-pc-windows-msvc")
+        # Each leg restores its own shared-key cache, saved only from main's pushes, as native-clippy's is.
+        self.assertTrue(cache["uses"].startswith("Swatinem/rust-cache@"), cache["uses"])
+        self.assertEqual(cache["with"], {"shared-key": "${{ matrix.cache-key }}",
+                                         "save-if": "${{ github.ref == 'refs/heads/main' }}"})
+        self.assertEqual(test["if"], "${{ matrix.leg == 'mod-wasm' }}")
         self.assertEqual(test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache")
+        self.assertEqual(store_test["if"], "${{ matrix.leg == 'chunk-store' }}")
+        self.assertEqual(store_test["env"]["CARGO_PROFILE_TEST_OPT_LEVEL"], "2")
+        self.assertEqual(store_test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-chunk-store --features test-support")
 
     def test_verify_requires_the_windows_cache_result_only_on_selected_pull_requests(self):
         for event in ("push", "merge_group", "workflow_dispatch"):
@@ -937,8 +1086,8 @@ class VerifyGateTests(unittest.TestCase):
             with self.subTest(part=name):
                 self.assertTrue(self.passes(**{name: "skipped", answer: "false"}))
         # All of them at once: a pull request that changes only documentation.
-        self.assertTrue(self.passes(LINT="skipped", SERVER="skipped", LAUNCHER="skipped", TEST="skipped",
-                                    MODAPI="skipped", RUST_ANSWER="false", LAUNCHER_ANSWER="false",
+        self.assertTrue(self.passes(LINT="skipped", NATIVE="skipped", SERVER="skipped", LAUNCHER="skipped",
+                                    TEST="skipped", MODAPI="skipped", RUST_ANSWER="false", LAUNCHER_ANSWER="false",
                                     MODAPI_ANSWER="false", WINDOWS_WASM_CACHE="skipped",
                                     WINDOWS_WASM_CACHE_ANSWER="false"))
 
@@ -981,7 +1130,8 @@ class VerifyGateTests(unittest.TestCase):
                                                  MODAPI_ANSWER=""))
 
     def test_the_merge_queue_shape_passes(self):
-        self.assertTrue(self.passes(EVENT="merge_group", LINT="skipped", SERVER="skipped", LAUNCHER="skipped"))
+        self.assertTrue(self.passes(EVENT="merge_group", LINT="skipped", NATIVE="skipped", SERVER="skipped",
+                                    LAUNCHER="skipped"))
 
     def test_the_merge_queue_still_runs_the_rust_tests_and_mod_api(self):
         # Their `if`s don't leave the merge queue out and verify-scope answers true there, so a skip is no decision.
@@ -997,7 +1147,7 @@ class VerifyGateTests(unittest.TestCase):
 
     def test_every_part_ends_with_a_bounded_load_probe_that_cannot_fail_it(self):
         for part in ("verify-tree", "verify-lint", "verify-server", "verify-launcher", "verify-test",
-                     "verify-mod-api"):
+                     "verify-mod-api", LINUX_ARM64_JOB):
             with self.subTest(part=part):
                 probe = self.jobs[part]["steps"][-1]
                 self.assertEqual(probe["name"], "Load probe")
@@ -1032,7 +1182,11 @@ class InstallRustTests(unittest.TestCase):
                 path = Path(scratch) / name
                 path.write_text("#!/usr/bin/env bash\n" + body, newline="\n")
                 path.chmod(0o755)
-            env = {**os.environ, "HOSTED": "true", **env, "PATH": scratch + os.pathsep + os.environ["PATH"]}
+            # These tests cover apt beside rustup, not sccache: without the opt-out an inherited GITHUB_ENV on a
+            # hosted runner sends install_rust.sh into its real sccache download (120 s per attempt, 3 retries),
+            # past the 60 s cap below, instead of the warn-and-compile-uncached path.
+            env = {**os.environ, "HOSTED": "true", "HORIZON_NO_SCCACHE": "1", **env,
+                   "PATH": scratch + os.pathsep + os.environ["PATH"]}
             return subprocess.run([BASH, str(ROOT / "tools/ci/install_rust.sh"), *packages], env=env,
                                   capture_output=True, text=True, timeout=60)
 
@@ -1046,6 +1200,23 @@ class InstallRustTests(unittest.TestCase):
         # The bound runs as root, so it can stop apt-get and the dpkg it starts, not only sudo.
         self.assertIn("sudo timeout -k 30 300 apt-get update", result.stdout)
         self.assertIn(f"sudo timeout -k 30 300 {install}", result.stdout)
+
+    def test_update_fetches_only_binary_indexes(self):
+        # #20384: translations, AppStream Components, command-not-found and deb-src Sources are not inputs to the
+        # binary install, so the bounded update switches each off; the install invocation itself stays unchanged.
+        result = self.install("libudev-dev")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        updates = [line for line in lines if "apt-get update" in line]
+        installs = [line for line in lines if "apt-get install" in line]
+        self.assertTrue(updates, result.stdout)
+        self.assertTrue(installs, result.stdout)
+        for option in ("-o Acquire::Languages=none",
+                       "-o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false",
+                       "-o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false",
+                       "-o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false"):
+            self.assertTrue(all(option in line for line in updates), updates)
+            self.assertTrue(all(option not in line for line in installs), installs)
 
     def test_a_rustup_failure_still_reaps_apt_and_shows_it(self):
         result = self.install("libudev-dev", FAKE_RUSTUP="3", FAKE_APT_SLEEP="1")
@@ -1104,7 +1275,7 @@ class TryRunTests(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request'", report[0])
         # The job runs only where verify-scope's answer let it start: no step asks again.
         self.assertNotIn("steps.rust", report[0])
-        self.assertIn("cargo build --locked --quiet -p horizon-mod-api-gen --bin horizon-stage\n", report[0])
+        self.assertIn("cargo build --locked --quiet -p horizon-stage --bin horizon-stage\n", report[0])
         self.assertIn("HORIZON_STAGE_TOOL=", report[0])
         self.assertIn("EVENT: ${{ github.event_name }}\n", report[0])
         self.assertNotIn("continue-on-error", report[0])
@@ -1128,6 +1299,110 @@ class TryRunTests(unittest.TestCase):
         self.assertIn("retention-days: 3", block)
         # Not the workflow's actions: read.
         self.assertIn("    permissions:\n      contents: read\n", block)
+
+
+class LinuxArm64Tests(unittest.TestCase):
+    """verify-linux-arm64 cross-checks the engine for aarch64-unknown-linux-gnu on GitHub's hosted Ubuntu. The
+    workflow is a machine-consumed contract: the target, the C cross compiler and what is checked must stay."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+        import yaml
+        cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
+
+    def test_the_cross_check_runs_on_hosted_ubuntu(self):
+        job = self.jobs[LINUX_ARM64_JOB]
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(job["needs"], "verify-scope")
+        self.assertEqual(job["if"],
+                         "github.event_name != 'merge_group' && needs.verify-scope.outputs.rust != 'false'")
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        steps = {step.get("name"): step for step in job["steps"] if step.get("name")}
+        checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+        self.assertIs(checkout["with"]["persist-credentials"], False)
+        toolchain = next(step for step in job["steps"] if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
+        self.assertIn("aarch64-unknown-linux-gnu", toolchain["with"]["targets"])
+        install = steps["Install the C cross compiler and the target's libc headers"]["run"]
+        # gcc-aarch64-linux-gnu alone leaves the target's headers out and the host's are used instead.
+        for package in ("gcc-aarch64-linux-gnu", "libc6-dev-arm64-cross"):
+            self.assertIn(package, install)
+        command = shlex.split(steps["Check the engine for Linux ARM64"]["run"])
+        self.assertEqual(command[:3], ["cargo", "check", "--locked"])
+        self.assertEqual(command[command.index("--target") + 1], "aarch64-unknown-linux-gnu")
+        packages = {command[i + 1] for i, arg in enumerate(command) if arg == "-p"}
+        self.assertEqual(packages, {"horizon-simd", "horizon-core", "horizon-threads", "horizon-world",
+                                    "horizon-chunk-store"})
+
+
+class NativeClippyTests(unittest.TestCase):
+    """native-clippy lints the platform-specific crates on hosted Windows and Blacksmith macOS. It follows verify-scope's Rust
+    answer directly, beside verify-lint rather than after it, and the required verify aggregate judges it like the other parts
+    that may be left out."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
+        import yaml
+        cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
+
+    def test_native_lint_coverage_and_host_isolation(self):
+        # The workflow is a machine-consumed contract: both platforms must check every requested crate.
+        workflow = dict(jobs((WORKFLOWS / "ci.yml").read_text()))
+        native = workflow["native-clippy"]
+        parsed = self.jobs["native-clippy"]
+        # verify-scope decides once; native-clippy reads that answer directly and starts beside verify-lint.
+        self.assertEqual(self.jobs["verify-lint"]["outputs"], {"rust": "${{ needs.verify-scope.outputs.rust }}"})
+        self.assertNotIn("outputs:", workflow["verify"])
+        self.assertIn("needs: verify-scope", native)
+        self.assertIn("if: github.event_name != 'merge_group' && needs.verify-scope.outputs.rust != 'false'", native)
+        self.assertEqual(parsed["runs-on"], "${{ matrix.runner }}")
+        self.assertEqual(parsed["strategy"]["matrix"]["include"], [
+            {"os": "windows-latest", "runner": "windows-latest"},
+            {"os": "macos-15", "runner": "blacksmith-6vcpu-macos-15"},
+        ])
+        self.assertIn("contents: read", native)
+        self.assertIn("persist-credentials: false", native)
+        self.assertNotRegex(native, r":\s*write|secrets\.|self-hosted")
+        lint = next(step["run"] for step in parsed["steps"] if step.get("name") == "Lint the server build and "
+                    "platform-specific crates")
+        command = shlex.split(lint)
+        packages = {command[i + 1] for i, arg in enumerate(command) if arg == "-p"}
+        self.assertEqual(packages, {"horizon-client", "horizon-threads", "horizon-perf-format",
+                                    "horizon-perf-share", "horizon-server"})
+        for flag in ("--all-targets", "--locked", "--no-default-features"):
+            self.assertIn(flag, command)
+        self.assertEqual(command[-3:], ["--", "-D", "warnings"])
+
+    def test_verify_judges_native_lint(self):
+        # The required aggregate fails on a failed or cancelled native job, and passes a skipped one only where its
+        # own gate could have left it out: a documentation-only pull request or the merge queue.
+        verify = self.jobs["verify"]
+        self.assertIn("native-clippy", verify["needs"])
+        gate = verify["steps"][0]
+        self.assertEqual(gate["env"]["NATIVE"], "${{ needs.native-clippy.result }}")
+        base = {"SCOPE": "success", "TREE": "success", "LINT": "success", "NATIVE": "success",
+                "SERVER": "success", "LAUNCHER": "success", "TEST": "success", "MODAPI": "success",
+                "EVENT": "pull_request", "RUST_ANSWER": "true", "LAUNCHER_ANSWER": "true",
+                "MODAPI_ANSWER": "true", "WINDOWS_WASM_CACHE": "success", "WINDOWS_WASM_CACHE_ANSWER": "true",
+                "ARM64": "success"}
+        if not BASH:
+            self.skipTest("no bash")
+
+        def passes(**changes):
+            return subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", gate["run"]],
+                                  env={**os.environ, **base, **changes}, capture_output=True, text=True).returncode == 0
+
+        self.assertTrue(passes())
+        for result in ("failure", "cancelled"):
+            with self.subTest(result=result):
+                self.assertFalse(passes(NATIVE=result))
+                self.assertFalse(passes(NATIVE=result, EVENT="merge_group"))
+        self.assertTrue(passes(NATIVE="skipped", RUST_ANSWER="false"))
+        self.assertTrue(passes(NATIVE="skipped", EVENT="merge_group", LINT="skipped", SERVER="skipped",
+                               LAUNCHER="skipped"))
+        self.assertFalse(passes(NATIVE="skipped"))
+        self.assertFalse(passes(NATIVE="skipped", RUST_ANSWER="FALSE"))
 
 
 if __name__ == "__main__":

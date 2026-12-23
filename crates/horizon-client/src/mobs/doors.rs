@@ -35,6 +35,7 @@ pub fn is_zombie(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
     )
@@ -207,7 +208,9 @@ impl Goal for BreakDoor {
                 data: 0,
             });
             if !m.ai.swinging {
-                m.swing();
+                // `swingForAttack(getUsedItemHand())`: the off hand while its
+                // flag is set, whether or not a use is still running.
+                m.swing_for_attack(m.extra.using_off_hand);
             }
         }
         self.break_time += 1;

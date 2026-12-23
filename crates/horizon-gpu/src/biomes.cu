@@ -30,12 +30,13 @@ __device__ __forceinline__ long long bi_quantize(float v) {
   if (p <= -9.2233720368547758e18f) return (long long)0x8000000000000000ULL;
   return __float2ll_rz(p);
 }
-// SearchSpace::distance (Parameter::distance), in modular 64-bit arithmetic
+// SearchSpace::distance (Parameter::distance), in modular 64-bit arithmetic. Above an interval, 26.4
+// counts value - max + 1: a value at the maximum is one unit away.
 __device__ __forceinline__ long long bi_distance_row(const long long *e, const long long *v) {
   unsigned long long s = (unsigned long long)e[12];
 #pragma unroll
   for (int a = 0; a < 6; ++a) {
-    long long above = (long long)((unsigned long long)v[a] - (unsigned long long)e[6 + a]);
+    long long above = (long long)((unsigned long long)v[a] - (unsigned long long)e[6 + a] + 1ULL);
     long long d;
     if (above > 0) {
       d = above;

@@ -1,7 +1,7 @@
 //! Shader API 0.2's kept resources (#16011 item 4): every manifest rule of `[kept]`,
 //! `[[resource]]`, a kept `output` and options' `resets`.
 use horizon_shader_api::kept::{Element, Format, Keep, Shape};
-use horizon_shader_api::{MANIFEST, Manifest, Pack, check};
+use horizon_shader_api::{MANIFEST, Manifest, Pack, StageKind, check, compose};
 
 const HEAD: &str = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n";
 /// The pass that draws the picture, after every other entry.
@@ -121,6 +121,61 @@ fn a_pack_with_kept_resources_passes_the_check() {
     check(&pack).unwrap();
 }
 
+/// A buffer's `file`: a plain `.bin` path, a buffer's only, read by the check into the report
+/// when it holds exactly `buffer` bytes; a pack holds it only when a resource names it.
+#[test]
+fn a_buffer_starts_from_its_file() {
+    let table = resource(
+        "table",
+        "buffer = 32\nelement = \"vec4<u32>\"\nfile = \"data/table.bin\"",
+    );
+    let m = parse(&table).unwrap();
+    let r = &m.kept.resources[0];
+    assert_eq!(r.file.as_deref(), Some("data/table.bin"));
+    assert!(r.data.is_none(), "the manifest alone reads no file");
+    refused(
+        &resource(
+            "t",
+            "format = \"r32float\"\nsize = [1, 1]\nfile = \"t.bin\"",
+        ),
+        "`file` is a buffer's",
+    );
+    for file in ["t.dat", "../t.bin", "/t.bin", ".t.bin", "a//t.bin"] {
+        let shape = format!("buffer = 4\nelement = \"u32\"\nfile = \"{file}\"");
+        refused(&resource("t", &shape), "not a plain path to a .bin file");
+    }
+    let post = "fn post(input: PostInput) -> vec4<f32> { return input.color; }\n";
+    let pack = |manifest: &str, bin: Option<Vec<u8>>| {
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            MANIFEST.to_owned(),
+            format!("{HEAD}{manifest}{LAST}").into_bytes(),
+        );
+        files.insert("last.wgsl".to_owned(), post.as_bytes().to_vec());
+        if let Some(bin) = bin {
+            files.insert("data/table.bin".to_owned(), bin);
+        }
+        Pack::from_files(files)
+    };
+    let bytes: Vec<u8> = (0..32).collect();
+    let report = check(&pack(&table, Some(bytes.clone())).unwrap()).unwrap();
+    let data = report.manifest.kept.resources[0].data.as_ref().unwrap();
+    assert_eq!(data.bytes(), &bytes[..]);
+    let short = check(&pack(&table, Some(vec![0; 16])).unwrap()).unwrap_err();
+    assert_eq!(short[0].file, "data/table.bin");
+    assert_eq!(
+        short[0].message,
+        "16 bytes, but resource \"table\" has buffer = 32"
+    );
+    let missing = pack(&table, None).unwrap_err();
+    assert_eq!(
+        missing,
+        "data/table.bin: named in horizon-shaders.toml but missing"
+    );
+    let unnamed = pack(RES, Some(bytes)).unwrap_err();
+    assert!(unnamed.contains("its [[resource]] files"), "{unnamed}");
+}
+
 #[test]
 fn reserved_and_taken_names_are_refused() {
     // `distance` and `active` are WGSL's: the API says `ray_length` and `in_bounds`.
@@ -198,7 +253,15 @@ fn a_resource_has_one_shape() {
         "[[resource]]\nname = \"r\"\nbuffer = 4\nelement = \"u32\"\nkeep = \"frame\"\n",
         "keep \"frame\"",
     );
-    for element in ["u32", "atomic<u32>", "f32", "vec4<u32>", "vec4<f32>"] {
+    let elements = [
+        "u32",
+        "atomic<u32>",
+        "f32",
+        "atomic<f32>",
+        "vec4<u32>",
+        "vec4<f32>",
+    ];
+    for element in elements {
         parse(&resource(
             "r",
             &format!("buffer = 64\nelement = \"{element}\""),
@@ -247,19 +310,19 @@ fn counts_and_memory_are_bounded() {
             .collect::<String>()
     };
     let small = "buffer = 4\nelement = \"u32\"";
-    parse(&many(8, small)).unwrap();
+    parse(&many(32, small)).unwrap();
     refused(
-        &many(9, small),
-        "9 [[resource]] entries; a pack may declare 8",
+        &many(33, small),
+        "33 [[resource]] entries; a pack may declare 32",
     );
-    // Two 16 MiB caches fit, and nothing more.
-    let half = "buffer = 16777216\nelement = \"vec4<u32>\"";
+    // Two 128 MiB caches fit, and nothing more.
+    let half = "buffer = 134217728\nelement = \"vec4<u32>\"";
     parse(&many(2, half)).unwrap();
     refused(
         &format!("{}{}", many(2, half), resource("more", small)),
-        "buffers take 33554436 bytes",
+        "buffers take 268435460 bytes; a pack may keep 268435456",
     );
-    // 32 MiB of fixed textures, both versions counted, as buffers. What 1 MiB took still passes
+    // 32 MiB of fixed textures, both versions counted. What 1 MiB took still passes
     // (two 128² of 16-byte texels), and so do a 512² trail or height map, a 1024² `rgba16float`
     // (16 MiB) and two of those, but not a texel more.
     for format in ["rgba32float", "rgba32uint"] {
@@ -394,14 +457,26 @@ fn what_four_targets_took_still_passes() {
 }
 
 /// 16 outputs at most, the bindings below the scene's, whatever they take: 17 at 0.25 are
-/// 17/16 of a texture. (Today the 12 post passes allow 11.)
+/// 17/16 of a texture.
 #[test]
 fn post_outputs_are_at_most_sixteen() {
-    let e = parse(&outputs(&[Some(0.25); 16])).unwrap_err();
-    assert!(e.contains("post passes; a pack may chain 12"), "{e}");
+    parse(&outputs(&[Some(0.25); 16])).unwrap();
     refused(
         &outputs(&[Some(0.25); 17]),
         "17 [[post]] outputs; a pack may write 16",
+    );
+}
+
+/// A pack may chain 40 post passes: a traced GI chain (bloom, AO, ReSTIR, a temporal denoise,
+/// light probes and bounced light, each with its kept copy) takes about 32.
+#[test]
+fn a_pack_chains_forty_post_passes() {
+    let pass = |i: usize| format!("[[post]]\nfile = \"p{i}.wgsl\"\n");
+    // `parse` adds the pass that draws the picture.
+    parse(&(0..39).map(pass).collect::<String>()).unwrap();
+    refused(
+        &(0..40).map(pass).collect::<String>(),
+        "41 post passes; a pack may chain 40",
     );
 }
 
@@ -453,6 +528,41 @@ fn an_output_writes_a_kept_texture_at_its_size() {
         last.unwrap_err()
             .contains("the last [[post]] pass draws the picture")
     );
+}
+
+/// A pass with an `output` keeps its alpha, whether it writes a target of the pack's own or a kept
+/// texture: the pack reads the data it stores there back. The pass that draws the next `previous`
+/// (and the last, which draws the picture) still gets alpha 1.
+#[test]
+fn an_output_keeps_the_pass_s_alpha() {
+    // `tex` is rgba16float here, not RES's r32float, so the alpha it keeps is a channel it has.
+    let tex =
+        "[[resource]]\nname = \"tex\"\nformat = \"rgba16float\"\nsize = [4, 4]\nkeep = \"view\"\n";
+    let manifest = format!(
+        "{HEAD}{tex}[[post]]\nfile = \"own.wgsl\"\noutput = \"own\"\n\
+         [[post]]\nfile = \"kept.wgsl\"\noutput = \"tex\"\n\
+         [[post]]\nfile = \"chain.wgsl\"\n{LAST}"
+    );
+    let post = "fn post(input: PostInput) -> vec4<f32> { return input.color; }\n";
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(MANIFEST.to_owned(), manifest.into_bytes());
+    for file in ["own.wgsl", "kept.wgsl", "chain.wgsl", "last.wgsl"] {
+        files.insert(file.to_owned(), post.as_bytes().to_vec());
+    }
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let kept = "return post(PostInput(in.uv, in.position.xy, color, depth_at(in.uv)));";
+    let opaque = ").rgb, 1.0);";
+    for (file, keeps) in [
+        ("own.wgsl", true),
+        ("kept.wgsl", true),
+        ("chain.wgsl", false),
+        ("last.wgsl", false),
+    ] {
+        let text = compose(&pack, StageKind::Post, file).text;
+        assert_eq!(text.contains(kept), keeps, "{file}");
+        assert_eq!(text.contains(opaque), !keeps, "{file}");
+    }
 }
 
 #[test]

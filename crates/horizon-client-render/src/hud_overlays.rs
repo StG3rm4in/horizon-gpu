@@ -280,7 +280,15 @@ impl Titles {
     /// `setTitle`.
     pub fn set_title(&mut self, title: Text) {
         self.title = Some(title);
-        self.time = self.fade_in + self.stay + self.fade_out;
+        self.time = self.total_time();
+    }
+    /// The full title duration. Wrapping, as vanilla's Java `int` sum is: a
+    /// mod or server may set times near `i32::MAX`, and the sum must not
+    /// panic in checked builds.
+    fn total_time(&self) -> i32 {
+        self.fade_in
+            .wrapping_add(self.stay)
+            .wrapping_add(self.fade_out)
     }
     /// `setSubtitle`.
     pub fn set_subtitle(&mut self, subtitle: Text) {
@@ -298,7 +306,7 @@ impl Titles {
             self.fade_out = fade_out;
         }
         if self.time > 0 {
-            self.time = self.fade_in + self.stay + self.fade_out;
+            self.time = self.total_time();
         }
     }
     /// `clearTitles`.
@@ -386,8 +394,8 @@ impl Titles {
         }
         let t = self.time as f32 - partial;
         let mut alpha = 255;
-        if self.time > self.fade_out + self.stay {
-            let time = (self.fade_in + self.stay + self.fade_out) as f32 - t;
+        if self.time > self.fade_out.wrapping_add(self.stay) {
+            let time = self.total_time() as f32 - t;
             alpha = (time * 255.0 / self.fade_in as f32) as i32;
         }
         if self.time <= self.fade_out {
@@ -923,15 +931,16 @@ pub fn spyglass(w: i32, h: i32, scale: f32) -> Vec<GuiDraw> {
     ]
 }
 
-/// `Hud.extractPortalOverlay`: the nether portal block sprite over the screen.
-pub fn portal_overlay(w: i32, h: i32, mut alpha: f32) -> GuiDraw {
+/// `Hud.extractPortalOverlay`: `sprite` (the nether portal's particle
+/// sprite) over the screen.
+pub fn portal_overlay(w: i32, h: i32, mut alpha: f32, sprite: &str) -> GuiDraw {
     if alpha < 1.0 {
         alpha *= alpha;
         alpha *= alpha;
         alpha = alpha * 0.8 + 0.2;
     }
     GuiDraw::AtlasSprite {
-        sprite: Cow::Borrowed("block/nether_portal"),
+        sprite: Cow::Owned(sprite.to_owned()),
         x: 0,
         y: 0,
         w,
@@ -980,23 +989,40 @@ pub struct CameraOverlays {
     /// The partial tick and `oPortalEffectIntensity` / `portalEffectIntensity`.
     pub partial: f32,
     pub portal: [f32; 2],
+    /// `BlockStateModelSet.getParticleMaterial(Blocks.NETHER_PORTAL
+    /// .defaultBlockState()).sprite()`.
+    pub portal_sprite: String,
     /// `getEffectBlendFactor(NAUSEA, partial)` and `Options.screenEffectScale`.
     pub nausea: f32,
     pub screen_effect_scale: f32,
 }
 
-/// `Hud.extractCameraOverlays`, easing `scope_scale` (`Hud.scopeScale`).
+/// `Hud.update`: while scoping in first person, `scope_scale` (`Hud.scopeScale`)
+/// eases towards 1.125 by half the frame's game ticks; otherwise it is 0.5.
+pub fn update_scope_scale(
+    scope_scale: &mut f32,
+    first_person: bool,
+    scoping: bool,
+    game_time_delta: f32,
+) {
+    if first_person && scoping {
+        *scope_scale += 0.5 * game_time_delta * (1.125 - *scope_scale);
+    } else {
+        *scope_scale = 0.5;
+    }
+}
+
+/// `Hud.extractCameraOverlays`. The spyglass scope draws at `scope_scale` as
+/// [`update_scope_scale`] left it.
 pub fn camera_overlays(w: i32, h: i32, i: &CameraOverlays, scope_scale: &mut f32) -> Vec<GuiDraw> {
     let mut out = Vec::new();
     if let Some((brightness, warning)) = i.vignette {
         out.push(vignette(w, h, brightness, warning));
     }
-    *scope_scale += 0.5 * i.game_time_delta * (1.125 - *scope_scale);
     if i.first_person {
         if i.scoping {
             out.extend(spyglass(w, h, *scope_scale));
         } else {
-            *scope_scale = 0.5;
             for texture in &i.equipment {
                 out.push(screen_blit(
                     w,
@@ -1019,7 +1045,7 @@ pub fn camera_overlays(w: i32, h: i32, i: &CameraOverlays, scope_scale: &mut f32
     }
     let portal = i.portal[0] + i.partial * (i.portal[1] - i.portal[0]);
     if portal > 0.0 {
-        out.push(portal_overlay(w, h, portal));
+        out.push(portal_overlay(w, h, portal, &i.portal_sprite));
     } else if i.nausea > 0.0 && i.screen_effect_scale < 1.0 {
         out.extend(confusion_overlay(
             w,
@@ -1579,6 +1605,37 @@ mod text_position_tests {
         });
         assert_eq!(relative, Some(-4));
     }
+
+    /// Vanilla's title times are Java `int`s, so a sum past `i32::MAX`
+    /// wraps instead of panicking: `i32::MAX + 1 + 0` is `i32::MIN`.
+    /// Negative parts still keep the current time.
+    #[test]
+    fn title_times_wrap_like_vanillas_ints() {
+        let mut titles = Titles::default();
+        titles.set_title(Text::literal("Title"));
+        assert_eq!(titles.time, 100);
+        titles.set_times(i32::MAX, 1, 0);
+        assert_eq!(
+            (titles.fade_in, titles.stay, titles.fade_out),
+            (i32::MAX, 1, 0)
+        );
+        assert_eq!(titles.time, i32::MIN);
+        titles.set_times(-1, -1, -1);
+        assert_eq!(
+            (titles.fade_in, titles.stay, titles.fade_out),
+            (i32::MAX, 1, 0)
+        );
+        // Setting the title again recomputes the same wrapped total.
+        titles.set_title(Text::literal("Again"));
+        assert_eq!(titles.time, i32::MIN);
+        // A total that wraps back to positive still draws without panicking:
+        // i32::MAX + i32::MAX + 3 wraps to 1.
+        titles.set_times(i32::MAX, i32::MAX, 3);
+        titles.set_title(Text::literal("Wrapped"));
+        assert_eq!(titles.time, 1);
+        let f = font();
+        let _ = titles.title(320, 240, 0.0, &f, 0);
+    }
 }
 
 #[cfg(test)]
@@ -1724,5 +1781,25 @@ mod effect_order_tests {
             })
             .collect();
         assert_eq!(corners, [(175, 1), (150, 1), (125, 1)]);
+    }
+
+    /// `Hud.extractPortalOverlay` blits the portal particle sprite it is
+    /// given (resolved from the pack), not a fixed vanilla name.
+    #[test]
+    fn the_portal_overlay_draws_the_sprite_it_is_given() {
+        let draw = portal_overlay(20, 10, 1.0, "block/custom_portal");
+        assert!(
+            matches!(draw, GuiDraw::AtlasSprite { ref sprite, .. } if sprite == "block/custom_portal")
+        );
+        let overlays = CameraOverlays {
+            portal_sprite: "block/custom_portal".to_owned(),
+            portal: [1.0, 1.0],
+            ..Default::default()
+        };
+        let mut scope = 0.5;
+        let draws = camera_overlays(20, 10, &overlays, &mut scope);
+        assert!(draws.iter().any(
+            |d| matches!(d, GuiDraw::AtlasSprite { sprite, .. } if sprite == "block/custom_portal")
+        ));
     }
 }

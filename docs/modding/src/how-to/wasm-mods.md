@@ -18,6 +18,54 @@ calls wait without this bound. Same-thread reentry shares the enclosing call's
 remaining deadline. A contended prepared release invalidates the token
 immediately and runs the guest cleanup on the next call into that mod.
 
+## Smoke-test a local first-person body
+
+In a client-side mod scaffold, replace `src/lib.rs` with this nonblocking listener.
+Use the SDK for the game under test. The same source registers natively or in Wasm.
+
+```rust,ignore
+use mod_api::{ClientHost, FirstPersonBodyLayer, Hooks, HumanoidPart, RenderFirstPersonBodyEvent};
+
+#[derive(Default)]
+pub struct Mod;
+
+#[mod_api::horizon_mod]
+impl Hooks for Mod {
+    fn render_first_person_body(&self, _: &dyn ClientHost, event: &mut RenderFirstPersonBodyEvent<'_>) {
+        let (sin, cos) = event.player.yaw.to_radians().sin_cos();
+        event.body.show = true;
+        // World axes: east, up, south. Move back from the view without moving the camera.
+        event.body.offset = [0.22 * sin, 0.0, -0.22 * cos];
+        for part in [HumanoidPart::Head, HumanoidPart::LeftArm, HumanoidPart::RightArm] {
+            event.body.hidden.hide(part);
+        }
+        for layer in [
+            FirstPersonBodyLayer::Helmet,
+            FirstPersonBodyLayer::HeadItem,
+            FirstPersonBodyLayer::Ears,
+            FirstPersonBodyLayer::Cosmetics,
+            FirstPersonBodyLayer::HeldItems,
+            FirstPersonBodyLayer::StuckItems,
+            FirstPersonBodyLayer::Elytra,
+            FirstPersonBodyLayer::CustomLayers,
+        ] {
+            event.body.hide_layer(layer);
+        }
+    }
+}
+```
+
+Build and install with `cargo horizon-mod build --wasm` as below. In a disposable
+creative world, wear brightly dyed leggings and a helmet. Empty your main hand,
+stand still and look steeply down. The local legs and leggings should appear in
+first person, with neither head nor helmet clipping into the view. Crouch, then
+look down while seated in a boat: the body keeps the normal crouch and seat poses.
+The callback can use `event.player.living` and `event.riding` to change its offset
+in those poses. Test with an item in hand: only the separate hand pass draws it.
+Cycle F5 to both third-person views and compare against a run without the mod:
+the full model and helmet should be unchanged there, and the legs should be
+absent in plain first person without the mod.
+
 ## Owned values and `Wire`
 
 Native and wasm use the same owned-value encoding. Choose which of your own
@@ -53,8 +101,8 @@ computed once at load; they are not per-tick work.
 cargo horizon-mod build --wasm
 ```
 
-The command builds your crate with the pinned Rust toolchain (installed through rustup the first time, with
-`rust-src`), writes `mod.wasm` beside `horizon-mod.toml`, records it in a `[wasm]` section, and
+The command builds your crate with the pinned Rust toolchain (rustup installs it, or the `rust-src` and wasm target
+it lacks, the first time), writes `mod.wasm` beside `horizon-mod.toml`, records it in a `[wasm]` section, and
 packs `target/horizon-mod/<id>.hmod`. Let the tool write `[wasm]`; do not edit it by hand:
 
 ```toml
@@ -212,8 +260,11 @@ Each dependency group uses shared memory and one copy of the standard library; i
 core wasm shared modules, not components. A layout mismatch or an unresolved dependency is refused
 and named on the Mods page.
 
-The game limits execution time, memory and table usage. A trap or limit hit disables the affected
-group. APIs marked `Not on wasm` in their Rust documentation cannot be used by wasm mods.
+The game limits execution time, memory and table usage. A hook call's time budget counts the
+thread's CPU time, not wall time, so a thread the OS leaves unscheduled does not spend the
+budget; a wall-clock backstop interrupts at the next guest epoch check after a host call returns
+and cannot end a synchronous host call while it is blocked. A trap or limit hit
+disables the affected group. APIs marked `Not on wasm` in their Rust documentation cannot be used by wasm mods.
 
 ### Memory
 

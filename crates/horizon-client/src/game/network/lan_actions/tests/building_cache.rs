@@ -119,7 +119,9 @@ fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -
 
 /// The other players' boxes in the Builder's turn: what blocks its placing.
 fn seen_by_builder(game: &mut Game<'_>) -> Boxes {
-    let seen = game.as_guest(3, |g| g.lan_building_boxes.boxes(Dim::Overworld));
+    let seen = game.as_guest(3, |g| {
+        g.lan_building_boxes.boxes(Dim::Overworld, g.lan.as_ref())
+    });
 
     seen.unwrap()
 }
@@ -159,11 +161,12 @@ fn a_teleported_guest_blocks_where_it_went_not_where_the_tick_began() {
 
 #[test]
 #[ignore = "daily"]
-fn a_guest_killed_mid_tick_no_longer_blocks() {
-    // The kill takes its health; the guest dies in its own turn of the tick.
+fn a_guest_killed_mid_tick_still_blocks_until_its_body_is_removed() {
+    // The kill takes its health; the guest dies in its own turn of the tick,
+    // and its body remains in the level for 20 death ticks (`LivingEntity.tickDeath`).
     let (before, cached, fresh) = the_mover_changed_mid_tick("kill Mover", true);
     assert!(mover_at(&before, 8.5));
-    assert!(!mover_at(&cached, 8.5));
+    assert!(mover_at(&cached, 8.5));
     assert_eq!(cached, fresh);
 }
 
@@ -174,6 +177,124 @@ fn a_guest_put_in_spectator_mid_tick_no_longer_blocks() {
     assert!(mover_at(&before, 8.5));
     assert!(!mover_at(&cached, 8.5));
     assert_eq!(cached, fresh);
+}
+
+/// The mover overlaps the builder and extends into the adjacent block.
+fn vanished_mover(game: &mut Game<'_>) {
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.update_guest(2, |g| g.place([14.1, 100.0, 8.5]))
+        .unwrap();
+    let node = mod_api::PermissionNode::new(
+        "staff-tools.vanish.see",
+        mod_api::PermissionValueType::Boolean,
+    );
+    assert!(hub.set_node_hidden(2, Some(node)));
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_allows_placement_in_the_same_cached_turns() {
+    use horizon_client::{first_person::Hand, items::ItemStack};
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.update_guest(3, |g| {
+        g.inventory[g.selected] = Some(ItemStack::new("minecraft:stone", 2));
+        g.tracker.set_sees_hidden([2].into_iter().collect());
+    })
+    .unwrap();
+    let hit = Hit {
+        pos: [13, 99, 8],
+        face: [0, 1, 0],
+        point: [13.5, 100.0, 8.5],
+        inside: false,
+    };
+    crate::game::lan_actions::building_cache(game.lan.as_ref());
+    let stone = game.world.block(13, 99, 8);
+    // A denied placement consumes the click too. Check the actual block.
+    game.guest_use_item_on(3, 1, hit, Hand::Main).unwrap();
+    assert_ne!(game.world.block(13, 100, 8), stone);
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .update_guest(3, |g| {
+            g.tracker.set_sees_hidden(Default::default());
+        })
+        .unwrap();
+    game.guest_use_item_on(3, 1, hit, Hand::Main).unwrap();
+    assert_eq!(game.world.block(13, 100, 8), stone);
+    crate::game::lan_actions::building_cache(None);
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_does_not_count_toward_cramming() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    for expected in [0, 1] {
+        game.as_guest(3, |g| {
+            let own = g.player.as_ref().unwrap().bounds();
+            for grid in [false, true] {
+                assert_eq!(g.cramming_crowd(own, grid).all, expected);
+            }
+        })
+        .unwrap();
+        game.lan.as_mut().unwrap().hub.set_node_hidden(2, None);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_cannot_exchange_melee_hits_but_can_target_for_staff_tools() {
+    use horizon_client::first_person::Hand;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    assert!(game.guest_target_box(1, 2).is_none());
+    assert!(game.guest_target_box(0, 3).is_some());
+    assert_eq!(
+        game.guest_interact(3, 1, 2, Hand::Main, [0.0; 3]),
+        Err(mod_api::ActionRefused::InvalidTarget)
+    );
+    assert_eq!(game.guest_attack(3, 1, 2), Ok(false));
+    assert_eq!(game.guest_attack(2, 0, 3), Ok(false));
+    assert!(game.stab_players_for(2).is_empty());
+    assert!(game.stab_players_for(3).is_empty());
+    game.lan.as_mut().unwrap().hub.set_node_hidden(2, None);
+    assert_eq!(game.stab_players_for(2).len(), 1);
+    assert_eq!(game.stab_players_for(3).len(), 1);
+    assert!(game.pvp_victim(2, 3).is_some());
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_allows_clicking_an_armor_stand_through_them() {
+    use horizon_client::{first_person::Hand, items::ItemStack};
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    game.next_entity = game.next_entity.max(1000);
+    assert!(game.run_command("summon armor_stand 12.5 100 8.5 {NoGravity:1b,ShowArms:1b}"));
+    let stand = game.armor_stands[0].id as i32;
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .update_guest(3, |g| {
+            g.inventory[g.selected] = Some(ItemStack::new("minecraft:diamond", 1));
+        })
+        .unwrap();
+    assert_eq!(
+        game.guest_interact(3, 1, stand, Hand::Main, [0.0, 1.0, 0.0]),
+        Ok(true)
+    );
+    let displayed = game.armor_stands[0].equipment[0].as_ref().unwrap();
+    assert_eq!(displayed.item.as_ref(), "minecraft:diamond");
 }
 
 /// A guest list's bodies as bits: what `boxes` and the turns' ancestors read of each.
@@ -215,6 +336,30 @@ fn listed_guest(conn: u32) -> Guest {
     guest
 }
 
+/// Compared with `VanillaEntityObstructionOracle` by the entity obstruction harness.
+#[test]
+fn a_dead_player_blocks_building_until_its_body_is_removed() {
+    let mut guest = listed_guest(2);
+    let probe = |guest: &Guest, state: &str, expected: bool| {
+        let clear = building_player(guest).bounds.is_none();
+        println!("player-clear {state} {clear}");
+        assert_eq!(clear, expected, "{state}");
+    };
+    probe(&guest, "alive", false);
+    guest.game_mode = horizon_client::lan::guest::SPECTATOR;
+    probe(&guest, "spectator", true);
+    guest.game_mode = 0;
+    guest.dead = true;
+    guest.health = 0.0;
+    probe(&guest, "death-0", false);
+    for _ in 0..19 {
+        guest.tick_death();
+    }
+    probe(&guest, "death-19", false);
+    guest.tick_death();
+    probe(&guest, "death-20", true);
+}
+
 /// The bodies kept by write (`built_bodies`, then `refresh_bodies` after each burst of writes)
 /// are the bodies built afresh from the guests, to the bit, after every burst of whatever the
 /// guest list allows: moves, deaths, modes, poses, dimensions, a change of kind, joins, leaves,
@@ -231,7 +376,11 @@ fn bodies_kept_by_write_equal_bodies_built_afresh() {
         seed ^= seed << 17;
         seed % n
     };
-    let dimensions = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"];
+    let dimensions = [
+        "minecraft:overworld",
+        "minecraft:the_nether",
+        "minecraft:the_end",
+    ];
     let (mut cached_bursts, mut bursts) = (0, 0);
     for round in 0..40 {
         let mut guests = GuestList::default();
@@ -298,9 +447,13 @@ fn bodies_kept_by_write_equal_bodies_built_afresh() {
             refresh_bodies(&guests, &cache);
             let kept = bodies_of(&guests, Some(&cache));
             let fresh = shared(guests.simulation_iter().map(building_player));
-            assert_eq!(body_bits(&kept), body_bits(&fresh), "round {round}, burst {burst}");
+            assert_eq!(
+                body_bits(&kept),
+                body_bits(&fresh),
+                "round {round}, burst {burst}"
+            );
             bursts += 1;
-            if std::rc::Rc::ptr_eq(&kept, &cache.1) {
+            if std::sync::Arc::ptr_eq(&kept, &cache.1) {
                 cached_bursts += 1;
             } else {
                 // The guests came or went: bodies built afresh stand for the rest of the tick.
@@ -375,7 +528,10 @@ fn a_scenario_of_guests_hitting_pushing_and_teleporting_is_the_same_by_write_or_
     let every = scenario(true);
     assert_eq!(by_write.len(), every.len());
     let changes = by_write.iter().filter(|s| s.1 != by_write[0].1).count();
-    assert!(changes > 5, "the scenario moved the boxes ({changes} ticks)");
+    assert!(
+        changes > 5,
+        "the scenario moved the boxes ({changes} ticks)"
+    );
     for (tick, (a, b)) in by_write.iter().zip(&every).enumerate() {
         assert_eq!(a, b, "tick {tick}");
     }
@@ -419,7 +575,10 @@ fn bodies_cost() {
             let start = std::time::Instant::now();
             for turn in 0..n as usize {
                 guests.update(turn, |g| g.position[0] += 0.05 * f64::from(tick % 3));
-                assert!(std::rc::Rc::ptr_eq(&bodies_of(&guests, Some(&cache)), &cache.1));
+                assert!(std::sync::Arc::ptr_eq(
+                    &bodies_of(&guests, Some(&cache)),
+                    &cache.1
+                ));
                 refresh_bodies(&guests, &cache);
             }
             new_ns += start.elapsed().as_nanos();
@@ -433,41 +592,4 @@ fn bodies_cost() {
             new_ns as f64 / f64::from(ticks) / 1e3,
         );
     }
-}
-
-/// The mobs' views of the guests (`lan_guest_views`, a turn as every guest) build the shared
-/// bodies for their turns and drop them after; inside a tick's guest turns, whose bodies are
-/// built already, they keep those. A turn under the bodies built for the views sees the boxes a
-/// turn sees without them.
-#[test]
-#[ignore = "daily"]
-fn the_mobs_views_of_the_guests_share_the_bodies_for_their_turns_only() {
-    let built = || super::super::BUILDING_CACHE.with(|c| c.borrow().as_ref().map(|b| b.1.clone()));
-    let mut resources = None;
-    let mut game = game(&mut resources);
-    assert!(built().is_none());
-    let views = game.lan_guest_views();
-    assert_eq!(views.len(), 2, "both guests are seen");
-    assert!(built().is_none(), "the views' bodies go with their turns");
-    let fresh = seen_by_builder(&mut game);
-    {
-        let bodies = super::super::building_cache_for_turns(game.lan.as_ref());
-        assert!(bodies.is_some() && built().is_some());
-        assert_eq!(seen_by_builder(&mut game), fresh);
-        let again = super::super::building_cache_for_turns(game.lan.as_ref());
-        assert!(again.is_none(), "built once");
-    }
-    assert!(built().is_none());
-    // Inside a tick's guest turns, the bodies built for them stay.
-    crate::game::lan_actions::building_cache(game.lan.as_ref());
-    let outer = built().expect("built for the tick's turns");
-    let seen_again = game.lan_guest_views();
-    let kept = built().expect("still built");
-    assert!(std::rc::Rc::ptr_eq(&kept, &outer));
-    drop(kept);
-    crate::game::lan_actions::building_cache(None);
-    let who = |views: &[(u32, horizon_client::mobs::PlayerView)]| {
-        views.iter().map(|(conn, v)| (*conn, v.uuid, v.position)).collect::<Vec<_>>()
-    };
-    assert_eq!(who(&views), who(&seen_again));
 }

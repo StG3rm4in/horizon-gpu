@@ -3,18 +3,15 @@
 //! tendril animations, the model and its emissive layers. Its brain
 //! (`WardenAi`) is in `warden_brain`.
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobWorld, Species, TargetChange, Who,
+    Damage, Mob, MobEvent, MobWorld, Species, TargetChange, Who,
     anim::{Poses, State},
     keyframes::Animation,
     path::PathType,
     warden_brain::{self, Brain},
 };
-use crate::health::DamageLevel;
+use crate::health::{Attack, DamageLevel};
 use crate::sculk::{self, Context, Info};
-use horizon_core::{
-    geometry::{Vec3, trig::Mth},
-    random::RandomSource,
-};
+use horizon_core::geometry::{Vec3, border::BorderGeometry, trig::Mth};
 use horizon_protocol::entity_data::PositionSource;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -165,6 +162,8 @@ impl AngerLevel {
 pub struct AngerManagement {
     suspects: Vec<Who>,
     anger: HashMap<Who, i32>,
+    /// The player occupying the live suspect slot after a player hit.
+    hurt_player: Option<[i32; 4]>,
     /// `angerByUuid`: the suspects that are not in the level, kept by UUID so
     /// their anger goes on calming down while they are away and finds them
     /// again when they come back. `Who` cannot carry one of those (its mobs are
@@ -235,9 +234,8 @@ impl AngerManagement {
     /// `AngerManagement.convertFromUuids`: a suspect that is back in the level
     /// rejoins the live map with the anger it kept while it was away. One that
     /// is already in the live map was angered again before this lookup: vanilla's
-    /// `increaseAnger` would have added the anger kept under its UUID then
-    /// (`angerByUuid.removeInt`, uncapped), which the mob layer cannot do as it
-    /// knows no UUIDs, so that anger is added here.
+    /// `increaseAnger` adds the anger kept under its UUID immediately if the
+    /// hit supplied one. Otherwise this lookup adds it, also uncapped.
     fn convert_from_uuids(&mut self, by_uuid: impl Fn([i32; 4]) -> Option<Who>) {
         let away = std::mem::take(&mut self.unloaded);
         for (uuid, anger) in away {
@@ -292,7 +290,15 @@ impl AngerManagement {
     /// `increaseAnger`: the entity's new anger (at most 150).
     pub fn increase(&mut self, who: Who, amount: i32) -> i32 {
         let new_suspect = !self.anger.contains_key(&who);
-        let current = (self.anger.get(&who).copied().unwrap_or(0) + amount).min(MAX_ANGER);
+        let mut current = (self.anger.get(&who).copied().unwrap_or(0) + amount).min(MAX_ANGER);
+        // `increaseAnger` adds a returning suspect's saved anger after
+        // capping the live increment, before the next UUID scan.
+        if new_suspect
+            && who == Who::Player
+            && let Some(uuid) = self.hurt_player
+        {
+            current = current.saturating_add(self.unloaded.remove(&uuid).unwrap_or(0));
+        }
         self.anger.insert(who, current);
         if new_suspect {
             self.suspects.push(who);
@@ -332,10 +338,20 @@ pub struct Warden {
     pub brain: Brain,
     /// `getClientAngerLevel`, synchronised once a second.
     pub client_anger: i32,
-    /// Attackers noted by `hurtServer` and not yet reacted to.
-    hurt_by: Vec<(Option<Who>, bool)>,
+    /// Attackers noted by `hurtServer` and not yet reacted to. Who::Player
+    /// alone is ambiguous between the damage call and the next AI tick.
+    hurt_by: Vec<(Who, bool, Option<[i32; 4]>)>,
 }
 impl Warden {
+    /// Resolve the player view before the brain consumes queued hits. A
+    /// rejected hit does not set the normal last-attacker binding.
+    pub fn hurt_players(&self) -> impl Iterator<Item = [i32; 4]> + '_ {
+        self.anger
+            .hurt_player
+            .into_iter()
+            .chain(self.hurt_by.iter().filter_map(|hit| hit.2))
+    }
+
     pub fn target(&self) -> Option<Who> {
         self.brain.mem.attack_target.value()
     }
@@ -351,6 +367,8 @@ pub fn register(m: &mut Mob) {
     };
     m.extra.warden = Some(Box::new(st));
     m.ai.nav.can_float = true;
+    // Warden.createNavigation: its PathFinder's `distance` is `distanceToXZ`.
+    m.ai.nav.horizontal_step_cost = true;
     m.set_malus(PathType::UnpassableRail, 0.0);
     m.set_malus(PathType::Damaging, 8.0);
     m.set_malus(PathType::PowderSnow, 8.0);
@@ -404,32 +422,9 @@ fn sound(m: &Mob, name: &'static str, volume: f32, pitch: f32, events: &mut Vec<
         events.push(MobEvent::Sound(name, at(m), volume, pitch));
     }
 }
-/// `LivingEntity.getVoicePitch` for an adult.
-fn voice_pitch(m: &mut Mob) -> f32 {
-    (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0
-}
 fn closer_than(m: &Mob, p: Vec3, horizontal: f64, vertical: f64) -> bool {
     let (dx, dy, dz) = (p.x - m.position.x, p.y - m.position.y, p.z - m.position.z);
     dx * dx + dz * dz < horizontal * horizontal && dy * dy < vertical * vertical
-}
-
-// ---- entity facts ----
-
-/// `Entity.isAlliedTo`: `source` on `warden`'s team (`Team.isAlliedTo`).
-fn allied(teams: &super::Teams<'_>, warden: u32, source: Option<Who>) -> bool {
-    let Some(source) = source else {
-        return false;
-    };
-    crate::scoreboard::teams_allied(teams.of(Who::Mob(warden)), teams.of(source))
-}
-/// A `GameEvent.Context` as this warden reads it: `canReceiveVibration`
-/// refuses a living source its `canTargetEntity` rejects, allies included.
-pub fn heard_by(ctx: Context, teams: &super::Teams<'_>, warden: u32) -> Context {
-    Context {
-        targetable: ctx.targetable
-            && !allied(teams, warden, ctx.source.and_then(|source| source.actor())),
-        ..ctx
-    }
 }
 
 /// The mob part of `Warden.canTargetEntity` that a `GameEvent.Context`'s
@@ -439,17 +434,23 @@ pub fn can_be_targeted(m: &Mob) -> bool {
 }
 
 /// `Warden.canTargetEntity`: living, neither creative nor spectator, not a
-/// warden, not an ally, not invulnerable, alive.
+/// warden, not an ally, not entity-invulnerable (`Entity.isInvulnerable`:
+/// the permanent flag or the temporary window, not the player's
+/// invulnerable ability) nor vanished, alive, and its box within the world
+/// border. (An armor stand never arrives as a `Who`.)
 pub fn can_target(w: &MobWorld, warden: u32, who: Who) -> bool {
     let targetable = match who {
-        Who::Player => w
-            .selected_player()
-            .is_some_and(|p| p.alive && !p.creative && !p.spectator),
+        Who::Player => w.selected_player().is_some_and(|p| {
+            p.alive && !p.creative && !p.spectator && !p.entity_invulnerable && !p.hidden
+        }),
         Who::Mob(id) => w
             .seen(id)
             .is_some_and(|s| s.alive && s.species != Species::Warden && !s.invulnerable),
     };
-    targetable && !allied(&w.teams, warden, Some(who))
+    targetable
+        && !warden_brain::allied(&w.teams, warden, Some(who))
+        && w.target_info(who)
+            .is_some_and(|t| warden_brain::box_within_border(w.border, t.bounds))
 }
 fn position_of(w: &MobWorld, who: Who) -> Option<Vec3> {
     w.target_info(who).map(|t| t.position)
@@ -471,10 +472,11 @@ pub(super) fn increase_anger(
         return;
     }
     warden_brain::set_dig_cooldown(m);
+    // `getTarget() instanceof Player` in vanilla: the validated target.
+    let maybe_switch = valid_brain_target(m, w) != Some(Who::Player);
     let Some(st) = m.extra.warden.as_mut() else {
         return;
     };
-    let maybe_switch = st.target() != Some(Who::Player);
     let new = st.anger.increase(who, amount);
     if who == Who::Player
         && maybe_switch
@@ -485,15 +487,15 @@ pub(super) fn increase_anger(
         warden_brain::mem(m).attack_target.set_opt(target);
     }
     if play_sound && pose(m) != Pose::Roaring {
-        let level = anger_level(m);
-        let pitch = voice_pitch(m);
+        let level = anger_level_in(m, w);
+        let pitch = m.voice_pitch();
         sound(m, level.listening_sound(), 10.0, pitch, events);
     }
 }
 /// `Warden.getEntityAngryAt`.
 pub(super) fn entity_angry_at(m: &Mob, w: &MobWorld) -> Option<Who> {
     let st = m.extra.warden.as_ref()?;
-    if anger_level(m).is_angry() {
+    if anger_level_in(m, w).is_angry() {
         st.anger.active_entity(|e| can_target(w, m.id, e))
     } else {
         None
@@ -506,6 +508,17 @@ pub fn anger_level(m: &Mob) -> AngerLevel {
     })
 }
 
+/// `Warden.getAngerLevel` where the world can answer validity:
+/// `getActiveAnger(getTarget())` takes the validated target, so a stored
+/// target `canTargetEntity` refuses falls back to the highest anger
+/// (`active_anger(None)`) instead of its own. [`anger_level`] stays for
+/// readers with no world view (the control-socket description).
+pub fn anger_level_in(m: &Mob, w: &MobWorld) -> AngerLevel {
+    m.extra.warden.as_ref().map_or(AngerLevel::Calm, |s| {
+        AngerLevel::by_anger(s.anger.active_anger(valid_brain_target(m, w)))
+    })
+}
+
 // ---- damage ----
 
 /// `Warden.isInvulnerableTo`: while digging or emerging.
@@ -513,41 +526,58 @@ pub fn accepts_damage(m: &Mob, source: &Damage) -> bool {
     !(digging_or_emerging(m) && !source.kind.bypasses_invulnerability())
 }
 /// `Warden.hurtServer`'s reaction, handled at the warden's next tick.
-pub fn hurt(m: &mut Mob, source: &Damage) {
+pub fn hurt(m: &mut Mob, source: &Damage, attack: &Attack) {
     if m.no_ai || digging_or_emerging(m) {
         return;
     }
-    let direct = !matches!(
-        source.kind,
-        DamageKind::Arrow
-            | DamageKind::Thrown
-            | DamageKind::Fireball
-            | DamageKind::WitherSkull
-            | DamageKind::WindCharge
-    );
-    if let Some(st) = m.extra.warden.as_mut() {
-        st.hurt_by.push((source.attacker, direct));
+    let entities = attack.mob_entities(source);
+    if let Some(attacker) = entities.causing
+        && let Some(st) = m.extra.warden.as_mut()
+    {
+        let player = attack.player_uuid.filter(|_| attacker == Who::Player);
+        st.hurt_by.push((attacker, entities.is_direct, player));
     }
 }
 /// The rest of `Warden.hurtServer`.
 fn handle_hurt(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    let hurt = m
-        .extra
-        .warden
-        .as_mut()
-        .map(|st| std::mem::take(&mut st.hurt_by))
-        .unwrap_or_default();
-    for (attacker, direct) in hurt {
-        increase_anger(
-            m,
-            w,
-            attacker,
-            AngerLevel::Angry.minimum() + ON_HURT_ANGER_BOOST,
-            false,
-            events,
-        );
+    let Some(st) = m.extra.warden.as_mut() else {
+        return;
+    };
+    let selected = w.selected_player().map(|p| p.uuid);
+    if let Some(uuid) = st.anger.hurt_player
+        && selected != Some(uuid)
+    {
+        // A player leaving the level must not hand their anger or attack
+        // target to whoever the warden can see now.
+        let anger = st.anger.anger_of(Who::Player);
+        if anger > 0 {
+            st.anger.unloaded.insert(uuid, anger);
+            st.anger.clear(Who::Player);
+        }
+        if st.target() == Some(Who::Player) {
+            st.brain.mem.attack_target.clear();
+        }
+        if st.brain.mem.roar_target.value() == Some(Who::Player) {
+            st.brain.mem.roar_target.clear();
+        }
+        st.anger.hurt_player = None;
+    }
+    let hurt = std::mem::take(&mut st.hurt_by);
+    let amount = AngerLevel::Angry.minimum() + ON_HURT_ANGER_BOOST;
+    for (who, direct, player) in hurt {
+        if let Some(uuid) = player {
+            let st = m.extra.warden.as_mut().unwrap();
+            if selected != Some(uuid) {
+                // A disconnected attacker or a second player's hit cannot
+                // use this tick's single Who::Player handle.
+                let anger = st.anger.unloaded.entry(uuid).or_default();
+                *anger = anger.saturating_add(amount).min(MAX_ANGER);
+                continue;
+            }
+            st.anger.hurt_player = Some(uuid);
+        }
+        increase_anger(m, w, Some(who), amount, false, events);
         if !warden_brain::mem(m).attack_target.present()
-            && let Some(who) = attacker
             && let Some(p) = position_of(w, who)
             && (direct || m.distance_sqr(p) < 25.0)
         {
@@ -587,7 +617,7 @@ pub(super) fn do_hurt_target(
         event: 4,
         at: at(m),
     });
-    let pitch = voice_pitch(m);
+    let pitch = m.voice_pitch();
     sound(m, "entity.warden.attack_impact", 10.0, pitch, events);
     warden_brain::mem(m).sonic_boom_cooldown.set_ttl((), 40);
     let mut cx = warden_brain::cx(w, level, events);
@@ -599,10 +629,29 @@ pub fn brain_target(m: &Mob) -> Option<Who> {
     warden_brain::mem_ref(m).and_then(|mem| mem.attack_target.value())
 }
 
+/// `Warden.getTarget`: `Mob.getTargetFromBrain` runs the stored
+/// `ATTACK_TARGET` memory through `asValidTarget`, which for a warden is
+/// [`can_target`] (`Warden.canTargetEntity`: creative/spectator players,
+/// wardens, allies, invulnerable and dead entities are refused; an armor
+/// stand never arrives as a `Who`). A refused target reads as `None` and
+/// the memory slot is left untouched, as in vanilla: only
+/// `StopAttackingIfTargetInvalid` erases it. Behaviors that read the
+/// memory raw in vanilla (the sonic boom's start, melee, the walk/look
+/// setters) keep using [`brain_target`].
+pub fn valid_brain_target(m: &Mob, w: &MobWorld) -> Option<Who> {
+    brain_target(m).filter(|who| can_target(w, m.id, *who))
+}
+
 // ---- vibrations ----
 
-/// `Warden.VibrationUser.canReceiveVibration`.
-pub fn can_receive_vibration(m: &Mob, _now: i64, ctx: &Context) -> bool {
+/// `Warden.VibrationUser.canReceiveVibration`: the event's block within the
+/// world border, besides the cooldown, digging and targetable tests.
+pub fn can_receive_vibration(
+    m: &Mob,
+    border: Option<&BorderGeometry>,
+    pos: [i32; 3],
+    ctx: &Context,
+) -> bool {
     let Some(st) = m.extra.warden.as_ref() else {
         return false;
     };
@@ -610,6 +659,7 @@ pub fn can_receive_vibration(m: &Mob, _now: i64, ctx: &Context) -> bool {
         && m.alive()
         && !st.brain.mem.vibration_cooldown.present()
         && !digging_or_emerging(m)
+        && warden_brain::block_within_border(border, pos)
         && (!ctx.living || ctx.targetable)
 }
 /// `VibrationSystem.Listener.handleGameEvent` for the warden: a free
@@ -622,6 +672,7 @@ pub fn listen(
     event: &'static str,
     pos: [f64; 3],
     ctx: &Context,
+    border: Option<&BorderGeometry>,
     occluded: impl Fn([f64; 3], [f64; 3]) -> bool,
 ) -> bool {
     let eye = [m.position.x, m.position.y + m.kind.eye_height, m.position.z];
@@ -647,8 +698,13 @@ pub fn listen(
     {
         return true;
     }
+    let at = [
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    ];
     if !sculk::valid_vibration(listens, event, ctx)
-        || !can_receive_vibration(m, i64::from(m.age), ctx)
+        || !can_receive_vibration(m, border, at, ctx)
         || occluded(pos, eye)
     {
         return false;
@@ -700,9 +756,11 @@ pub fn hear_mob_events(
             living: true,
             ..Context::default()
         };
+        let source_in_border =
+            who.is_some_and(|s| warden_brain::box_within_border(w.border, s.bounds()));
         for m in mobs.iter_mut().filter(|m| m.extra.warden.is_some()) {
-            let ctx = heard_by(ctx, &w.teams, m.id);
-            listen(m, w.game_time, event, at, &ctx, |a, b| {
+            let ctx = warden_brain::heard_by(ctx, &w.teams, m.id, source_in_border);
+            listen(m, w.game_time, event, at, &ctx, w.border, |a, b| {
                 sculk::is_occluded(a, b, |p| {
                     let block = w.world.block(p.x, p.y, p.z);
                     w.has_tag(
@@ -727,7 +785,7 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
         event: 61,
         at: at(m),
     });
-    let pitch = voice_pitch(m);
+    let pitch = m.voice_pitch();
     sound(m, "entity.warden.tendril_clicks", 5.0, pitch, events);
     let origin = [
         info.pos[0].floor() as i32,
@@ -735,8 +793,19 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
         info.pos[2].floor() as i32,
     ];
     let mut suspicious = origin;
+    // A player named by UUID (`source_uuid`, a guest boat driver's splash):
+    // anger raised against `Who::Player` is read against the player this
+    // tick sees, so when that is a different player the anger is not the
+    // source's to take. The mob tick binds the named player as the one it
+    // sees while the vibration travels; this keeps a tick that could not
+    // (a resumed context, another lane) from angering the wrong guest.
+    let names_other_player = |who: Option<Who>, uuid: Option<[i32; 4]>| {
+        who == Some(Who::Player)
+            && uuid.is_some_and(|u| w.selected_player().is_some_and(|p| p.uuid != u))
+    };
     if let Some(owner) = info.owner {
-        if let Some(p) = position_of(w, owner)
+        if !names_other_player(Some(owner), info.owner_uuid)
+            && let Some(p) = position_of(w, owner)
             && m.distance_sqr(p) < 900.0
         {
             if warden_brain::mem(m).recent_projectile.present() {
@@ -755,7 +824,7 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
             }
         }
         warden_brain::mem(m).recent_projectile.set_ttl((), 100);
-    } else {
+    } else if !names_other_player(info.source.and_then(|s| s.actor()), info.source_uuid) {
         increase_anger(
             m,
             w,
@@ -765,7 +834,7 @@ fn receive_vibration(m: &mut Mob, w: &MobWorld, info: Info, events: &mut Vec<Mob
             events,
         );
     }
-    if !anger_level(m).is_angry() {
+    if !anger_level_in(m, w).is_angry() {
         let active = m
             .extra
             .warden
@@ -833,14 +902,32 @@ pub fn server_ai_step(
         events.push(MobEvent::Darkness {
             at: at(m),
             radius: DARKNESS_RADIUS,
+            source: Some(m.id),
         });
     }
-    if m.age.is_multiple_of(20)
-        && let Some(st) = m.extra.warden.as_mut()
-    {
-        st.anger
-            .tick(|who| can_target(w, m.id, who), |uuid| w.who_by_uuid(uuid));
-        st.client_anger = st.anger.active_anger(st.target());
+    if m.age.is_multiple_of(20) {
+        // `syncClientAngerLevel` reads `getActiveAnger`, which asks the
+        // validated `getTarget`; computing it cannot borrow the state the
+        // anger tick mutates, and `can_target` does not read anger.
+        let target = valid_brain_target(m, w);
+        if let Some(st) = m.extra.warden.as_mut() {
+            st.anger.tick(
+                |who| can_target(w, m.id, who),
+                |uuid| {
+                    if w.selected_player().is_some_and(|p| p.uuid == uuid) {
+                        Some(Who::Player)
+                    } else {
+                        w.who_by_uuid(uuid).filter(|who| *who != Who::Player)
+                    }
+                },
+            );
+            if st.anger.anger_of(Who::Player) > 0 {
+                st.anger.hurt_player = w.selected_player().map(|p| p.uuid);
+            } else if st.target() != Some(Who::Player) {
+                st.anger.hurt_player = None;
+            }
+            st.client_anger = st.anger.active_anger(target);
+        }
     }
     let target_change = m.extra.warden.as_ref().and_then(|st| {
         st.brain
@@ -872,7 +959,9 @@ pub(super) fn tick_sonic_boom(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEve
         return;
     }
     mm.sonic_boom_sound_cooldown.set_ttl((), 60 - 34);
-    if !can_target(w, m.id, target) {
+    // `SonicBoom.tick` filters the stored target through `canTargetEntity`
+    // for the beam (the look above reads the memory raw, as vanilla does).
+    if valid_brain_target(m, w) != Some(target) {
         return;
     }
     let Some(t) = w.target_info(target) else {
@@ -947,7 +1036,7 @@ fn heartbeat(m: &mut Mob) -> bool {
 pub fn client_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
     m.anim.vo = m.anim.v;
     if heartbeat(m) && !m.silent {
-        let pitch = voice_pitch(m);
+        let pitch = m.voice_pitch();
         events.push(MobEvent::LocalSound(
             "entity.warden.heartbeat",
             at(m),
@@ -1039,11 +1128,11 @@ pub fn heart_beat_delay(client_anger: i32) -> i32 {
     40 - (anger.clamp(0.0, 1.0) * 30.0).floor() as i32
 }
 /// `Warden.getAmbientSound`: none while roaring, digging or emerging.
-pub fn ambient_sound(m: &Mob) -> Option<&'static str> {
+pub fn ambient_sound(m: &Mob, w: &MobWorld) -> Option<&'static str> {
     if pose(m) == Pose::Roaring || digging_or_emerging(m) {
         None
     } else {
-        Some(anger_level(m).ambient_sound())
+        Some(anger_level_in(m, w).ambient_sound())
     }
 }
 /// `getTendrilAnimation` / `getHeartAnimation` at the partial tick.
@@ -1101,17 +1190,16 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Anim
     p.xrot("left_tendril", tendril);
     p.xrot("right_tendril", -tendril);
     for (slot, name) in [
-        (ATTACK, "WARDEN_ATTACK"),
-        (SONIC_BOOM, "WARDEN_SONIC_BOOM"),
-        (DIGGING, "WARDEN_DIG"),
-        (EMERGE, "WARDEN_EMERGE"),
-        (ROAR, "WARDEN_ROAR"),
-        (SNIFF, "WARDEN_SNIFF"),
+        (ATTACK, "WardenAnimation.WARDEN_ATTACK"),
+        (SONIC_BOOM, "WardenAnimation.WARDEN_SONIC_BOOM"),
+        (DIGGING, "WardenAnimation.WARDEN_DIG"),
+        (EMERGE, "WardenAnimation.WARDEN_EMERGE"),
+        (ROAR, "WardenAnimation.WARDEN_ROAR"),
+        (SNIFF, "WardenAnimation.WARDEN_SNIFF"),
     ] {
-        if let (Some(ms), Some(a)) = (
-            m.anim.states[slot].millis(s.age),
-            animations.get(&format!("WardenAnimation.{name}")),
-        ) {
+        if let Some(ms) = m.anim.states[slot].millis(s.age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }
@@ -1150,187 +1238,10 @@ pub fn emissive_layers(m: &Mob, partial: f32) -> [(&'static str, &'static str, f
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `Entity.playSound` checks `isSilent`: a `Silent:1b` warden summoned
-    /// out of the ground still growled (#8835).
-    #[test]
-    fn a_silent_warden_climbs_out_without_a_sound() {
-        let sounds = |silent| {
-            let mut m = Mob::new(1, crate::mobs::sensor_scan_tests::kind(), Vec3::ZERO, 0.0);
-            register(&mut m);
-            m.silent = silent;
-            let mut events = Vec::new();
-            finalize(&mut m, true, &mut events);
-            events
-                .iter()
-                .filter(|e| matches!(e, MobEvent::Sound(..)))
-                .count()
-        };
-        assert_eq!(sounds(false), 1);
-        assert_eq!(sounds(true), 0);
-    }
-
-    #[test]
-    fn anger_levels_follow_the_thresholds() {
-        assert_eq!(AngerLevel::by_anger(0), AngerLevel::Calm);
-        assert_eq!(AngerLevel::by_anger(39), AngerLevel::Calm);
-        assert_eq!(AngerLevel::by_anger(40), AngerLevel::Agitated);
-        assert_eq!(AngerLevel::by_anger(79), AngerLevel::Agitated);
-        assert_eq!(AngerLevel::by_anger(80), AngerLevel::Angry);
-        assert!(AngerLevel::Angry.is_angry());
-        assert_eq!(AngerLevel::Calm.ambient_sound(), "entity.warden.ambient");
-        assert_eq!(
-            AngerLevel::Agitated.listening_sound(),
-            "entity.warden.listening_angry"
-        );
-    }
-
-    #[test]
-    fn a_suspect_angered_again_before_its_lookup_keeps_its_saved_anger() {
-        // `increaseAnger` on a new suspect adds what `angerByUuid` kept for it:
-        // a reloaded warden angered at the player again before the first lookup
-        // keeps both angers, not only the new one.
-        let player = [5, 5, 5, 5];
-        let mut a = AngerManagement::from_saved([(player, 95)]);
-        assert_eq!(a.increase(Who::Player, 35), 35);
-        a.tick(|_| true, |u| (u == player).then_some(Who::Player));
-        // 35 + 95 = 130, then one anger tick calms it by one.
-        assert_eq!(a.anger_of(Who::Player), 129);
-        assert_eq!(a.unloaded().count(), 0);
-        assert_eq!(a.suspects(), [Who::Player]);
-    }
-
-    #[test]
-    fn anger_accumulates_to_a_cap_and_decays_each_second() {
-        let mut a = AngerManagement::default();
-        assert_eq!(a.increase(Who::Player, 35), 35);
-        assert_eq!(a.increase(Who::Player, 35), 70);
-        assert_eq!(a.increase(Who::Player, 100), 150);
-        assert_eq!(a.active_anger(None), 150);
-        a.tick(|_| true, |_| None);
-        assert_eq!(a.anger_of(Who::Player), 149);
-        // An invalid suspect is forgotten.
-        a.increase(Who::Mob(3), 10);
-        a.tick(|w| w == Who::Player, |_| None);
-        assert_eq!(a.anger_of(Who::Mob(3)), 0);
-        assert_eq!(a.suspects(), &[Who::Player]);
-        // Anger of one point is gone after the next second.
-        let mut b = AngerManagement::default();
-        b.increase(Who::Mob(1), 1);
-        b.tick(|_| true, |_| None);
-        assert!(b.suspects().is_empty());
-    }
-
-    #[test]
-    fn the_angriest_player_comes_first() {
-        let mut a = AngerManagement::default();
-        a.increase(Who::Mob(1), 90);
-        a.increase(Who::Player, 50);
-        a.increase(Who::Mob(2), 120);
-        // Angry suspects first, the angrier mob before the weaker one...
-        assert_eq!(a.suspects(), &[Who::Mob(2), Who::Mob(1), Who::Player]);
-        // ...until the player is angry as well: players lead ties of level.
-        a.increase(Who::Player, 40);
-        assert_eq!(a.suspects()[0], Who::Player);
-        assert_eq!(a.active_entity(|w| w != Who::Player), Some(Who::Mob(2)));
-        assert_eq!(a.active_anger(Some(Who::Mob(1))), 90);
-        assert_eq!(a.active_anger(Some(Who::Mob(9))), 0);
-        a.clear(Who::Player);
-        assert_eq!(a.suspects(), &[Who::Mob(2), Who::Mob(1)]);
-        assert_eq!(a.active_anger(None), 120);
-    }
-
-    #[test]
-    fn a_single_suspect_sets_the_highest_anger() {
-        let mut a = AngerManagement::default();
-        a.increase(Who::Mob(5), 44);
-        assert_eq!(a.active_anger(None), 44);
-        a.clear(Who::Mob(5));
-        assert_eq!(a.active_anger(None), 0);
-    }
-
-    #[test]
-    fn the_heart_beats_faster_when_angry() {
-        assert_eq!(heart_beat_delay(0), 40);
-        assert_eq!(heart_beat_delay(40), 25);
-        assert_eq!(heart_beat_delay(80), 10);
-        assert_eq!(heart_beat_delay(150), 10);
-    }
-
-    #[test]
-    fn the_pose_codes_round_trip() {
-        for p in [
-            Pose::Standing,
-            Pose::Emerging,
-            Pose::Digging,
-            Pose::Roaring,
-            Pose::Sniffing,
-        ] {
-            assert_eq!(Pose::from_code(p.code()), p);
-        }
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod digging_tests {
-    use super::*;
-    use crate::mobs::MobTypes;
-    use std::sync::Arc;
-
-    fn mob(kind: &str) -> Option<Mob> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        if !root.join("entity-types.json").exists() {
-            return None;
-        }
-        let data = MobTypes::load(&root).ok()?;
-        let kind = Arc::new(data.types.get(kind)?.clone());
-        Some(Mob::new(
-            1,
-            kind,
-            horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
-            0.0,
-        ))
-    }
-
-    /// `Warden.clientDiggingParticles` (#8614): while the emerging or digging
-    /// animation is under 4500 ms the client wants 30 block particles a tick,
-    /// so `client_tick` has to hand the event to the caller instead of
-    /// dropping it.
-    #[test]
-    fn an_emerging_warden_hands_its_digging_particles_back() {
-        let Some(mut m) = mob("minecraft:warden") else {
-            return;
-        };
-        let mut out = Vec::new();
-        // The client moves the age on before it ticks (`tickCount++`), so a
-        // warden's first client tick is never at age 0, a heartbeat tick.
-        m.age += 1;
-        client_tick(&mut m, &mut out);
-        assert!(out.is_empty(), "a standing warden digs nothing: {out:?}");
-
-        set_pose(&mut m, Pose::Emerging);
-        client_tick(&mut m, &mut out);
-        assert!(
-            out.iter()
-                .any(|e| matches!(e, MobEvent::DigParticles { .. })),
-            "an emerging warden digs: {out:?}"
-        );
-
-        // Past 4500 ms the animation has played out.
-        m.age += 20 * 5;
-        out.clear();
-        client_tick(&mut m, &mut out);
-        assert!(
-            !out.iter()
-                .any(|e| matches!(e, MobEvent::DigParticles { .. })),
-            "the animation is over: {out:?}"
-        );
-    }
-}
+mod digging_tests;
 
 #[cfg(test)]
 mod warden_target_tests;

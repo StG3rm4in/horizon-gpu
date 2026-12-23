@@ -1,4 +1,5 @@
 //! Registry-bound block movement coefficients, identities and reloadable tags.
+use horizon_core::interned_table::{Interned, InternedTable};
 use horizon_core::position::BlockPos;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +33,7 @@ pub struct MovementBlock {
     pub suppresses_bounce: bool,
     pub water: bool,
     pub bubble_column: bool,
+    pub powder_snow: bool,
 }
 #[derive(Default)]
 pub struct MovementTags {
@@ -121,29 +123,108 @@ impl<'r> MovementProperties<'r> {
         let states = (0..self.registry.len())
             .map(|id| {
                 let name = &self.registry.state(BlockStateId(id as u32)).unwrap().name;
-                MovementBlock {
-                    state: BlockStateId(id as u32),
+                Row(MovementBlock {
+                    state: BlockStateId(0),
                     coefficients: self.definitions[name],
                     fence: tags.fences.contains(name),
                     wall: tags.walls.contains(name),
                     suppresses_bounce: tags.suppresses_bounce.contains(name),
                     water: name == "minecraft:water",
                     bubble_column: name == "minecraft:bubble_column",
-                }
+                    powder_snow: name == "minecraft:powder_snow",
+                })
             })
             .collect();
         Ok(BoundMovementProperties { states })
     }
 }
+/// A state's movement block as the table keeps it: without its own id, so
+/// the states of a block (which all read the same) share one row.
+#[derive(Clone, Copy)]
+struct Row(MovementBlock);
+impl Interned for Row {
+    type Key = ([u32; 5], [bool; 7]);
+    fn key(&self) -> Self::Key {
+        let MovementBlock {
+            state: _,
+            coefficients:
+                MovementCoefficients {
+                    friction,
+                    speed_factor,
+                    jump_factor,
+                    bounce_restitution,
+                    fall_distance_reduction,
+                    fence_gate,
+                },
+            fence,
+            wall,
+            suppresses_bounce,
+            water,
+            bubble_column,
+            powder_snow,
+        } = &self.0;
+        (
+            [
+                friction.to_bits(),
+                speed_factor.to_bits(),
+                jump_factor.to_bits(),
+                bounce_restitution.to_bits(),
+                fall_distance_reduction.to_bits(),
+            ],
+            [
+                *fence_gate,
+                *fence,
+                *wall,
+                *suppresses_bounce,
+                *water,
+                *bubble_column,
+                *powder_snow,
+            ],
+        )
+    }
+}
 pub struct BoundMovementProperties {
-    states: Vec<MovementBlock>,
+    states: InternedTable<Row>,
 }
 impl BoundMovementProperties {
+    #[inline]
     pub fn get(&self, state: BlockStateId) -> io::Result<MovementBlock> {
         self.states
             .get(state.0 as usize)
-            .copied()
+            .map(|row| MovementBlock { state, ..row.0 })
             .ok_or_else(|| invalid("movement state outside registry"))
+    }
+    /// Rebind reloadable movement block tags (`#minecraft:fences`, `#minecraft:walls`,
+    /// `#minecraft:suppresses_bounce`) while keeping the frozen per-state coefficients.
+    pub fn rebind(&self, registry: &BlockRegistry, tags: &MovementTags) -> io::Result<Self> {
+        if self.states.len() != registry.len() {
+            return Err(invalid("movement registry length mismatch"));
+        }
+        for name in tags
+            .fences
+            .iter()
+            .chain(&tags.walls)
+            .chain(&tags.suppresses_bounce)
+        {
+            if registry.default_state(name).is_none() {
+                return Err(invalid("unknown movement tag member"));
+            }
+        }
+        let states = self
+            .states
+            .iter()
+            .enumerate()
+            .map(|(id, block)| {
+                let name = &registry.state(BlockStateId(id as u32)).unwrap().name;
+                Row(MovementBlock {
+                    fence: tags.fences.contains(name),
+                    wall: tags.walls.contains(name),
+                    suppresses_bounce: tags.suppresses_bounce.contains(name),
+                    ..block.0
+                })
+            })
+            .collect();
+        Ok(Self { states })
     }
 }
 pub trait MovementBlockProvider {

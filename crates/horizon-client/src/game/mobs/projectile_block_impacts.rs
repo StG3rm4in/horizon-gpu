@@ -2,6 +2,7 @@
 use super::{Game, creatures::ProjectileHitter};
 use horizon_client::{Result, mobs::Who};
 use horizon_core::{geometry::Vec3, position::BlockPos};
+use horizon_world::level::classes::Class;
 
 impl Game<'_> {
     /// The common block-state callbacks before projectile-specific breaking.
@@ -14,8 +15,14 @@ impl Game<'_> {
     ) -> Result<()> {
         self.bell_projectile_hit(projectile, pos, at, face);
         self.amethyst_projectile_hit(pos);
-        if self.with_level(|blocks, level, ticks| {
-            blocks.big_dripleaf_projectile_hit(level, ticks, BlockPos::new(pos[0], pos[1], pos[2]))
+        // The level is built only for a big dripleaf.
+        if self.with_level_at_class(pos, Class::BigDripleaf, |blocks, level, ticks| {
+            blocks.big_dripleaf_projectile_hit(
+                level,
+                ticks,
+                BlockPos::new(pos[0], pos[1], pos[2]),
+                projectile.id,
+            )
         }) {
             self.process_level_events()?;
         }
@@ -24,10 +31,12 @@ impl Game<'_> {
 
     /// `TargetBlock.onProjectileHit`: a target block takes its power from
     /// where the projectile landed and resets after 20 ticks for an arrow, 8
-    /// for any other projectile. A player's shot counts as a target hit.
+    /// for any other projectile. A player's shot counts as a target hit;
+    /// `nbt` saves the projectile as it hit, for the predicate's `nbt`.
     pub(super) fn target_block_hit(
         &mut self,
         p: &ProjectileHitter,
+        nbt: impl FnOnce(&mut Self) -> Option<horizon_core::nbt::Tag>,
         pos: [i32; 3],
         at: Vec3,
         face: [i32; 3],
@@ -35,7 +44,8 @@ impl Game<'_> {
         let block = BlockPos::new(pos[0], pos[1], pos[2]);
         let arrow = p.arrow;
         let location = [at.x, at.y, at.z];
-        let hit = self.with_level(|b, level, ticks| {
+        // The level is built only for a target block.
+        let hit = self.with_level_at_class(pos, Class::Target, |b, level, ticks| {
             b.target_projectile_hit(level, ticks, block, location, face, arrow)
         });
         if let Some(strength) = hit {
@@ -43,11 +53,7 @@ impl Game<'_> {
             self.native_target_hit(self.dim.id(), pos, strength);
             if p.owner == Some(Who::Player) && (p.guest.is_none() || p.guest == self.lan_acting) {
                 self.award_custom_stat("target_hit", 1);
-                let projectile = horizon_client::advancements::EntityView {
-                    kind: p.kind.to_owned(),
-                    position: [p.position.x, p.position.y, p.position.z],
-                    ..Default::default()
-                };
+                let projectile = self.projectile_view(p.kind, p.position, nbt);
                 self.trigger_target_hit(&projectile, strength);
             }
         }

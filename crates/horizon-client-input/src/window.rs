@@ -131,11 +131,17 @@ pub enum PresentMode {
     Immediate,
 }
 
-/// `GpuSurface.PresentMode.getSupportedVsyncMode`: vsync means Fifo only,
-/// otherwise the first of Immediate, Mailbox, Fifo that is supported.
+/// `GpuSurface.PresentMode.getSupportedVsyncMode`: vsync means Fifo first,
+/// then the other tear-free mode (Mailbox) and only then Immediate, for a
+/// surface that offers no Fifo; otherwise the first of Immediate, Mailbox,
+/// Fifo that is supported.
 pub fn vsync_present_mode(supported: &[PresentMode], vsync: bool) -> Option<PresentMode> {
     let preferred: &[PresentMode] = if vsync {
-        &[PresentMode::Fifo]
+        &[
+            PresentMode::Fifo,
+            PresentMode::Mailbox,
+            PresentMode::Immediate,
+        ]
     } else {
         &[
             PresentMode::Immediate,
@@ -147,10 +153,13 @@ pub fn vsync_present_mode(supported: &[PresentMode], vsync: bool) -> Option<Pres
 }
 
 /// The present mode for the VSync option and Horizon's present-mode setting
-/// (`None` for Auto). VSync on always means Fifo, in a window and in
-/// fullscreen alike, as in vanilla. With VSync off, explicit Mailbox
-/// falls back to tear-free Fifo rather than Immediate; other modes
-/// fall back to vanilla's choice when unavailable.
+/// (`None` for Auto). VSync on means Fifo first, in a window and in
+/// fullscreen alike, as in vanilla, falling back to Mailbox and then
+/// Immediate on a surface that offers no Fifo rather than configuring a
+/// mode it does not offer. With VSync off, explicit Mailbox falls back to
+/// tear-free Fifo rather than Immediate where Fifo is offered, and to
+/// vanilla's choice where a surface offers neither tear-free mode; other
+/// modes fall back to vanilla's choice when unavailable.
 pub fn chosen_present_mode(
     supported: &[PresentMode],
     vsync: bool,
@@ -159,7 +168,8 @@ pub fn chosen_present_mode(
     match setting {
         Some(PresentMode::Mailbox) if !vsync => [PresentMode::Mailbox, PresentMode::Fifo]
             .into_iter()
-            .find(|mode| supported.contains(mode)),
+            .find(|mode| supported.contains(mode))
+            .or_else(|| vsync_present_mode(supported, vsync)),
         Some(mode) if !vsync && supported.contains(&mode) => Some(mode),
         _ => vsync_present_mode(supported, vsync),
     }
@@ -210,7 +220,7 @@ impl LimiterClock for SystemClock {
             end,
             || self.nanos(),
             |step| {
-                std::thread::sleep(std::time::Duration::from_nanos(step as u64));
+                horizon_threads::sleep_high_res(std::time::Duration::from_nanos(step as u64));
             },
         );
     }
@@ -250,7 +260,7 @@ impl LimiterClock for SleepingClock {
         self.0.park(nanos);
     }
     fn spin(&mut self) {
-        std::thread::sleep(std::time::Duration::from_micros(50));
+        horizon_threads::sleep_high_res(std::time::Duration::from_micros(50));
     }
 }
 
@@ -632,6 +642,20 @@ pub fn settle_created_fullscreen(window: &winit::window::Window, fullscreen: boo
     }
 }
 
+/// Whether exclusive fullscreen can be asked for: winit ignores `Fullscreen::Exclusive` on
+/// Wayland, so a Wayland window asks for borderless on its monitor instead (#22192).
+fn exclusive_fullscreen_askable(exclusive: bool, wayland: bool) -> bool {
+    exclusive && !wayland
+}
+
+fn window_on_wayland(window: &winit::window::Window) -> bool {
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    matches!(
+        window.display_handle().map(|h| h.as_raw()),
+        Ok(RawDisplayHandle::Wayland(_))
+    )
+}
+
 /// `Window.applyFullscreen`: the fullscreen the window asks for. Exclusive fullscreen takes
 /// `Monitor.getPreferredVideoMode` (the preferred mode if the monitor has it, else the desktop
 /// mode); a monitor with no usable mode falls back to borderless, as vanilla does.
@@ -644,7 +668,7 @@ pub fn fullscreen_request(
     let monitor = window
         .current_monitor()
         .or_else(|| window.primary_monitor());
-    if !exclusive {
+    if !exclusive_fullscreen_askable(exclusive, window_on_wayland(window)) {
         return Fullscreen::Borderless(monitor);
     }
     let Some(monitor) = monitor else {
@@ -828,6 +852,28 @@ mod tests {
     fn the_window_icon_decodes() {
         assert!(decode_icon(horizon_theme::ICON_PNG).is_some());
         assert!(decode_icon(b"not a png").is_none());
+    }
+
+    #[test]
+    fn exclusive_fullscreen_is_askable_only_when_exclusive_and_not_wayland() {
+        assert!(exclusive_fullscreen_askable(true, false));
+        assert!(!exclusive_fullscreen_askable(true, true));
+        assert!(!exclusive_fullscreen_askable(false, false));
+        assert!(!exclusive_fullscreen_askable(false, true));
+    }
+
+    #[test]
+    fn fullscreen_can_be_reentered_after_leaving() {
+        for exclusive in [false, true] {
+            let mut f = FullscreenState::new(true);
+            if exclusive {
+                f.set_exclusive(true);
+            }
+            assert_eq!(f.request(false), Some(false));
+            assert_eq!(f.request(true), Some(true));
+            assert_eq!(f.request(false), Some(false));
+            assert_eq!(f.request(true), Some(true));
+        }
     }
 
     #[test]
@@ -1074,6 +1120,19 @@ mod tests {
             vsync_present_mode(&[PresentMode::Fifo, PresentMode::Immediate], false),
             Some(PresentMode::Immediate)
         );
+        // A surface with no Fifo (some Linux GL/Wayland caps) keeps VSync
+        // tear-free with Mailbox rather than reporting no mode, which the
+        // caller used to turn into a forced, unsupported Fifo (#21436).
+        assert_eq!(
+            vsync_present_mode(&[PresentMode::Mailbox, PresentMode::Immediate], true),
+            Some(PresentMode::Mailbox)
+        );
+        assert_eq!(
+            vsync_present_mode(&[PresentMode::Immediate], true),
+            Some(PresentMode::Immediate)
+        );
+        assert_eq!(vsync_present_mode(&[], true), None);
+        assert_eq!(vsync_present_mode(&[], false), None);
     }
     #[test]
     fn vsync_on_waits_for_the_display_whatever_the_present_mode() {
@@ -1098,6 +1157,13 @@ mod tests {
             chosen_present_mode(&without_mailbox, false, None),
             Some(Immediate)
         );
+        // Neither tear-free mode offered: vanilla's choice, not no mode.
+        assert_eq!(
+            chosen_present_mode(&[Immediate], false, Some(Mailbox)),
+            Some(Immediate)
+        );
+        // VSync on a surface with no Fifo keeps to Mailbox.
+        assert_eq!(chosen_present_mode(&[Mailbox], true, None), Some(Mailbox));
     }
 
     #[test]
@@ -1196,5 +1262,21 @@ mod icon_tests {
         assert!(super::decode_icon(&one_pixel_png(6)).is_some());
         assert!(super::decode_icon(&one_pixel_png(3)).is_some());
         assert!(super::decode_icon(b"not a png").is_none());
+    }
+
+    #[test]
+    fn system_and_sleeping_clocks_park_and_spin_cleanly() {
+        use super::LimiterClock;
+        let mut sys = super::SystemClock::default();
+        let t0 = sys.nanos();
+        sys.park(1_000_000);
+        assert!(sys.nanos() >= t0);
+        sys.spin();
+
+        let mut sleeping = super::SleepingClock(super::SystemClock::default());
+        let t1 = sleeping.nanos();
+        sleeping.park(1_000_000);
+        sleeping.spin();
+        assert!(sleeping.nanos() >= t1);
     }
 }

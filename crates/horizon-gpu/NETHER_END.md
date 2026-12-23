@@ -1,5 +1,8 @@
 # The Nether and the End on the GPU
 
+Written on Minecraft 26.3, where every figure below was measured. On 26.4.1 the density, the carvers and the
+Nether's biomes run on the GPU as described; the surface stays on the CPU for now (`SURFACE.md`).
+
 Until 16/11 only the overworld ran on the GPU: `GpuFinalDensity::new` refused every dimension with
 a legacy random source, and the Nether and the End have one. Everything they generate went through
 the CPU.

@@ -1,4 +1,4 @@
-// Carver mask of a chunk (Horizon's carver.rs, carver/canyon.rs, horizon_core::carving, 26.3).
+// Carver mask of a chunk (Horizon's carver.rs, carver/canyon.rs, horizon_core::carving, 26.4).
 // One block per planned element (room, cave tunnel, canyon): thread 0 traces the path and keeps the
 // ellipsoids that reach the chunk; the whole block rasterizes them into a shared mask, merged into
 // the global mask with atomicOr. The mask is a union: the order of the elements does not matter.
@@ -72,13 +72,15 @@ __device__ __forceinline__ long long lr_long(Lr &r) {
   return high + (long long)lr_bits(r, 32);
 }
 
+// Mth.sin and Mth.cos: 26.4 takes the nearest entry (+ 0.5) of the angle's magnitude, and the sine
+// of a negative angle is the opposite. A NaN is not >= 0 and reads entry 0.
 __device__ __forceinline__ float cv_sin(const float *T, double a) {
-  long long i = __double2ll_rz(__dmul_rn(a, CV_SCALE));
-  return T[i & 65535];
+  if (a >= 0.0) return T[__double2ll_rz(__dadd_rn(__dmul_rn(a, CV_SCALE), 0.5)) & 65535];
+  return -T[__double2ll_rz(__dadd_rn(__dmul_rn(-a, CV_SCALE), 0.5)) & 65535];
 }
 __device__ __forceinline__ float cv_cos(const float *T, double a) {
-  long long i = __double2ll_rz(__dadd_rn(__dmul_rn(a, CV_SCALE), 16384.0));
-  return T[i & 65535];
+  double m = a >= 0.0 ? a : -a;
+  return T[__double2ll_rz(__dadd_rn(__dadd_rn(__dmul_rn(m, CV_SCALE), 16384.0), 0.5)) & 65535];
 }
 // can_reach: thickness rounded in float, distances in double
 __device__ __forceinline__ bool cv_reached(int cx, int cz, double x, double z, int step, int end, float ep) {

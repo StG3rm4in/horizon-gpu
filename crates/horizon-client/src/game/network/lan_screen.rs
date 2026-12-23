@@ -14,6 +14,7 @@ use horizon_client::{
     ui::{self, EditBox},
     widgets::{self, Narratable, join_for_narration},
 };
+use horizon_client::lan::{desired_port_value, port_error, valid_port};
 use horizon_protocol::packets::play::{self, Serverbound as S};
 use winit::{event::KeyEvent, keyboard::PhysicalKey};
 
@@ -28,6 +29,10 @@ pub(super) struct WorldOptions {
     port: EditBox,
     /// The free port suggested while the box is empty.
     hint: u16,
+    /// The last value `parsed_port` checked and its answer, so the draw
+    /// loop does not re-probe the port every frame (`tryParsePort` runs on
+    /// an edit in vanilla).
+    port_check: Option<(String, Option<u16>)>,
     guest_commands: bool,
     force: bool,
     hardcore: bool,
@@ -83,7 +88,7 @@ const PORT_TOP: f32 = 166.0;
 /// PopupScreen: 250 wide less its 18 pixel border each side, two buttons
 /// `min((214 - 6) / 2, 150)` wide and 6 apart, rows 12 apart.
 const POPUP_CONTENT: f32 = 214.0;
-const POPUP_BUTTON: f32 = 104.0;
+pub(super) const POPUP_BUTTON: f32 = 104.0;
 /// RestrictionsScreen's text widgets: 250 wide, padded by 4.
 const RESTRICTION_WIDTH: f32 = 250.0;
 
@@ -148,28 +153,75 @@ impl WorldOptions {
     }
     /// `WorldOptionsScreen.updatePortControlsState`: the port box takes an
     /// edit only with LAN on; it stays focusable either way, so its value can
-    /// be read, selected and copied while LAN is off.
+    /// be read, selected and copied while LAN is off. On the toggle itself
+    /// the box is reset to vanilla's `desired` — the port the screen opened
+    /// sharing when it opened sharing and LAN is now wanted, otherwise
+    /// empty — discarding any edit, valid or not (`portEdit.setValue(desired)`),
+    /// and toggling LAN off unfocuses the box.
     fn update_port_controls(&mut self) {
-        self.port.editable = self.lan;
-    }
-    fn parsed_port(&self) -> Option<u16> {
-        if self.port.value.is_empty() {
-            return Some(self.hint);
+        if self.port.editable != self.lan {
+            let desired = desired_port_value(self.lan, self.initial.lan, self.initial.port);
+            if self.port.value != desired {
+                self.port.set_value(&desired);
+            }
+            self.port.editable = self.lan;
+            if !self.lan {
+                self.port.focused = false;
+            }
         }
-        self.port.value.parse::<u16>().ok().filter(|p| *p >= 1024)
+        if self
+            .port_check
+            .as_ref()
+            .is_none_or(|(value, _)| value != &self.port.value)
+        {
+            let value = self.port.value.clone();
+            let parsed = self.fresh_parsed_port();
+            self.port_check = Some((value, parsed));
+        }
+    }
+    /// `tryParsePort`: empty takes a fresh available port, a number in
+    /// range takes itself when free (the port this screen opened sharing
+    /// is ours, so it stays valid), anything else takes nothing.
+    fn parsed_port(&self) -> Option<u16> {
+        if let Some((value, parsed)) = &self.port_check
+            && value == &self.port.value
+        {
+            return *parsed;
+        }
+        self.fresh_parsed_port()
+    }
+    fn fresh_parsed_port(&self) -> Option<u16> {
+        valid_port(
+            &self.port.value,
+            self.initial.port,
+            horizon_client::lan::port_available,
+            horizon_client::lan::available_port,
+        )
     }
 
     /// `portEdit.setTooltip(PORT_INFO_TEXT)`: the port box explains itself while
     /// the cursor is over it. The box is drawn even with LAN off, so the tooltip
     /// shows there too; a remote world has no such box.
-    fn port_tooltip(port: &EditBox, cursor: (f32, f32), remote: bool) -> Option<Text> {
-        if remote || !ui::hovered(cursor, port.x, port.y, port.width, port.height) {
+    fn port_tooltip(&self, cursor: (f32, f32)) -> Option<Text> {
+        if self.remote
+            || !ui::hovered(cursor, self.port.x, self.port.y, self.port.width, self.port.height)
+        {
             return None;
         }
-        Some(match port_error(&port.value) {
+        Some(self.port_message())
+    }
+    /// `setPortError`: the port box's tooltip, its error or what it is for.
+    fn port_message(&self) -> Text {
+        // `tryParsePort`'s range check first; a number that parses but
+        // could not be taken gets the unavailable text.
+        match port_error(&self.port.value, |_| true) {
             Some(key) => Text::translate(key, &[Text::literal("1024"), Text::literal("65535")]),
-            None => Text::translate("lanServer.port", &[]),
-        })
+            None if self.parsed_port().is_some() => Text::translate("lanServer.port", &[]),
+            None => Text::translate(
+                "lanServer.port.unavailable",
+                &[Text::literal("1024"), Text::literal("65535")],
+            ),
+        }
     }
     fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -271,15 +323,142 @@ impl WorldOptions {
             Button::Lan => labelled("menu.multiplayerOptions.lan", on_off(self.lan)),
             Button::CommandAccess => labelled(
                 "options.worldOptions.guest.command_access",
-                on_off(self.guest_commands && self.lan && self.cheats),
+                on_off(self.shown_access()),
             ),
             Button::Force => labelled(
                 "options.worldOptions.guest.force_game_mode",
-                on_off(self.force || !self.lan || self.hardcore),
+                on_off(self.shown_force()),
             ),
             Button::Apply => Text::translate("menu.multiplayerOptions.applyChanges", &[]),
             Button::Cancel => Text::translate("gui.cancel", &[]),
         }
+    }
+    /// `updateGuestCommandAccessButton`: off without LAN or commands.
+    fn shown_access(&self) -> bool {
+        self.guest_commands && self.lan && self.cheats
+    }
+    /// `updateForceGameModeButton`: on in hardcore and without LAN, off
+    /// while guests have commands, else the chosen value.
+    fn shown_force(&self) -> bool {
+        if self.hardcore || !self.lan {
+            true
+        } else if self.shown_access() {
+            false
+        } else {
+            self.force
+        }
+    }
+    /// The translation key of the tooltip button `b` carries, the reason when
+    /// it is greyed out: `WorldOptionsScreen.updateButton` (game modes, Game
+    /// Rules), `createAllowCommandsButton`, the LAN switch's
+    /// `MultiplayerScope.getTooltip`, `updateGuestCommandAccessButton`,
+    /// `updateForceGameModeButton` and
+    /// `DifficultyButtons.updateDifficultyButtonsState`. The lock, Restrictions
+    /// and the footer have none. Horizon has no demo, so Allow Commands never
+    /// says `allow_commands.disabled.demo.tooltip`.
+    fn tooltip(&self, b: Button) -> Option<&'static str> {
+        // DifficultyButtons.updateDifficultyButtonsState: an operator, or the
+        // owner, sees the level's lock before hardcore; anyone else the
+        // operator reason. The tooltip goes once the button is active.
+        let difficulty = || {
+            Some(if self.remote && !self.gamemaster {
+                "options.worldOptions.difficulty.disabled.operator.tooltip"
+            } else if self.difficulty_locked {
+                "options.worldOptions.difficulty.disabled.locked.tooltip"
+            } else if self.hardcore {
+                "options.worldOptions.difficulty.disabled.hardcore.tooltip"
+            } else {
+                return None;
+            })
+        };
+        if self.remote {
+            return match b {
+                Button::Difficulty => difficulty(),
+                // updateButton with no server: hardcore is not known, the
+                // permission decides.
+                Button::GameRules => {
+                    (!self.gamemaster).then_some("editGamerule.inGame.disabled.tooltip")
+                }
+                _ => None,
+            };
+        }
+        Some(match b {
+            // updateButton(hardcoreTooltip, tooltip, disabledTooltip) from the
+            // wanted Allow Commands.
+            Button::DefaultMode | Button::PersonalMode if self.hardcore => {
+                "options.worldOptions.game_mode.disabled.tooltip"
+            }
+            Button::DefaultMode | Button::PersonalMode if !self.cheats => {
+                "options.worldOptions.game_mode.disabled.operator.tooltip"
+            }
+            Button::DefaultMode => "options.worldOptions.game_mode.tooltip",
+            Button::PersonalMode => "options.worldOptions.personal_game_mode.tooltip",
+            Button::Cheats if self.active(Button::Cheats) => {
+                "options.worldOptions.allow_commands.tooltip"
+            }
+            Button::Cheats => "options.worldOptions.allow_commands.disabled.tooltip",
+            Button::Difficulty => return difficulty(),
+            // updateButton(.., null, ..): no tooltip while it opens; the
+            // commands the player had when the screen opened decide.
+            Button::GameRules if self.hardcore => "editGamerule.inGame.disabled.hardcore.tooltip",
+            Button::GameRules if !self.initial.cheats => "editGamerule.inGame.disabled.tooltip",
+            Button::Lan if self.lan => "menu.multiplayerOptions.network.lan.tooltip",
+            Button::Lan => "menu.multiplayerOptions.network.off.tooltip",
+            Button::CommandAccess if !self.lan => {
+                "options.worldOptions.guest.command_access.disabled.scope.tooltip"
+            }
+            Button::CommandAccess if !self.cheats => {
+                "options.worldOptions.guest.command_access.disabled.commands.tooltip"
+            }
+            Button::CommandAccess => "options.worldOptions.guest.command_access.tooltip",
+            Button::Force if self.hardcore => {
+                "options.worldOptions.guest.force_game_mode.off.hardcore.tooltip"
+            }
+            Button::Force if !self.lan => {
+                "options.worldOptions.guest.force_game_mode.off.scope.tooltip"
+            }
+            Button::Force if self.shown_access() => {
+                "options.worldOptions.guest.force_game_mode.off.commands.tooltip"
+            }
+            Button::Force if self.force => "options.worldOptions.guest.force_game_mode.on.tooltip",
+            Button::Force => "options.worldOptions.guest.force_game_mode.off.tooltip",
+            _ => return None,
+        })
+    }
+    /// The tooltip on show and the widget it belongs to, and whether it shows
+    /// for the keyboard's focus rather than the pointer
+    /// (`WidgetTooltipHolder.refreshTooltipForNextRenderPass`: hovered, even
+    /// greyed out, inside the scroll area; or focused while the last input was
+    /// the keyboard).
+    fn widget_tooltip(
+        &self,
+        cursor: (f32, f32),
+        (w, h): (f32, f32),
+        keyboard: bool,
+    ) -> Option<(Text, [f32; 4], bool)> {
+        let port = [self.port.x, self.port.y, self.port.width, self.port.height];
+        let buttons = self.visible_buttons(w);
+        let key_tip = |b: Button| self.tooltip(b).map(|key| Text::translate(key, &[]));
+        if cursor.1 >= HEADER && cursor.1 < h - FOOTER {
+            if let Some(tip) = self.port_tooltip(cursor) {
+                return Some((tip, port, false));
+            }
+            if let Some(&(b, bx, by, bw)) = buttons
+                .iter()
+                .find(|(_, bx, by, bw)| ui::hovered(cursor, *bx, *by, *bw, 20.0))
+            {
+                return key_tip(b).map(|tip| (tip, [bx, by, bw, 20.0], false));
+            }
+        }
+        if !keyboard {
+            return None;
+        }
+        if self.port.focused && !self.remote {
+            return Some((self.port_message(), port, true));
+        }
+        let b = self.focused_button?;
+        let &(_, bx, by, bw) = buttons.iter().find(|e| e.0 == b)?;
+        key_tip(b).map(|tip| (tip, [bx, by, bw, 20.0], true))
     }
     /// What button `b` narrates: the switches are `CycleButton`s ("<name>:
     /// <value> button" and the value a click moves to), the lock a
@@ -303,8 +482,8 @@ impl WorldOptions {
             )
         };
         let cycle = |message: String, next: String| Narratable::cycle(message, next, rect, active);
-        let shown_access = self.guest_commands && self.lan && self.cheats;
-        let shown_force = self.force || !self.lan || self.hardcore;
+        let shown_access = self.shown_access();
+        let shown_force = self.shown_force();
         match b {
             Button::DefaultMode => {
                 let key = "options.worldOptions.game_mode";
@@ -426,18 +605,20 @@ fn centred_lines(font: &Font, lines: Vec<Text>, mid: f32, top: f32) -> Vec<(Text
 }
 
 /// PopupScreen centred on the screen: its title (bold) and message lines,
-/// the background sprite's rectangle and its two buttons.
-struct Popup {
-    lines: Vec<(Text, f32, f32)>,
-    frame: (f32, f32, f32, f32),
-    buttons: [(f32, f32); 2],
+/// the background sprite's rectangle and its two buttons, `POPUP_BUTTON` wide.
+pub(super) struct Popup {
+    pub(super) lines: Vec<(Text, f32, f32)>,
+    pub(super) frame: (f32, f32, f32, f32),
+    pub(super) buttons: [(f32, f32); 2],
 }
 impl Popup {
-    fn new(font: &Font, title: &Text, message: &Text, (w, h): (f32, f32)) -> Self {
-        let blocks = [
-            wrap(font, title, POPUP_CONTENT),
-            wrap(font, message, POPUP_CONTENT),
-        ];
+    /// `PopupScreen.init`: the title, then each message, wrapped to the 214 of content and
+    /// 12 apart, then `buildButtonRow`.
+    pub(super) fn new(font: &Font, title: &Text, messages: &[Text], (w, h): (f32, f32)) -> Self {
+        let blocks: Vec<Vec<Text>> = std::iter::once(title)
+            .chain(messages)
+            .map(|t| wrap(font, t, POPUP_CONTENT))
+            .collect();
         let row = 2.0 * POPUP_BUTTON + 6.0;
         let lw = blocks.iter().map(|b| widest(font, b)).fold(row, f32::max);
         let lh = blocks
@@ -474,7 +655,7 @@ impl Popup {
         Self::new(
             font,
             &Text::translate("difficulty.lock.title", &[]).bold(),
-            &Text::translate("difficulty.lock.question", &[name]),
+            &[Text::translate("difficulty.lock.question", &[name])],
             size,
         )
     }
@@ -561,18 +742,6 @@ impl Restrictions {
     }
 }
 
-/// `WorldOptionsScreen.tryParsePort`'s invalid value: not a number in
-/// `PORT_LOWER_BOUND..=PORT_HIGHER_BOUND`. A number another process holds
-/// (`HttpUtil.isPortAvailable`) is not checked: the port map records that gap.
-fn port_error(value: &str) -> Option<&'static str> {
-    if value.is_empty() {
-        return None;
-    }
-    match value.parse::<u32>() {
-        Ok(port) if (1024..=65535).contains(&port) => None,
-        _ => Some("lanServer.port.invalid"),
-    }
-}
 impl Game<'_> {
     pub(super) fn remote_world_options_permission(&mut self, permission: bool) {
         if let Some(o) = self.world_options.as_mut() {
@@ -583,7 +752,11 @@ impl Game<'_> {
             }
         }
     }
-    pub(super) fn remote_world_options_difficulty(&mut self, difficulty: u8, locked: bool) {
+    pub(in crate::game) fn remote_world_options_difficulty(
+        &mut self,
+        difficulty: u8,
+        locked: bool,
+    ) {
         if let Some(o) = self.world_options.as_mut() {
             o.server_difficulty(difficulty, locked);
         }
@@ -632,6 +805,9 @@ impl Game<'_> {
         let mut port = EditBox::new(0.0, 0.0, 150.0, 20.0);
         port.message = super::screen_info::tr("lanServer.port", &[]);
         port.max_length = 5;
+        // The screen opens with nothing focused: the box shows its hint and
+        // takes no typing (or keyboard tooltip) until it is chosen.
+        port.focused = false;
         // The world is the server thread's when there is one.
         let state = match &self.integrated {
             Some(server) => match server.call(|g| g.server_options()) {
@@ -643,6 +819,9 @@ impl Game<'_> {
         if let Some(p) = state.port {
             port.set_value(&p.to_string());
         }
+        // As the first `updatePortControlsState` leaves it: editable only
+        // with LAN already on, so the toggle reset waits for a real toggle.
+        port.editable = state.port.is_some();
         let mut options = WorldOptions {
             remote: self.external_server(),
             gamemaster: self.ui.registries.permission >= 2,
@@ -653,6 +832,7 @@ impl Game<'_> {
             lan: state.port.is_some(),
             port,
             hint,
+            port_check: None,
             guest_commands: state.guest_commands,
             force: state.force,
             hardcore: state.hardcore,
@@ -670,7 +850,7 @@ impl Game<'_> {
                 difficulty: 0,
                 locked: false,
                 lan: false,
-                port: 0,
+                port: state.port.unwrap_or(0),
                 guest_commands: false,
                 force: false,
             },
@@ -718,7 +898,7 @@ impl Game<'_> {
                 self.send(S::SetGameRule(play::SetGameRule {
                     entries: changes
                         .into_iter()
-                        .map(|(name, value)| play::GameRuleEntry {
+                        .map(|(name, value)| play::SetGameRuleEntry {
                             name,
                             value: value.to_string(),
                         })
@@ -740,13 +920,14 @@ impl Game<'_> {
     }
 
     pub(super) fn draw_world_options(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         let Some(view) = self.world_options.as_ref().map(|o| o.view) else {
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
             return;
         };
         match view {
-            View::Options => self.draw_options_view(batch, self.cursor, true),
+            View::Options => self.draw_options_view(batch, cursor, true),
             View::LockQuestion => {
                 // PopupScreen: the screen behind without the pointer, then the popup.
                 self.draw_options_view(batch, (-1.0, -1.0), false);
@@ -773,13 +954,13 @@ impl Game<'_> {
                         .rules
                         .as_mut()
                         .unwrap()
-                        .draw_contents(batch, &self.gui.atlas, self.cursor);
+                        .draw_contents(batch, &self.gui.atlas, cursor);
                     self.draw_screen_phase(
                         batch,
                         horizon_client::screen_draw::RenderPhase::Foreground,
                     );
                     if let Some(tooltip) = tooltip {
-                        ui::tooltip(batch, &self.gui.atlas, &tooltip, self.cursor);
+                        ui::tooltip(batch, &self.gui.atlas, &tooltip, cursor);
                     }
                 } else {
                     ui::menu_background(
@@ -848,7 +1029,7 @@ impl Game<'_> {
         }
         for (i, ((bx, by), key)) in p.buttons.into_iter().zip(["gui.yes", "gui.no"]).enumerate() {
             let is_focused = o.popup_focus == Some(i);
-            let hover = ui::hovered(self.cursor, bx, by, POPUP_BUTTON, 20.0) || is_focused;
+            let hover = ui::hovered(self.cursor.pixel(), bx, by, POPUP_BUTTON, 20.0) || is_focused;
             let label = Text::translate(key, &[]);
             ui::button(
                 batch,
@@ -866,6 +1047,7 @@ impl Game<'_> {
     }
 
     fn draw_restrictions(&self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         horizon_client::widgets::begin_screen(|| {
             horizon_client::widgets::ScreenInfo::new(
                 "restrictions",
@@ -893,7 +1075,7 @@ impl Game<'_> {
         }
         if let Some((ax, ay)) = r.action {
             let is_focused = self.world_options.as_ref().and_then(|o| o.popup_focus) == Some(0);
-            let hover = ui::hovered(self.cursor, ax, ay, 200.0, 20.0) || is_focused;
+            let hover = ui::hovered(cursor, ax, ay, 200.0, 20.0) || is_focused;
             let label = Text::translate("chat_restriction.chat_disabled_by_options.action", &[]);
             ui::button(batch, atlas, ax, ay, 200.0, 20.0, &label, true, hover);
         }
@@ -902,7 +1084,7 @@ impl Game<'_> {
         let is_focused = self.world_options.as_ref().is_some_and(|o| {
             o.popup_focus == Some(1) || (o.popup_focus == Some(0) && r.action.is_none())
         });
-        let hover = ui::hovered(self.cursor, dx, dy, 200.0, 20.0) || is_focused;
+        let hover = ui::hovered(cursor, dx, dy, 200.0, 20.0) || is_focused;
         let label = Text::translate("gui.done", &[]);
         ui::action_button(
             batch,
@@ -926,6 +1108,7 @@ impl Game<'_> {
                 super::screen_info::tr("options.worldOptions.title", &[]),
             )
         });
+        let keyboard = self.narration.input_type().is_keyboard();
         let atlas = &self.gui.atlas;
         let (w, h) = (batch.width, batch.height);
         // extractMenuBackground: the in-world background, the list
@@ -1035,7 +1218,10 @@ impl Game<'_> {
                 rgba(0xDF, 0x50, 0x50, 255)
             };
             let mark = widgets::narratables_mark();
-            o.port.draw(batch, atlas, None);
+            // The scroll band clips the field below `h - FOOTER`: hover (like
+            // the click) only counts inside it.
+            let hovered = inside && o.port.hovered_at(cursor);
+            o.port.draw_hovered(batch, atlas, None, hovered);
             // updatePortControlsState: the box is active with LAN only.
             let lan = o.lan;
             widgets::last_narratable(|n| {
@@ -1094,14 +1280,21 @@ impl Game<'_> {
                 hover,
             );
         }
-        let tooltip = WorldOptions::port_tooltip(&o.port, cursor, o.remote);
+        let tooltip = active_screen
+            .then(|| o.widget_tooltip(cursor, (w, h), keyboard))
+            .flatten();
         if active_screen {
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         }
-        // The widgets are drawn; the port box's tooltip goes over them.
-        if let Some(tip) = tooltip {
+        // The widgets are drawn; the tooltip goes over them.
+        if let Some((tip, rect, focused)) = tooltip {
             // Tooltip.splitTooltip: font.split(message, 170).
-            ui::tooltip(batch, atlas, &atlas.font.split(&tip, 170.0), cursor);
+            let lines = atlas.font.split(&tip, 170.0);
+            if focused {
+                ui::tooltip_focused(batch, atlas, &lines, rect);
+            } else {
+                ui::tooltip_menu(batch, atlas, &lines, cursor, rect);
+            }
         }
     }
 
@@ -1111,7 +1304,7 @@ impl Game<'_> {
         let stick_scroll = self.pad_stick_scroll();
         match self.world_options.as_mut() {
             Some(o) if o.view == View::Options => {
-                let hit_btn = o.hit(self.cursor, (w, h)).or(o.focused_button);
+                let hit_btn = o.hit(self.cursor.input(), (w, h)).or(o.focused_button);
                 if let Some(btn) = hit_btn.filter(|_| !stick_scroll) {
                     let step = if delta > 0.0 { -1 } else { 1 };
                     match btn {
@@ -1177,7 +1370,7 @@ impl Game<'_> {
             && o.view == View::GameRules
             && let Some(rules) = o.rules.as_mut()
         {
-            rules.drag(self.cursor.1, h);
+            rules.drag(self.cursor.input().1, h);
         }
     }
 
@@ -1191,6 +1384,7 @@ impl Game<'_> {
     }
 
     pub(super) fn world_options_click(&mut self) {
+        let cursor = self.cursor.input();
         let Some(mut o) = self.world_options.take() else {
             return;
         };
@@ -1200,10 +1394,10 @@ impl Game<'_> {
             View::GameRules => {
                 let atlas = &self.gui.atlas;
                 let exit = o.rules.as_mut().and_then(|rules| {
-                    if rules.clicks_button(atlas, self.cursor, (w, h)) {
+                    if rules.clicks_button(atlas, cursor, (w, h)) {
                         self.audio.play_button_click();
                     }
-                    rules.click(atlas, self.cursor, (w, h))
+                    rules.click(atlas, cursor, (w, h))
                 });
                 self.world_options = Some(o);
                 if let Some(exit) = exit {
@@ -1216,7 +1410,7 @@ impl Game<'_> {
                 let hit = p
                     .buttons
                     .iter()
-                    .position(|&(bx, by)| ui::hovered(self.cursor, bx, by, POPUP_BUTTON, 20.0));
+                    .position(|&(bx, by)| ui::hovered(cursor, bx, by, POPUP_BUTTON, 20.0));
                 if hit.is_some() {
                     self.audio.play_button_click();
                 }
@@ -1232,12 +1426,12 @@ impl Game<'_> {
             View::Restrictions => {
                 let r =
                     Restrictions::new(&self.gui.atlas.font, self.settings.chat_visibility, (w, h));
-                let in_body = self.cursor.1 >= r.area.0 && self.cursor.1 < r.area.1;
-                let action = r.action.is_some_and(|(ax, ay)| {
-                    in_body && ui::hovered(self.cursor, ax, ay, 200.0, 20.0)
-                });
+                let in_body = cursor.1 >= r.area.0 && cursor.1 < r.area.1;
+                let action = r
+                    .action
+                    .is_some_and(|(ax, ay)| in_body && ui::hovered(cursor, ax, ay, 200.0, 20.0));
                 let (dx, dy) = Restrictions::done(w, h);
-                let done = ui::hovered(self.cursor, dx, dy, 200.0, 20.0);
+                let done = ui::hovered(cursor, dx, dy, 200.0, 20.0);
                 if action || done {
                     self.audio.play_button_click();
                     o.view = View::Options;
@@ -1252,17 +1446,17 @@ impl Game<'_> {
                 return;
             }
         }
-        let inside = self.cursor.1 >= HEADER && self.cursor.1 < h - FOOTER;
+        let inside = cursor.1 >= HEADER && cursor.1 < h - FOOTER;
         o.port.focused = !o.remote
             && inside
             && ui::hovered(
-                self.cursor,
+                cursor,
                 WorldOptions::left(w) + 158.0,
                 o.top() + PORT_TOP,
                 150.0,
                 20.0,
             );
-        let hit = o.hit(self.cursor, (w, h));
+        let hit = o.hit(cursor, (w, h));
         if let Some(b) = hit {
             o.focused_button = Some(b);
             self.audio.play_button_click();
@@ -1318,11 +1512,12 @@ impl Game<'_> {
         self.close_world_options();
     }
 
-    /// `WorldOptionsScreen.sendPublishMessage`: a client system message the
-    /// narrator says.
+    /// `WorldOptionsScreen.sendPublishMessage`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `SYSTEM_CLIENT`, which the
+    /// Chat option never hides) the narrator says.
     fn send_publish_message(&mut self, message: Text) {
         self.say_system_queued(&message);
-        self.system_message(message);
+        self.chat_line(message);
     }
 
     pub(super) fn world_options_key(&mut self, event: &KeyEvent) {
@@ -1710,10 +1905,7 @@ impl Game<'_> {
             server.call(move |g| g.apply_world_options(&b, &w));
             if w.lan != b.lan || (w.lan && w.port != b.port) {
                 let message = match (w.lan, self.lan_port()) {
-                    (true, Some(port)) => Text::translate(
-                        "menu.multiplayerOptions.publish.started.lan",
-                        &[Text::literal(port.to_string())],
-                    ),
+                    (true, Some(port)) => super::lan::publish_message::lan_started(i32::from(port)),
                     (true, None) => Text::translate("commands.publish.failed", &[]),
                     (false, _) => Text::translate("menu.multiplayerOptions.publish.stopped", &[]),
                 };
@@ -1730,7 +1922,10 @@ impl Game<'_> {
             self.level.difficulty_locked = true;
         }
         if wanted.default_mode != before.default_mode {
+            // IntegratedServer.setWorldGameType: the world's mode, and the
+            // players it forces.
             self.set_default_game_mode(wanted.default_mode);
+            self.update_game_mode_based_on_permission();
         }
         if wanted.personal_mode != before.personal_mode {
             if self.serving() {
@@ -1835,6 +2030,7 @@ mod tests {
             lan: false,
             port: EditBox::new(0.0, 0.0, 150.0, 20.0),
             hint: 25565,
+            port_check: None,
             guest_commands: false,
             force: true,
             hardcore,
@@ -1857,6 +2053,9 @@ mod tests {
                 force: false,
             },
         };
+        // As open_world_options: nothing focused, and not editable (LAN off).
+        o.port.focused = false;
+        o.port.editable = false;
         o.initial = o.snapshot();
         o
     }
@@ -2004,36 +2203,265 @@ mod tests {
     /// A remote world (`o.remote`) has no port box to hover.
     #[test]
     fn the_port_box_explains_itself_on_hover() {
-        let mut port = EditBox::new(158.0, 100.0, 40.0, 20.0);
-        let tip = |port: &EditBox| {
+        let mut o = options(false, false);
+        o.port.x = 158.0;
+        o.port.y = 100.0;
+        o.port.width = 40.0;
+        o.port.height = 20.0;
+        let tip = |o: &WorldOptions| {
             // Observe the component key, independent of the loaded UI language.
-            WorldOptions::port_tooltip(port, (159.0, 101.0), false)
+            o.port_tooltip((159.0, 101.0))
                 .and_then(|t| t.translation_key().map(str::to_owned))
         };
-        assert_eq!(tip(&port).as_deref(), Some("lanServer.port"));
-        // Empty takes the suggestion, a number in range is fine.
-        assert_eq!(tip(&port).as_deref(), Some("lanServer.port"));
+        // Empty takes the suggestion. The checked-port cache stands in for
+        // the bind probe, so no socket is opened here.
+        o.port_check = Some((String::new(), Some(25565)));
+        assert_eq!(tip(&o).as_deref(), Some("lanServer.port"));
         for bad in ["0", "80", "70000", "abc", "-1"] {
-            port.set_value(bad);
+            o.port.set_value(bad);
+            o.port_check = None;
             assert_eq!(
-                tip(&port).as_deref(),
+                tip(&o).as_deref(),
                 Some("lanServer.port.invalid"),
                 "{bad}"
             );
         }
         for good in ["1024", "25565", "65535"] {
-            port.set_value(good);
-            assert_eq!(tip(&port).as_deref(), Some("lanServer.port"), "{good}");
+            o.port.set_value(good);
+            o.port_check = Some((good.to_owned(), good.parse().ok()));
+            assert_eq!(tip(&o).as_deref(), Some("lanServer.port"), "{good}");
         }
-        assert!(WorldOptions::port_tooltip(&port, (157.0, 101.0), false).is_none());
-        assert!(WorldOptions::port_tooltip(&port, (159.0, 121.0), false).is_none());
-        assert!(WorldOptions::port_tooltip(&port, (159.0, 101.0), true).is_none());
+        // A number in range that another process holds: unavailable.
+        o.port.set_value("30000");
+        o.port_check = Some(("30000".to_owned(), None));
+        assert_eq!(tip(&o).as_deref(), Some("lanServer.port.unavailable"));
+        assert!(o.port_tooltip((157.0, 101.0)).is_none());
+        assert!(o.port_tooltip((159.0, 121.0)).is_none());
+        o.remote = true;
+        assert!(o.port_tooltip((159.0, 101.0)).is_none());
+    }
+
+    /// `tryParsePort`: empty takes a fresh available port, a free number
+    /// in range takes itself, a held number and anything out of range
+    /// take nothing; the port the screen opened sharing stays valid.
+    #[test]
+    fn a_taken_port_takes_nothing_and_an_empty_box_takes_a_fresh_one() {
+        let free = |_: u16| true;
+        let taken = |_: u16| false;
+        assert_eq!(valid_port("", 0, taken, || 30000), Some(30000));
+        // Vanilla `tryParsePort` tests `isBlank`, so spaces alone are empty too.
+        assert_eq!(valid_port(" ", 0, taken, || 30000), Some(30000));
+        assert_eq!(valid_port("30000", 0, free, || 30001), Some(30000));
+        assert_eq!(valid_port("30000", 0, taken, || 30001), None);
+        assert_eq!(valid_port("30000", 30000, taken, || 30001), Some(30000));
+        for bad in ["1023", "70000", "abc", "-1"] {
+            assert_eq!(valid_port(bad, 0, free, || 30001), None, "{bad}");
+        }
+        assert_eq!(port_error("30000", taken), Some("lanServer.port.unavailable"));
+        assert_eq!(port_error("30000", free), None);
+        assert_eq!(port_error("80", free), Some("lanServer.port.invalid"));
+        assert_eq!(port_error("", taken), None);
+        assert_eq!(port_error(" ", taken), None);
+    }
+
+    /// Every switch carries vanilla's tooltip, and a greyed-out one the reason
+    /// (`WorldOptionsScreen.updateButton`, `createAllowCommandsButton`,
+    /// `updateGuestCommandAccessButton`, `updateForceGameModeButton`,
+    /// `DifficultyButtons.updateDifficultyButtonsState`).
+    #[test]
+    fn each_button_explains_itself_and_why_it_is_greyed_out() {
+        let ow = "options.worldOptions.";
+        let tip = |o: &WorldOptions, b| o.tooltip(b).map(|k| k.strip_prefix(ow).unwrap_or(k));
+        // Commands on, LAN off.
+        let mut o = options(true, false);
+        assert_eq!(tip(&o, Button::DefaultMode), Some("game_mode.tooltip"));
+        assert_eq!(
+            tip(&o, Button::PersonalMode),
+            Some("personal_game_mode.tooltip")
+        );
+        assert_eq!(tip(&o, Button::Cheats), Some("allow_commands.tooltip"));
+        assert_eq!(tip(&o, Button::Difficulty), None);
+        assert_eq!(tip(&o, Button::GameRules), None);
+        assert_eq!(
+            tip(&o, Button::Lan),
+            Some("menu.multiplayerOptions.network.off.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::CommandAccess),
+            Some("guest.command_access.disabled.scope.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::Force),
+            Some("guest.force_game_mode.off.scope.tooltip")
+        );
+        for b in [
+            Button::Lock,
+            Button::Restrictions,
+            Button::Apply,
+            Button::Cancel,
+        ] {
+            assert_eq!(tip(&o, b), None, "{b:?}");
+        }
+        // LAN on: the switches say what they do, Force its value.
+        o.lan = true;
+        assert_eq!(
+            tip(&o, Button::Lan),
+            Some("menu.multiplayerOptions.network.lan.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::CommandAccess),
+            Some("guest.command_access.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::Force),
+            Some("guest.force_game_mode.on.tooltip")
+        );
+        o.force = false;
+        assert_eq!(
+            tip(&o, Button::Force),
+            Some("guest.force_game_mode.off.tooltip")
+        );
+        o.guest_commands = true;
+        assert_eq!(
+            tip(&o, Button::Force),
+            Some("guest.force_game_mode.off.commands.tooltip")
+        );
+        // The Allow Commands switch turned off: the game modes and guests'
+        // commands lose them; Game Rules keeps the opening state.
+        o.cheats = false;
+        assert_eq!(
+            tip(&o, Button::DefaultMode),
+            Some("game_mode.disabled.operator.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::CommandAccess),
+            Some("guest.command_access.disabled.commands.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::Force),
+            Some("guest.force_game_mode.off.tooltip")
+        );
+        assert_eq!(tip(&o, Button::GameRules), None);
+        let o = options(false, false);
+        assert_eq!(
+            tip(&o, Button::GameRules),
+            Some("editGamerule.inGame.disabled.tooltip")
+        );
+        // A locked level, then hardcore (the level's lock is named first).
+        let mut o = options(true, false);
+        o.difficulty_locked = true;
+        assert_eq!(
+            tip(&o, Button::Difficulty),
+            Some("difficulty.disabled.locked.tooltip")
+        );
+        let mut o = options(false, true);
+        o.lan = true;
+        assert_eq!(
+            tip(&o, Button::DefaultMode),
+            Some("game_mode.disabled.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::Cheats),
+            Some("allow_commands.disabled.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::Difficulty),
+            Some("difficulty.disabled.hardcore.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::GameRules),
+            Some("editGamerule.inGame.disabled.hardcore.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::Force),
+            Some("guest.force_game_mode.off.hardcore.tooltip")
+        );
+        // A hardcore owner with commands keeps Allow Commands.
+        assert_eq!(
+            tip(&options(true, true), Button::Cheats),
+            Some("allow_commands.tooltip")
+        );
+        // A guest without operator rights: difficulty and rules say why.
+        let mut o = options(false, false);
+        o.remote = true;
+        assert_eq!(
+            tip(&o, Button::Difficulty),
+            Some("difficulty.disabled.operator.tooltip")
+        );
+        assert_eq!(
+            tip(&o, Button::GameRules),
+            Some("editGamerule.inGame.disabled.tooltip")
+        );
+        o.gamemaster = true;
+        assert_eq!(tip(&o, Button::Difficulty), None);
+        assert_eq!(tip(&o, Button::GameRules), None);
+        o.hardcore = true;
+        assert_eq!(
+            tip(&o, Button::Difficulty),
+            Some("difficulty.disabled.hardcore.tooltip")
+        );
+        assert_eq!(tip(&o, Button::GameRules), None);
+    }
+
+    /// The tooltip follows the pointer onto greyed-out buttons, but only
+    /// between the separators; with the keyboard it follows the focus.
+    #[test]
+    fn a_hovered_or_keyboard_focused_widget_shows_its_tooltip() {
+        let size = (427.0, 240.0);
+        let key = |t: Option<(Text, [f32; 4], bool)>| {
+            t.and_then(|(t, rect, focused)| Some((t.translation_key()?.to_owned(), rect, focused)))
+        };
+        let o = options(false, true);
+        // Difficulty at (217, 110), greyed out in hardcore.
+        assert_eq!(
+            key(o.widget_tooltip((220.0, 115.0), size, false)),
+            Some((
+                "options.worldOptions.difficulty.disabled.hardcore.tooltip".to_owned(),
+                [217.0, 110.0, 130.0, 20.0],
+                false
+            ))
+        );
+        // The lock beside it has none, and neither has the gap between rows.
+        assert!(o.widget_tooltip((350.0, 115.0), size, false).is_none());
+        assert!(o.widget_tooltip((220.0, 132.0), size, false).is_none());
+        // Scrolled under the header, Default Game Mode shows nothing.
+        let mut o = options(true, false);
+        o.scroll = 44.0;
+        assert!(o.widget_tooltip((100.0, 25.0), size, false).is_none());
+        // The keyboard's focus, with the pointer elsewhere.
+        o.focused_button = Some(Button::Cheats);
+        assert!(o.widget_tooltip((0.0, 0.0), size, false).is_none());
+        assert_eq!(
+            key(o.widget_tooltip((0.0, 0.0), size, true)),
+            Some((
+                "options.worldOptions.allow_commands.tooltip".to_owned(),
+                [59.0, 66.0, 150.0, 20.0],
+                true
+            ))
+        );
+    }
+
+    /// `updateForceGameModeButton` sets the switch off while guests have
+    /// commands, on with LAN off or in hardcore.
+    #[test]
+    fn force_game_mode_reads_off_while_guests_have_commands() {
+        let mut o = options(true, false);
+        assert!(o.shown_force());
+        o.lan = true;
+        assert!(o.shown_force());
+        o.guest_commands = true;
+        assert!(!o.shown_force());
+        o.cheats = false;
+        assert!(o.shown_force());
     }
 
     /// `WorldOptionsScreen.updatePortControlsState`: with LAN off the port box
     /// is read-only but keeps the focus, so its value can be selected and
-    /// copied; the caret moves, Backspace is consumed without a change, and
-    /// with LAN on it edits again.
+    /// copied; the caret moves, Backspace is consumed without a change.
+    /// Toggling LAN resets the box to vanilla's `desired` — empty unless the
+    /// screen opened sharing and LAN is now wanted, when it is the open-time
+    /// port — discarding any edit, valid or not, and toggling LAN off
+    /// unfocuses the box.
     #[test]
     fn the_port_box_is_read_only_but_focusable_with_lan_off() {
         use winit::keyboard::KeyCode;
@@ -2043,16 +2471,69 @@ mod tests {
         o.update_port_controls();
         assert!(!o.port.editable);
         assert!(o.port.focused);
-        o.port.set_value("25565");
+        o.port.set_value("80");
         assert!(o.port.key(KeyCode::Backspace, false, false));
-        assert_eq!(o.port.value, "25565");
+        assert_eq!(o.port.value, "80");
         assert!(o.port.key(KeyCode::ArrowLeft, false, false));
-        assert_eq!(o.port.cursor, 4);
-        // LAN on: the box takes the edit.
+        assert_eq!(o.port.cursor, 1);
+        // Opened not sharing, LAN on: the box is empty again (the fresh
+        // port is only the hint), and the box takes the edit.
         o.lan = true;
         o.update_port_controls();
         assert!(o.port.editable);
+        assert_eq!(o.port.value, "");
+        o.port.set_value("30000");
+        o.port.focused = true;
+        // LAN off: the box clears and loses the focus.
+        o.lan = false;
+        o.update_port_controls();
+        assert!(!o.port.editable);
+        assert!(!o.port.focused);
+        assert_eq!(o.port.value, "");
+        // Opened sharing: a valid edit is discarded too, and the open-time
+        // port comes back when LAN is toggled back on.
+        let mut o = options(false, false);
+        o.initial.lan = true;
+        o.initial.port = 25565;
+        o.lan = true;
+        o.port.editable = true;
+        o.port.set_value("30000");
+        o.port.focused = true;
+        o.lan = false;
+        o.update_port_controls();
+        assert_eq!(o.port.value, "");
+        assert!(!o.port.focused);
+        o.lan = true;
+        o.update_port_controls();
+        assert!(o.port.editable);
+        assert_eq!(o.port.value, "25565");
         assert!(o.port.key(KeyCode::Backspace, false, false));
-        assert_eq!(o.port.value, "2555");
+        assert_eq!(o.port.value, "2556");
+    }
+
+    /// `WorldOptionsScreen.sendPublishMessage`: a client system message
+    /// (`ChatComponent.addClientSystemMessage`, `SYSTEM_CLIENT`) the Chat
+    /// option never hides, so the started/failed/stopped lines show at
+    /// every Chat visibility.
+    #[test]
+    #[ignore = "daily"]
+    fn publish_messages_show_at_every_chat_visibility() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::chat::{ChatAbilities, ChatVisibility};
+        with_game(|game| {
+            for visibility in [0u8, 1, 2] {
+                game.ui.chat.set_abilities(
+                    &game.gui.atlas.font,
+                    ChatAbilities::new(ChatVisibility::from_option(visibility)),
+                );
+                let before = game.ui.chat.received;
+                game.send_publish_message(Text::translate("commands.publish.failed", &[]));
+                assert_eq!(
+                    game.ui.chat.received,
+                    before + 1,
+                    "a publish line shows at chat visibility {visibility}"
+                );
+            }
+        });
     }
 }

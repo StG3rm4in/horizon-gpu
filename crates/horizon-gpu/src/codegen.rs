@@ -1,9 +1,9 @@
-//! Translation of Horizon's compiled graph (DensityCompiler) to CUDA: straight-line code, one
-//! variable per node, in topological order, for each grid (2D pass of the Y-free values, corner
-//! grids of the interpolations, block grid). Every float operation goes through `_rn` intrinsics
+//! Translation of Horizon's compiled graph (DensityCompiler, Minecraft 26.4) to CUDA: straight-line
+//! code, one variable per node, in topological order, for each grid (2D pass of the Y-free values,
+//! corner grids of the upscales, block grid). Every float operation goes through `_rn` intrinsics
 //! (no fused multiply-add) to reproduce the CPU bit for bit.
 use horizon_core::density::graph::{
-    DensityCompiler, FunctionId, GraphBinary, GraphNode, GraphUnary,
+    DensityCompiler, FunctionId, GraphBinary, GraphNode, GraphUnary, UpscaleAxis, UpscaleMode,
 };
 use horizon_core::density::{
     CubicSpline, MultipointSpline, ShiftNoiseKind, TilingMode, WorldField,
@@ -17,15 +17,15 @@ use std::fmt::Write as _;
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 const BASE: &str = include_str!("base.cu");
 
-/// Copy of one chunk of a region's block grid to a contiguous buffer, in `fill_noise` order: column
-/// (x + z * 16), then increasing Y.
+/// Copy of one chunk of a region's block grid to a contiguous buffer, in `fill_noise` order, the one
+/// of a 26.4 `DensityVolume`: column (z + x * 16), then increasing Y.
 const EXCERPT: &str = r#"
 extern "C" __global__ void kchunk(const float *MEM, float *OUT, int cx, int cz) {
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= 256L * CGY) return;
   int lc = (int)(i / CGY), iy = (int)(i % CGY);
-  int ix = cx * 16 + (lc & 15), iz = cz * 16 + (lc >> 4);
-  OUT[i] = MEM[OUTPUT_0 + ((long)iz * CGX + ix) * CGY + iy];
+  int ix = cx * 16 + (lc >> 4), iz = cz * 16 + (lc & 15);
+  OUT[i] = MEM[OUTPUT_0 + ((long)ix * CGZ + iz) * CGY + iy];
 }
 "#;
 
@@ -41,7 +41,10 @@ __device__ __forceinline__ float jmax(float a, float b) {
     if (a == 0.0f && b == 0.0f) return __int_as_float(__float_as_int(a) & __float_as_int(b));
     return a >= b ? a : b;
 }
+// UnaryOp::Clamp over a volume (unary_bulk_simd), then at one point (min(max(v, lo), hi)): they
+// differ for v = -0 with a lower bound of +0, which only the second one returns
 __device__ __forceinline__ float clampj(float v, float lo, float hi) { return v < lo ? lo : jmin(v, hi); }
+__device__ __forceinline__ float clamp1(float v, float lo, float hi) { return jmin(jmax(v, lo), hi); }
 // Java (int)Math.floor(double): saturating, NaN gives 0
 __device__ __forceinline__ int floor_sat(double v) {
     if (isnan(v)) return 0;
@@ -56,8 +59,23 @@ __device__ __forceinline__ float squeeze(float v) {
 }
 __device__ __forceinline__ float leaky(float v, float f) { return v > 0.0f ? v : __fmul_rn(v, f); }
 __device__ __forceinline__ float signj(float v) { return (v == 0.0f || isnan(v)) ? v : (v > 0.0f ? 1.0f : -1.0f); }
+// The lerp node and the blended noise
 __device__ __forceinline__ float lerpi(float a, float f, float s) { return __fadd_rn(f, __fmul_rn(a, __fsub_rn(s, f))); }
+// The linear axis of an upscale: its two coefficients, then along the last axis a step per block
+__device__ __forceinline__ float lerpu(float a, float f, float s) { return __fadd_rn(__fmul_rn(__fsub_rn(1.0f, a), f), __fmul_rn(a, s)); }
+__device__ __forceinline__ float affine(float f, float s, float inv, float t) { return __fadd_rn(f, __fmul_rn(__fmul_rn(__fsub_rn(s, f), inv), t)); }
 __device__ __forceinline__ int fdiv(int a, int b) { int q = a / b; return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q; }
+// GradientSampler: the distance from the first end, clamped to the edges or repeated (in Java's
+// wrapping arithmetic; MIN / -1 does not occur, C has no value for it)
+__device__ __forceinline__ int gradient_clamped(int c, int from, int lo, int hi) { return (int)((unsigned)min(max(c, lo), hi) - (unsigned)from); }
+__device__ __forceinline__ int gradient_repeated(int c, int from, int period, bool mirrored) {
+    int d = (int)((unsigned)c - (unsigned)from);
+    int cycle, rest;
+    if (period == -1) { cycle = (int)(0u - (unsigned)d); rest = 0; }
+    else { cycle = d / period; rest = d % period; }
+    if (rest != 0 && (d ^ period) < 0) { cycle -= 1; rest += period; }
+    return (mirrored && (cycle & 1) != 0) ? (int)((unsigned)period - (unsigned)rest) : rest;
+}
 
 // EndIslandSampler::density: (height(x / 8, z / 8) - 8) / 128, the outer End islands of a simplex
 // noise; divisions and remainders truncate toward zero, as in Java.
@@ -99,21 +117,229 @@ __device__ __forceinline__ float dist_chebyshev(float x, float y, float z) {
 fn f32lit(v: f32) -> String {
     format!("__int_as_float((int)0x{:08x}u)", v.to_bits())
 }
+/// An int literal; the smallest one has no decimal form in C.
+fn i32lit(v: i32) -> String {
+    if v == i32::MIN {
+        "(-2147483647 - 1)".into()
+    } else {
+        format!("({v})")
+    }
+}
 fn f64lit(v: f64) -> String {
     format!("__longlong_as_double((long long)0x{:016x}ull)", v.to_bits())
 }
 
+/// A grid of a program. Its values are at `(z + x * sizes[2]) * sizes[1] + y`, the flat order of a
+/// `DensityVolume`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Grid {
     pub sizes: [i32; 3],
     pub step: [i32; 3],
+    /// The grid whose kernels read this one, corners of an upscale (0 for the block grid itself).
+    pub parent: usize,
+    /// Corners before the cell of the parent's origin, per axis (the cubic modes read one).
+    pub before: [i32; 3],
+    /// Axes the values do not depend on: one sample, at coordinate 0 (`slice_uniform_axes`).
+    pub fixed: [bool; 3],
+    /// What every origin of this grid is a multiple of (0: the origin is always 0).
+    pub align: [i32; 3],
 }
 impl Grid {
+    /// A block grid, whose origins are multiples of `align`.
+    pub fn block(sizes: [i32; 3], align: [i32; 3]) -> Self {
+        Self {
+            sizes,
+            step: [1; 3],
+            parent: 0,
+            before: [0; 3],
+            fixed: [false; 3],
+            align,
+        }
+    }
     pub fn n(&self) -> usize {
         self.sizes.iter().map(|&t| t as usize).product()
     }
     pub fn columns(&self) -> usize {
         (self.sizes[0] * self.sizes[2]) as usize
+    }
+}
+
+/// The origin of each grid when the block grid starts at `min`: a grid of corners starts at the
+/// cell of its parent's origin, or `before` cells earlier.
+pub(crate) fn origins(grids: &[Grid], min: [i32; 3]) -> Vec<[i32; 3]> {
+    let mut origins = Vec::with_capacity(grids.len());
+    for (k, grid) in grids.iter().enumerate() {
+        let origin = if k == 0 {
+            min
+        } else {
+            let parent: [i32; 3] = origins[grid.parent];
+            std::array::from_fn(|i| {
+                if grid.fixed[i] {
+                    0
+                } else {
+                    (parent[i].div_euclid(grid.step[i]) - grid.before[i]) * grid.step[i]
+                }
+            })
+        };
+        origins.push(origin);
+    }
+    origins
+}
+
+fn gcd(a: i32, b: i32) -> i32 {
+    if b == 0 { a.abs() } else { gcd(b, a % b) }
+}
+
+/// Samples a mode reads along its axis, and how many of them come before the block's cell
+/// (`UpscaleMode::sample_count` and `samples_before`).
+pub(crate) fn samples(mode: UpscaleMode) -> (i32, i32) {
+    match mode {
+        UpscaleMode::NearestNeighbor => (1, 0),
+        UpscaleMode::InterpolateLinear | UpscaleMode::InterpolateCosine => (2, 0),
+        UpscaleMode::InterpolateCubic | UpscaleMode::BSplineCubic => (4, 1),
+    }
+}
+
+/// The weights of the samples at `alpha` of a cell (`UpscaleMode::coefficients`).
+pub(crate) fn coefficients(mode: UpscaleMode, alpha: f32) -> [f32; 4] {
+    match mode {
+        UpscaleMode::NearestNeighbor => [1.0, 0.0, 0.0, 0.0],
+        UpscaleMode::InterpolateLinear => [1.0 - alpha, alpha, 0.0, 0.0],
+        UpscaleMode::InterpolateCosine => {
+            let angle = f64::from(std::f64::consts::PI as f32 * alpha);
+            let index = (angle * 10_430.378_350_470_453 + 16_384.0 + 0.5) as i64 & 65_535;
+            let sines = horizon_core::geometry::trig::sine_table();
+            let alpha = -(sines[index as usize] - 1.0) / 2.0;
+            [1.0 - alpha, alpha, 0.0, 0.0]
+        }
+        UpscaleMode::InterpolateCubic => {
+            let square = alpha * alpha;
+            let cube = square * alpha;
+            [
+                -0.5 * cube + square - 0.5 * alpha,
+                1.5 * cube - 2.5 * square + 1.0,
+                -1.5 * cube + 2.0 * square + 0.5 * alpha,
+                0.5 * cube - 0.5 * square,
+            ]
+        }
+        UpscaleMode::BSplineCubic => {
+            let square = alpha * alpha;
+            let cube = square * alpha;
+            let inverse = 1.0 - alpha;
+            let inverse_cube = inverse * inverse * inverse;
+            [
+                inverse_cube / 6.0,
+                (3.0 * cube - 6.0 * square + 4.0) / 6.0,
+                (-3.0 * cube + 3.0 * square + 3.0 * alpha + 1.0) / 6.0,
+                cube / 6.0,
+            ]
+        }
+    }
+}
+
+/// Largest cell of an upscale: its coefficients are a table of the module.
+const UPSCALE_CELL: i32 = 1024;
+
+/// How the values of an upscale node on a grid come from its input: `UpscaleFunction` with
+/// `InterpolatedSampler` (every axis linear) and `UpscaleSampler` (the other modes), for a volume
+/// that covers the whole grid.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Upscaling {
+    /// Every sample falls on a corner the modes pass through: the node is its input.
+    pub direct: bool,
+    /// Every axis is linear.
+    pub linear: bool,
+    /// Linear axes whose samples all fall on corners: one corner is read, without a weight.
+    pub plan: [bool; 3],
+    /// The grid of corners.
+    pub corners: Grid,
+}
+impl Upscaling {
+    /// `domain`: the axes the input depends on (`domain_axes`: X 1, Y 2, Z 4); `on` and `parent`:
+    /// the grid the node is evaluated on, and its number.
+    #[allow(clippy::needless_range_loop)] // the axes index several arrays at once
+    pub fn new(
+        axes: [UpscaleAxis; 3],
+        domain: u8,
+        on: Grid,
+        parent: usize,
+    ) -> Result<Self, String> {
+        let cell = axes.map(|axis| axis.cell_size);
+        if cell.iter().any(|c| !(1..=UPSCALE_CELL).contains(c)) {
+            return Err(format!("upscale cells of {cell:?}"));
+        }
+        let fixed: [bool; 3] = std::array::from_fn(|i| domain & (1 << i) == 0);
+        // A single sample counts as a step of a whole cell
+        let step: [i32; 3] = std::array::from_fn(|i| {
+            if fixed[i] || on.sizes[i] == 1 {
+                cell[i]
+            } else {
+                on.step[i]
+            }
+        });
+        let aligned: [bool; 3] = std::array::from_fn(|i| {
+            fixed[i] || (step[i] % cell[i] == 0 && on.align[i] % cell[i] == 0)
+        });
+        let direct = (0..3).all(|i| aligned[i] && axes[i].mode != UpscaleMode::BSplineCubic);
+        let linear = axes
+            .iter()
+            .all(|axis| axis.mode == UpscaleMode::InterpolateLinear);
+        // A step that does not divide its cell: the volume is sampled block by block, where an axis
+        // has its samples on corners only if its cells are one block or it has a single sample
+        let dense = (0..3).any(|i| !aligned[i] && cell[i] % step[i] != 0);
+        // Whether Y's samples fall on corners decides how Z is interpolated, and the CPU decides it
+        // for each chunk's own volume, by its origin and its number of samples. Where a chunk may
+        // decide otherwise than the whole grid (it could have a single layer, or a single column
+        // of samples 16 blocks apart), the graph stays on the CPU.
+        if linear && !fixed[1] && cell[1] != 1 {
+            let lone_layer = on.sizes[1] == 1 || (on.sizes[1] == 2 && on.step[1] != 1);
+            let lone_column = [0usize, 2]
+                .into_iter()
+                .any(|i| !aligned[i] && cell[i] % step[i] != 0 && step[i] >= 16);
+            let settled = if lone_layer {
+                aligned[1] && (!dense || on.sizes[1] == 1)
+            } else {
+                !aligned[1] || !lone_column
+            };
+            if !settled {
+                return Err("an upscale over single samples of another".into());
+            }
+        }
+        let plan: [bool; 3] = std::array::from_fn(|i| {
+            linear && aligned[i] && (!dense || fixed[i] || cell[i] == 1 || on.sizes[i] == 1)
+        });
+        let mut sizes = [1; 3];
+        let mut before = [0; 3];
+        for i in 0..3 {
+            if fixed[i] {
+                continue;
+            }
+            // The cells the grid can touch, wherever its origin falls in the first one
+            let reach = i64::from(cell[i] - gcd(on.align[i], cell[i]))
+                + i64::from(on.sizes[i] - 1) * i64::from(on.step[i]);
+            let cells = reach / i64::from(cell[i]) + 1;
+            let (count, first) = samples(axes[i].mode);
+            before[i] = first;
+            sizes[i] = i32::try_from(if plan[i] {
+                cells
+            } else {
+                cells + i64::from(count) - 1
+            })
+            .map_err(|_| "upscale volume too large")?;
+        }
+        Ok(Self {
+            direct,
+            linear,
+            plan,
+            corners: Grid {
+                sizes,
+                step: cell,
+                parent,
+                before,
+                fixed,
+                align: cell,
+            },
+        })
     }
 }
 
@@ -137,7 +363,10 @@ struct Gen<'a> {
     nb_splines: usize,
     grids: Vec<Grid>,
     roots: Vec<FunctionId>,
-    interps: HashMap<FunctionId, (usize, [i32; 3])>,
+    /// Upscale nodes: the grid of corners of (node, grid that reads it).
+    upscales: HashMap<(FunctionId, usize), (usize, Upscaling)>,
+    /// Coefficient tables `UPk` already written, per mode and cell size.
+    weights: Vec<(UpscaleMode, i32)>,
     edges: Vec<Vec<FunctionId>>,
     external: Vec<(FunctionId, usize)>,
     nv: usize,
@@ -182,7 +411,8 @@ impl<'a> Gen<'a> {
             nb_splines: 0,
             grids: vec![main_grid],
             roots: root.into_iter().collect(),
-            interps: HashMap::new(),
+            upscales: HashMap::new(),
+            weights: Vec::new(),
             edges: vec![Vec::new()],
             external: Vec::new(),
             nv: 0,
@@ -328,7 +558,8 @@ impl<'a> Gen<'a> {
     }
     /// Whether the subgraph of `id` evaluates the same in point mode as in a volume: only
     /// constants, references, caches, unary operations (binary ones with a constant operand,
-    /// minimum and maximum excepted), clamps, gradients, distances and slices.
+    /// minimum and maximum excepted), clamps whose bounds are not zeros, gradients, distances and
+    /// slices.
     fn pointwise(&self, id: FunctionId) -> R<bool> {
         let mut todo = vec![id];
         while let Some(id) = todo.pop() {
@@ -339,8 +570,11 @@ impl<'a> Gen<'a> {
                 GraphNode::Reference { input, .. }
                 | GraphNode::Cache(input)
                 | GraphNode::Slice { input, .. }
-                | GraphNode::Unary { input, .. }
-                | GraphNode::Clamp { input, .. } => todo.push(*input),
+                | GraphNode::Unary { input, .. } => todo.push(*input),
+                // The two forms of a minimum, a maximum or a clamp differ on the sign of a zero
+                GraphNode::Clamp { input, min, max } if *min != 0.0 && *max != 0.0 => {
+                    todo.push(*input)
+                }
                 // A constant operand makes it a unary operation in both modes (compile_binary)
                 GraphNode::Binary { kind, left, right }
                     if !matches!(kind, GraphBinary::Minimum | GraphBinary::Maximum)
@@ -609,6 +843,9 @@ impl<'a> Gen<'a> {
         }
         let pts = m.points();
         let n = pts.len();
+        if n == 0 || (n == 1 && pts[0].location.is_nan()) {
+            return Err("spline without an interval".into());
+        }
         let mut values = Vec::new();
         for p in pts {
             values.push(match &p.value {
@@ -626,11 +863,13 @@ impl<'a> Gen<'a> {
         let name = format!("spline{}", self.nb_splines);
         self.nb_splines += 1;
         let mut s = format!(
-            "__device__ __noinline__ float {name}(const float *C) {{\n  float input = C[{ci}];\n  const float LOC[{n}] = {{{locs}}};\n  int first = 0, remaining = {n};\n  while (remaining != 0) {{ int half = remaining / 2; int middle = first + half; if (input < LOC[middle]) remaining = half; else {{ first = middle + 1; remaining -= half + 1; }} }}\n"
+            "__device__ __noinline__ float {name}(const float *C) {{\n  float input = C[{ci}];\n  const float LOC[{n}] = {{{locs}}};\n  if (isnan(input)) return qnan();\n"
         );
+        // find_interval: a value on the first or the last location takes the end's own line; else
+        // the first location above it, in the order of the points, whether they are sorted or not
         for (e, cond) in [
-            (0usize, "first == 0".to_string()),
-            (n - 1, format!("first == {n}")),
+            (0usize, "input <= LOC[0]".to_string()),
+            (n - 1, format!("input >= LOC[{}]", n - 1)),
         ] {
             let p = &pts[e];
             let body = if p.derivative == 0.0 {
@@ -645,18 +884,42 @@ impl<'a> Gen<'a> {
             };
             writeln!(s, "  if ({cond}) {{ {body} }}")?;
         }
-        writeln!(s, "  switch (first) {{")?;
+        writeln!(
+            s,
+            "  int first = 1;\n  while (first < {} && !(input < LOC[first])) ++first;\n  switch (first) {{",
+            n - 1
+        )?;
         for i in 1..n {
             let (l, r) = (&pts[i - 1], &pts[i]);
+            // hermite_scalar. What only reads constants is computed here: the driver may round a
+            // sum of two constants wrongly (`folds`)
+            let width = r.location - l.location;
+            let (left, right) = (l.derivative * width, -r.derivative * width);
+            let ends = match (&l.value, &r.value) {
+                (CubicSpline::Constant(lv), CubicSpline::Constant(rv)) => {
+                    let delta = rv - lv;
+                    let (lc, rc) = (left - delta, right + delta);
+                    format!(
+                        "float lv = {}, delta = {}, lc = {}, bend = {};",
+                        f32lit(*lv),
+                        f32lit(delta),
+                        f32lit(lc),
+                        f32lit(rc - lc)
+                    )
+                }
+                _ => format!(
+                    "float lv = {}, rv = {};\n    float delta = __fsub_rn(rv, lv);\n    float lc = __fsub_rn({}, delta);\n    float bend = __fsub_rn(__fadd_rn({}, delta), lc);",
+                    values[i - 1],
+                    values[i],
+                    f32lit(left),
+                    f32lit(right)
+                ),
+            };
             writeln!(
                 s,
-                "  case {i}: {{\n    float width = __fsub_rn({rl}, {ll});\n    float alpha = __fdiv_rn(__fsub_rn(input, {ll}), width);\n    float lv = {lv}; float rv = {rv};\n    float lc = __fsub_rn(__fmul_rn({ld}, width), __fsub_rn(rv, lv));\n    float rc = __fadd_rn(__fmul_rn({nrd}, width), __fsub_rn(rv, lv));\n    float linear = __fadd_rn(lv, __fmul_rn(alpha, __fsub_rn(rv, lv)));\n    float corr = __fadd_rn(lc, __fmul_rn(alpha, __fsub_rn(rc, lc)));\n    return __fadd_rn(linear, __fmul_rn(__fmul_rn(alpha, __fsub_rn(1.0f, alpha)), corr));\n  }}",
-                rl = f32lit(r.location),
-                ll = f32lit(l.location),
-                lv = values[i - 1],
-                rv = values[i],
-                ld = f32lit(l.derivative),
-                nrd = f32lit(-r.derivative)
+                "  case {i}: {{\n    float alpha = __fdiv_rn(__fsub_rn(input, {}), {});\n    {ends}\n    float linear = __fadd_rn(lv, __fmul_rn(alpha, delta));\n    float corr = __fadd_rn(lc, __fmul_rn(alpha, bend));\n    return __fadd_rn(linear, __fmul_rn(__fmul_rn(alpha, __fsub_rn(1.0f, alpha)), corr));\n  }}",
+                f32lit(l.location),
+                f32lit(width)
             )?;
         }
         writeln!(s, "  }}\n  return qnan();\n}}")?;
@@ -716,6 +979,7 @@ impl<'a> Gen<'a> {
             GraphNode::Gradient { .. } => "Gradient",
             GraphNode::Spline(_) => "Spline",
             GraphNode::Interpolated { .. } => "Interpolated",
+            GraphNode::Upscale { .. } => "Upscale",
             GraphNode::WorldField(_) => "WorldField",
             GraphNode::BlendDensity(_) => "BlendDensity",
             GraphNode::BlendedNoise(_) => "BlendedNoise (CPU)",
@@ -845,16 +1109,30 @@ impl<'a> Gen<'a> {
                     GraphUnary::Squeeze => format!("squeeze({v})"),
                     GraphUnary::Sign => format!("signj({v})"),
                     GraphUnary::Sqrt => format!("__double2float_rn(__dsqrt_rn((double)({v})))"),
-                    GraphUnary::Log => return Err("Unary::Log non pris en charge".into()),
+                    GraphUnary::Log => return Err("Unary::Log is not supported".into()),
                 }
             }
             GraphNode::Clamp { input, min, max } => {
-                format!(
-                    "clampj({}, {}, {})",
-                    self.value(ssa, input, g, d3)?,
-                    f32lit(min),
-                    f32lit(max)
-                )
+                if min.is_nan() || max.is_nan() || min.total_cmp(&max).is_gt() {
+                    return Err("clamp bounds".into());
+                }
+                // DensityCompiler: a bound the input's range never crosses is dropped, and a single
+                // bound left is a minimum or a maximum, with its two forms (see `binary`)
+                let range = self.c.graph().range(input)?;
+                let v = self.value(ssa, input, g, d3)?;
+                let (lo, hi) = (f32lit(min), f32lit(max));
+                match (min <= range.min(), max >= range.max()) {
+                    (true, true) => {
+                        ssa.vars.insert(id, v.clone());
+                        return Ok(v);
+                    }
+                    (false, true) if self.point_mode => format!("jmax({v}, {lo})"),
+                    (true, false) if self.point_mode => format!("jmin({v}, {hi})"),
+                    (false, false) if self.point_mode => format!("clamp1({v}, {lo}, {hi})"),
+                    (false, true) => format!("(({lo}) > ({v}) ? ({lo}) : ({v}))"),
+                    (true, false) => format!("(({hi}) < ({v}) ? ({hi}) : ({v}))"),
+                    (false, false) => format!("clampj({v}, {lo}, {hi})"),
+                }
             }
             GraphNode::Binary { kind, left, right } => {
                 self.binary(ssa, kind, left, right, g, d3)?
@@ -911,16 +1189,28 @@ impl<'a> Gen<'a> {
                 low,
                 high,
             } => {
-                if !matches!(tiling, TilingMode::ClampToEdge) {
-                    return Err("Gradient in Repeat mode is not supported".into());
-                }
-                let factor = (high - low) / to.wrapping_sub(from) as f32;
+                // GradientSampler::compile: ends on the same coordinate are one block apart
+                let to = if from == to { from.wrapping_add(1) } else { to };
+                let period = to.wrapping_sub(from);
+                let factor = (high - low) / period as f32;
                 let c = ["x", "y", "z"][axis as usize];
+                let distance = match tiling {
+                    TilingMode::ClampToEdge => format!(
+                        "gradient_clamped({c}, {}, {}, {})",
+                        i32lit(from),
+                        i32lit(from.min(to)),
+                        i32lit(from.max(to))
+                    ),
+                    TilingMode::Repeat | TilingMode::MirroredRepeat => format!(
+                        "gradient_repeated({c}, {}, {}, {})",
+                        i32lit(from),
+                        i32lit(period),
+                        matches!(tiling, TilingMode::MirroredRepeat)
+                    ),
+                };
                 format!(
-                    "__fadd_rn({}, __fmul_rn((float)(min(max({c}, {}), {}) - ({from})), {}))",
+                    "__fadd_rn({}, __fmul_rn((float){distance}, {}))",
                     f32lit(low),
-                    from.min(to),
-                    from.max(to),
                     f32lit(factor)
                 )
             }
@@ -942,9 +1232,14 @@ impl<'a> Gen<'a> {
                     format!("{f}({nv}_c)")
                 }
             },
-            GraphNode::Interpolated { .. } | GraphNode::BlendedNoise(_) if self.point_mode => {
+            GraphNode::Interpolated { .. }
+            | GraphNode::Upscale { .. }
+            | GraphNode::BlendedNoise(_)
+                if self.point_mode =>
+            {
                 return Err(
-                    "interpolation and BlendedNoise are not supported in point mode".into(),
+                    "interpolation, upscale and BlendedNoise are not supported in point mode"
+                        .into(),
                 );
             }
             GraphNode::Slice {
@@ -960,9 +1255,15 @@ impl<'a> Gen<'a> {
             }
             // SliceSampler in a volume: an input that does not depend on the sliced axis has the
             // same value on every plane
-            GraphNode::Slice { axis, input, .. }
-                if self.c.graph().domain_axes(input)? & (1 << axis as u8) == 0 =>
-            {
+            GraphNode::Slice {
+                axis,
+                coordinate,
+                input,
+            } if self.c.graph().domain_axes(input)? & (1 << axis as u8) == 0 => {
+                // Except for an upscale, whose weights would be those of the plane
+                if coordinate != 0 && self.reads_upscale(input) {
+                    return Err("an upscale under a slice that does not cut it".into());
+                }
                 self.value(ssa, input, g, d3)?
             }
             // SliceSampler in a volume over an axis its input reads: the input on the plane, in
@@ -1025,6 +1326,9 @@ impl<'a> Gen<'a> {
                 if height <= 0 {
                     return Err("find_top_surface: cell height is not positive".into());
                 }
+                if !self.y_free(upper)? {
+                    return Err("find_top_surface: an upper bound that reads Y".into());
+                }
                 let u = self.value(ssa, upper, g, d3)?;
                 let fd = self.surface_descent(density, lower, height)?;
                 let r = self.var();
@@ -1032,8 +1336,13 @@ impl<'a> Gen<'a> {
                 r
             }
             GraphNode::Interpolated { input, xz, y } => {
-                self.interpolated(ssa, id, input, [xz, y, xz], g)?
+                let linear = |cell_size| UpscaleAxis {
+                    mode: UpscaleMode::InterpolateLinear,
+                    cell_size,
+                };
+                self.upscale(ssa, id, input, [linear(xz), linear(y), linear(xz)], g, d3)?
             }
+            GraphNode::Upscale { input, axes } => self.upscale(ssa, id, input, axes, g, d3)?,
             GraphNode::EndIslands => {
                 // EndIslandSampler: the outer islands of a simplex noise drawn from the seed
                 let sampler = Box::new(self.c.end_island_sampler()?);
@@ -1164,55 +1473,241 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// InterpolatedSampler (aligned block volume): cell corners on a coarse grid, lerp Z then X at
-    /// each level, then successive increments in Y from the bottom of the cell.
-    fn interpolated(
+    /// Whether the subgraph of `id` holds an upscale (or a sampler nothing is known of).
+    fn reads_upscale(&self, id: FunctionId) -> bool {
+        let (mut todo, mut seen) = (vec![id], HashSet::new());
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match self.c.graph().node(id) {
+                None | Some(GraphNode::Upscale { .. } | GraphNode::Interpolated { .. }) => {
+                    return true;
+                }
+                Some(node) => todo.extend(node.children()),
+            }
+        }
+        false
+    }
+
+    /// The coefficients of a mode for each block of its cell: table `UPk`, in bits (a `__device__`
+    /// initializer must be constant).
+    fn weight_table(&mut self, mode: UpscaleMode, cell: i32) -> R<usize> {
+        if let Some(k) = self.weights.iter().position(|w| *w == (mode, cell)) {
+            return Ok(k);
+        }
+        let k = self.weights.len();
+        let rows = (0..cell)
+            .map(|i| {
+                let row = coefficients(mode, i as f32 / cell as f32);
+                format!(
+                    "{{{}}}",
+                    row.map(|v| format!("0x{:08x}u", v.to_bits())).join(", ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            self.defs,
+            "__device__ const unsigned UP{k}[{cell}][4] = {{{rows}}};"
+        )?;
+        self.weights.push((mode, cell));
+        Ok(k)
+    }
+
+    /// An upscale node: `UpscaleSampler` over a volume, `InterpolatedSampler` when its three axes
+    /// are linear. Its input goes on a grid of its own, one sample per corner; the value combines
+    /// the samples around the block along X, then Z, then Y. `d3`: whether the node reads Y (else
+    /// this is a 2D pass, at y = 0).
+    fn upscale(
         &mut self,
         ssa: &mut Ssa,
         id: FunctionId,
         input: FunctionId,
-        cell: [i32; 3],
+        axes: [UpscaleAxis; 3],
         g: usize,
+        d3: bool,
     ) -> R<String> {
-        if g != 0 {
-            return Err("nested interpolation is not supported".into());
+        let on = self.grids[g];
+        let domain = self.c.graph().domain_axes(input)?;
+        let plan = Upscaling::new(axes, domain, on, g)?;
+        let fixed = plan.corners.fixed;
+        if !d3 && !fixed[1] {
+            return Err("upscale along Y in a pass over the columns".into());
         }
-        let v = self.grids[0];
-        if v.step != [1, 1, 1] || (0..3).any(|i| v.sizes[i] % cell[i] != 0) {
-            return Err("the block grid must be aligned on the cells".into());
+        // The B-spline does not pass through its samples: along an axis its input does not read it
+        // weighs four times the same value, which an upscale underneath may round apart
+        if (0..3).any(|i| fixed[i] && axes[i].mode == UpscaleMode::BSplineCubic)
+            && self.reads_upscale(input)
+        {
+            return Err("a B-spline over an upscale that does not read its axis".into());
         }
-        if !self.interps.contains_key(&id) {
-            // Aligned volume: (size / cell) + 1 corners per axis
-            // (InterpolatedSampler::sample_block_volume)
-            let sizes = std::array::from_fn(|i| v.sizes[i] / cell[i] + 1);
-            self.grids.push(Grid { sizes, step: cell });
-            self.edges.push(Vec::new());
-            self.roots.push(input);
-            self.interps.insert(id, (self.grids.len() - 1, cell));
+        if plan.direct {
+            return self.value(ssa, input, g, d3);
         }
-        let (gl, c) = self.interps[&id];
-        let [lsx, lsy, _] = self.grids[gl].sizes;
-        let inv = c.map(|c| 1.0 / c as f32);
+        let (gl, plan) = match self.upscales.get(&(id, g)) {
+            Some(known) => *known,
+            None => {
+                self.grids.push(plan.corners);
+                self.edges.push(Vec::new());
+                self.roots.push(input);
+                self.upscales.insert((id, g), (self.grids.len() - 1, plan));
+                (self.grids.len() - 1, plan)
+            }
+        };
+        let [_, lsy, lsz] = plan.corners.sizes;
+        let cell = plan.corners.step;
         let r = self.var();
+        let mut s = format!("  float {r};\n  {{\n    const float *S = MEM + OUTPUT_{gl};\n");
+        for (i, a) in ["x", "y", "z"].iter().enumerate() {
+            // The cell of the block among those of the grid, then the block in its cell
+            if fixed[i] {
+                writeln!(s, "    const int c{a} = 0, o{a} = 0;")?;
+            } else {
+                writeln!(
+                    s,
+                    "    const int c{a} = fdiv({a}, {c}) - fdiv(M{m}, {c}), o{a} = {a} - fdiv({a}, {c}) * {c};",
+                    c = cell[i],
+                    m = a.to_uppercase()
+                )?;
+            }
+        }
         writeln!(
-            ssa.code,
-            "  float {r};\n  {{\n    int cx = fdiv(x, {cx}) - fdiv(MX, {cx}), cy = fdiv(y, {cy}) - fdiv(MY, {cy}), cz = fdiv(z, {cz}) - fdiv(MZ, {cz});\n    int ox = x - fdiv(x, {cx}) * {cx}, oy = y - fdiv(y, {cy}) * {cy}, oz = z - fdiv(z, {cz}) * {cz};\n    float ax = __fmul_rn((float)ox, {ix}), az = __fmul_rn((float)oz, {iz});\n    const float *S = MEM + OUTPUT_{gl};\n    #define C(a, b, c) S[((long)(c) * {lsx} + (a)) * {lsy} + (b)]\n    float bottom = lerpi(ax, lerpi(az, C(cx, cy, cz), C(cx, cy, cz + 1)), lerpi(az, C(cx + 1, cy, cz), C(cx + 1, cy, cz + 1)));\n    float top = lerpi(ax, lerpi(az, C(cx, cy + 1, cz), C(cx, cy + 1, cz + 1)), lerpi(az, C(cx + 1, cy + 1, cz), C(cx + 1, cy + 1, cz + 1)));\n    #undef C\n    float inc = __fmul_rn(__fsub_rn(top, bottom), {iy});\n    float val = __fadd_rn(bottom, __fmul_rn(inc, 0.0f));\n    for (int k = 0; k < oy; ++k) val = __fadd_rn(val, inc);\n    {r} = val;\n  }}",
-            cx = c[0],
-            cy = c[1],
-            cz = c[2],
-            ix = f32lit(inv[0]),
-            iy = f32lit(inv[1]),
-            iz = f32lit(inv[2]),
+            s,
+            "    #define C(a, b, c) S[((long)(a) * {lsz} + (c)) * {lsy} + (b)]"
         )?;
+        let inverse = cell.map(|c| f32lit(1.0 / c as f32));
+        if plan.linear {
+            // InterpolatedSampler::sample_block_volume. An axis whose samples all fall on corners
+            // reads one of them; Z's weights are a step per block when Y has none.
+            let alpha = |i: usize, o: &str| {
+                if cell[i].count_ones() == 1 {
+                    // The same quotient: a power of two divides exactly
+                    format!("__fmul_rn((float){o}, {})", inverse[i])
+                } else {
+                    format!("__fdiv_rn((float){o}, {})", f32lit(cell[i] as f32))
+                }
+            };
+            writeln!(
+                s,
+                "    const float ax = {}, az = {};",
+                alpha(0, "ox"),
+                alpha(2, "oz")
+            )?;
+            let along_x = |b: &str, c: &str| {
+                if plan.plan[0] {
+                    format!("C(cx, {b}, {c})")
+                } else {
+                    format!("lerpu(ax, C(cx, {b}, {c}), C(cx + 1, {b}, {c}))")
+                }
+            };
+            let level = |b: &str| {
+                let near = along_x(b, "cz");
+                if plan.plan[2] {
+                    return near;
+                }
+                let far = along_x(b, "cz + 1");
+                if plan.plan[1] {
+                    format!("affine({near}, {far}, {}, (float)oz)", inverse[2])
+                } else {
+                    format!("lerpu(az, {near}, {far})")
+                }
+            };
+            if plan.plan[1] {
+                writeln!(s, "    {r} = {};", level("cy"))?;
+            } else {
+                writeln!(
+                    s,
+                    "    const float low = {}, high = {};\n    {r} = affine(low, high, {}, (float)oy);",
+                    level("cy"),
+                    level("cy + 1"),
+                    inverse[1]
+                )?;
+            }
+        } else {
+            // UpscaleSampler::sample_block_volume
+            let [nx, ny, nz] = axes.map(|axis| samples(axis.mode).0);
+            let mut tables = [0; 3];
+            for ((table, axis), cell) in tables.iter_mut().zip(axes).zip(cell) {
+                if axis.mode != UpscaleMode::NearestNeighbor {
+                    *table = self.weight_table(axis.mode, cell)?;
+                }
+            }
+            // multiply_coefficients: the first product, then the others added in order
+            let combine = |i: usize, o: &str, values: &[String]| {
+                if axes[i].mode == UpscaleMode::NearestNeighbor {
+                    return values[0].clone();
+                }
+                let weight = |k: usize| format!("__int_as_float((int)UP{}[{o}][{k}])", tables[i]);
+                let mut sum = format!("__fmul_rn({}, {})", weight(0), values[0]);
+                for (k, value) in values.iter().enumerate().skip(1) {
+                    sum = format!("__fadd_rn({sum}, __fmul_rn({}, {value}))", weight(k));
+                }
+                sum
+            };
+            let at = |i: usize, c: &str, k: i32| {
+                if fixed[i] {
+                    "0".to_string()
+                } else {
+                    format!("{c} + {k}")
+                }
+            };
+            writeln!(s, "    float xs[{}], zs[{ny}];", ny * nz)?;
+            for sz in 0..nz {
+                for sy in 0..ny {
+                    let corners = (0..nx)
+                        .map(|sx| {
+                            format!(
+                                "C({}, {}, {})",
+                                at(0, "cx", sx),
+                                at(1, "cy", sy),
+                                at(2, "cz", sz)
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    writeln!(
+                        s,
+                        "    xs[{}] = {};",
+                        sy + sz * ny,
+                        combine(0, "ox", &corners)
+                    )?;
+                }
+            }
+            if axes[2].mode == UpscaleMode::InterpolateLinear
+                && axes[1].mode == UpscaleMode::NearestNeighbor
+            {
+                writeln!(
+                    s,
+                    "    zs[0] = affine(xs[0], xs[{ny}], {}, (float)oz);",
+                    inverse[2]
+                )?;
+            } else {
+                for sy in 0..ny {
+                    let values = (0..nz)
+                        .map(|sz| format!("xs[{}]", sy + sz * ny))
+                        .collect::<Vec<_>>();
+                    writeln!(s, "    zs[{sy}] = {};", combine(2, "oz", &values))?;
+                }
+            }
+            let value = if axes[1].mode == UpscaleMode::InterpolateLinear {
+                format!("affine(zs[0], zs[{}], {}, (float)oy)", ny - 1, inverse[1])
+            } else {
+                let values = (0..ny).map(|sy| format!("zs[{sy}]")).collect::<Vec<_>>();
+                combine(1, "oy", &values)
+            };
+            writeln!(s, "    {r} = {value};")?;
+        }
+        writeln!(s, "    #undef C\n  }}")?;
+        ssa.code.push_str(&s);
         Ok(r)
     }
 
-    /// The kernels of all the grids (the interpolation grids show up along the way).
+    /// The kernels of all the grids (the grids of corners show up along the way).
     fn kernels(&mut self) -> R<String> {
         let mut src = String::new();
         let mut g = 0;
         let mut body = Vec::new();
-        // The 2D passes in the loop: an interpolation read by a Y-free node (preliminary surface)
+        // The 2D passes in the loop: an upscale read by a Y-free node (preliminary surface)
         // adds its corner grid during the 2D pass.
         while g < self.grids.len() {
             let mut ssa = Ssa::default();
@@ -1237,14 +1732,14 @@ impl<'a> Gen<'a> {
             let [sx, sy, sz] = gr.sizes;
             let [px, py, pz] = gr.step;
             let ns = self.edges[g].len().max(1);
-            // y = MY: an interpolation read in the 2D pass falls on the first layer of corners
+            // y = 0: where DensityCompiler samples what does not read Y (slice_uniform_axes)
             writeln!(
                 src,
-                "extern \"C\" __global__ void k2d_{g}(float *MEM, int MX, int MY, int MZ) {{\n  long k = (long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (k >= (long){sx} * {sz} * {ns}) return;\n  int s = (int)(k / ((long){sx} * {sz}));\n  long ci = k % ((long){sx} * {sz});\n  int x = MX + (int)(ci % {sx}) * {px}, z = MZ + (int)(ci / {sx}) * {pz}, y = MY; long gi = 0;\n  switch (s) {{\n{case}  }}\n}}"
+                "extern \"C\" __global__ void k2d_{g}(float *MEM, int MX, int MY, int MZ) {{\n  long k = (long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (k >= (long){sx} * {sz} * {ns}) return;\n  int s = (int)(k / ((long){sx} * {sz}));\n  long ci = k % ((long){sx} * {sz});\n  int x = MX + (int)(ci / {sz}) * {px}, z = MZ + (int)(ci % {sz}) * {pz}, y = 0; long gi = 0;\n  switch (s) {{\n{case}  }}\n}}"
             )?;
             writeln!(
                 src,
-                "extern \"C\" __global__ void k3d_{g}(float *MEM, int MX, int MY, int MZ) {{\n  long gi = (long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (gi >= (long){sx} * {sy} * {sz}) return;\n  long ci = gi / {sy};\n  int ix = (int)(ci % {sx}), iy = (int)(gi % {sy}), iz = (int)(ci / {sx});\n  int x = MX + ix * {px}, y = MY + iy * {py}, z = MZ + iz * {pz};\n{code}  MEM[OUTPUT_{g} + gi] = {r};\n}}"
+                "extern \"C\" __global__ void k3d_{g}(float *MEM, int MX, int MY, int MZ) {{\n  long gi = (long)blockIdx.x * blockDim.x + threadIdx.x;\n  if (gi >= (long){sx} * {sy} * {sz}) return;\n  long ci = gi / {sy};\n  int ix = (int)(ci / {sz}), iy = (int)(gi % {sy}), iz = (int)(ci % {sz});\n  int x = MX + ix * {px}, y = MY + iy * {py}, z = MZ + iz * {pz};\n{code}  MEM[OUTPUT_{g} + gi] = {r};\n}}"
             )?;
         }
         Ok(src)
@@ -1311,22 +1806,23 @@ pub(crate) fn beard_added_last(c: &DensityCompiler, root: FunctionId) -> bool {
     }
 }
 
-/// Generates the CUDA of `root` for a block grid of `sizes`.
+/// Generates the CUDA of `root` for a block grid of `sizes`, whose origins are multiples of `align`
+/// (0: always 0).
 pub(crate) fn generate(
     c: &DensityCompiler,
     root: FunctionId,
     seed: i64,
     sizes: [i32; 3],
+    align: [i32; 3],
 ) -> R<Program> {
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes,
-            step: [1, 1, 1],
-        },
-        Some(root),
-        seed,
-    );
+    let mut g = Gen::new(c, Grid::block(sizes, align), Some(root), seed);
+    // What does not read an axis is evaluated at coordinate 0 on it, as DensityCompiler does under
+    // a node that reads it. Nothing stands above the root: the CPU samples it at the block's own
+    // coordinate, where the weights of an upscale round otherwise.
+    let domain = c.graph().domain_axes(root)?;
+    if (0..3).any(|i| sizes[i] != 1 && domain & (1 << i) == 0) && g.reads_upscale(root) {
+        return Err("an upscale under a root that does not read every axis".into());
+    }
     let kernels = g.kernels()?;
     if !g.external.is_empty() {
         return Err("unexpected CPU buffer".into());
@@ -1430,15 +1926,7 @@ fn tables_cuda(g: &Gen) -> R<String> {
 /// `kpt_K(const int *P, float *OUT, int n)` for root K, points (x, y, z) one after the other in P.
 pub(crate) fn generate_points(c: &DensityCompiler, roots: &[FunctionId], seed: i64) -> R<String> {
     let first_root = *roots.first().ok_or("no root")?;
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes: [1, 1, 1],
-            step: [1, 1, 1],
-        },
-        Some(first_root),
-        seed,
-    );
+    let mut g = Gen::new(c, Grid::block([1; 3], [0; 3]), Some(first_root), seed);
     let mut kernels = String::new();
     for (k, &r) in roots.iter().enumerate() {
         let f = g.point_function(r)?;
@@ -1465,15 +1953,7 @@ pub(crate) fn generate_aquifer(
     roots: Option<[FunctionId; 6]>,
     seed: i64,
 ) -> R<String> {
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes: [1, 1, 1],
-            step: [1, 1, 1],
-        },
-        None,
-        seed,
-    );
+    let mut g = Gen::new(c, Grid::block([1; 3], [0; 3]), None, seed);
     let mut defs = String::new();
     let names = [
         "AQ_BARRIER",
@@ -1513,15 +1993,7 @@ const BIOMES: &str = include_str!("biomes.cu");
 /// depth, weirdness) per column of quarts (`cl_column`, see `Gen::column_points`), like
 /// `ClimateSampler::sample`, then the kernels of `biomes.cu`.
 pub(crate) fn generate_biomes(c: &DensityCompiler, roots: [FunctionId; 6], seed: i64) -> R<String> {
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes: [1, 1, 1],
-            step: [1, 1, 1],
-        },
-        None,
-        seed,
-    );
+    let mut g = Gen::new(c, Grid::block([1; 3], [0; 3]), None, seed);
     let column = g.column_points("cl_column", &roots)?;
     Ok(format!(
         "{}{BASE}\n{OPS}\n{}\n{column}\n{BIOMES}",
@@ -1535,15 +2007,7 @@ const LOCATE: &str = include_str!("locate.cu");
 /// CUDA of the biome searches (`LocateGpu`): the six climate roots at listed Y quarts of a column
 /// (`cl_layers`, see `Gen::column_layers`), then the kernels of `locate.cu`.
 pub(crate) fn generate_locate(c: &DensityCompiler, roots: [FunctionId; 6], seed: i64) -> R<String> {
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes: [1, 1, 1],
-            step: [1, 1, 1],
-        },
-        None,
-        seed,
-    );
+    let mut g = Gen::new(c, Grid::block([1; 3], [0; 3]), None, seed);
     let column = g.column_layers("cl_layers", &roots)?;
     Ok(format!(
         "{}{BASE}\n{OPS}\n{}\n{column}\n{LOCATE}",
@@ -1555,15 +2019,7 @@ pub(crate) fn generate_locate(c: &DensityCompiler, roots: [FunctionId; 6], seed:
 /// CUDA that evaluates noises (Horizon's `Noise::get3`) at points given in double:
 /// `knz_K(const double *P, float *OUT, int n)` for noise K.
 pub(crate) fn generate_noises(c: &DensityCompiler, noises: &[&dyn Noise]) -> R<String> {
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes: [1, 1, 1],
-            step: [1, 1, 1],
-        },
-        None,
-        0,
-    );
+    let mut g = Gen::new(c, Grid::block([1; 3], [0; 3]), None, 0);
     let mut kernels = String::new();
     for (k, n) in noises.iter().enumerate() {
         let f = g.point(*n)?;
@@ -1603,15 +2059,7 @@ pub(crate) fn generate_surface_s2(
     freeze: &horizon_core::noise::NoiseStack,
     info: &horizon_core::noise::SimplexNoise,
 ) -> R<String> {
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes: [1, 1, 1],
-            step: [1, 1, 1],
-        },
-        None,
-        0,
-    );
+    let mut g = Gen::new(c, Grid::block([1; 3], [0; 3]), None, 0);
     let mut defs = String::new();
     writeln!(defs, "#define T_HEIGHT {}", g.table_of(height.table()))?;
     writeln!(defs, "#define T_INFO {}", g.table_of(info.table()))?;
@@ -1654,15 +2102,7 @@ pub(crate) fn generate_surface(
     seed: i64,
 ) -> R<SurfaceProgram> {
     use crate::{SurfaceCondition as SC, SurfaceRule as SR};
-    let mut g = Gen::new(
-        c,
-        Grid {
-            sizes: [1, 1, 1],
-            step: [1, 1, 1],
-        },
-        None,
-        seed,
-    );
+    let mut g = Gen::new(c, Grid::block([1; 3], [0; 3]), None, seed);
     let mut defs = String::new();
     // Noises of the column, of the conditions and of the bands
     let pt_surf = g.point(s.surface_noise)?;
@@ -1912,7 +2352,7 @@ pub(crate) fn generate_surface(
                 // the CPU)
                 let (low, high) = ((*low).max(s.min_y), (*high).min(world_top));
                 format!(
-                    "if (c.y < {low} || c.y > {high}) return -1;\n  long iv = ((long)c.vz * SF_VR + c.vx) * SF_VH + (c.y - SF_VLO);\n  float d = c.VOL[{vd}L * SF_VN + iv];\n  if (d <= 0.0f) return -1;\n  unsigned long long lo, hi;\n  aq_at({ore_lo}ull, {ore_hi}ull, c.x, c.y, c.z, lo, hi);\n  if (aq_next_float(lo, hi) > d) return -1;\n  float ri = c.VOL[{vr}L * SF_VN + iv];\n  if (aq_next_float(lo, hi) < ri && {}(c.x, c.y, c.z) < 0.0f) return aq_next_float(lo, hi) < {} ? {} : {};\n  return {};",
+                    "if (c.y < {low} || c.y > {high}) return -1;\n  long iv = ((long)c.vx * SF_VR + c.vz) * SF_VH + (c.y - SF_VLO);\n  float d = c.VOL[{vd}L * SF_VN + iv];\n  if (d <= 0.0f) return -1;\n  unsigned long long lo, hi;\n  aq_at({ore_lo}ull, {ore_hi}ull, c.x, c.y, c.z, lo, hi);\n  if (aq_next_float(lo, hi) > d) return -1;\n  float ri = c.VOL[{vr}L * SF_VN + iv];\n  if (aq_next_float(lo, hi) < ri && {}(c.x, c.y, c.z) < 0.0f) return aq_next_float(lo, hi) < {} ? {} : {};\n  return {};",
                     mismatches[gap],
                     f32lit(*raw_chance),
                     blocks[1],
@@ -1958,7 +2398,7 @@ pub(crate) fn generate_surface(
     write!(
         code,
         r#"
-// The surface in three kernels. COLI, 10 integers per column: otop, ptop (first free y after the
+// The surface in three kernels, over columns z + x * 16. COLI, 10 integers per column: otop, ptop (first free y after the
 // pillar), ftop (after the iceberg), depth, minimum, plo and phi (the pillar), gx, gz. META, three planes
 // of blocks: above (0: the rule does not apply), below, water. ICE: the iceberg blocks (state + 1,
 // 0: nothing).
@@ -1982,7 +2422,7 @@ extern "C" __global__ void ksf_heads(const signed char *CODES, const unsigned sh
     if (m) {{ otop = SF_MINY + (base - (__ffs(m) - 1)) + 1; break; }}
   }}
   if (l != 0) return;
-  int lx = lc & 15, lz = lc >> 4;
+  int lx = lc >> 4, lz = lc & 15;
   int x = cx * 16 + lx, z = cz * 16 + lz;
   int error = 0;
   {depth_draw}
@@ -2036,9 +2476,9 @@ extern "C" __global__ void ksf_descent(const signed char *CODES, int *COLI, int 
   int *ci = COLI + 10 * lc;
   int ptop = ci[1], plo = ci[5], phi = ci[6];
   if (l == 0) {{
-    int lx = lc & 15, lz = lc >> 4;
-    ci[7] = (lx < 15 ? COLI[10 * (lc + 1)] : ptop) - (lx > 0 ? COLI[10 * (lc - 1) + 2] : ptop);
-    ci[8] = (lz < 15 ? COLI[10 * (lc + 16)] : ptop) - (lz > 0 ? COLI[10 * (lc - 16) + 2] : ptop);
+    int lx = lc >> 4, lz = lc & 15;
+    ci[7] = (lx < 15 ? COLI[10 * (lc + 16)] : ptop) - (lx > 0 ? COLI[10 * (lc - 16) + 2] : ptop);
+    ci[8] = (lz < 15 ? COLI[10 * (lc + 1)] : ptop) - (lz > 0 ? COLI[10 * (lc - 1) + 2] : ptop);
   }}
   long n = 256L * SF_H, b0 = (long)lc * SF_H;
   int *A = META, *BW = META + n, *W = META + 2 * n;
@@ -2100,11 +2540,11 @@ extern "C" __global__ void ksf_blocks(const signed char *CODES, const unsigned s
   int above = META[i];
   if (above > 0) {{
     Ctx c;
-    c.x = cx * 16 + (lc & 15); c.z = cz * 16 + (lc >> 4); c.y = y;
+    c.x = cx * 16 + (lc >> 4); c.z = cz * 16 + (lc & 15); c.y = y;
     c.depth = ci[3]; c.minimum = ci[4]; c.gx = ci[7]; c.gz = ci[8]; c.secondary = COLD[lc];
     c.above = above; c.below = META[n + i]; c.water = META[2 * n + i];
     c.biome = -2; c.block = (int)i; c.B = B; c.cx = cx; c.cz = cz; c.VOL = VOL; c.error = 0;
-    c.vx = ox + (lc & 15); c.vz = oz + (lc >> 4);
+    c.vx = ox + (lc >> 4); c.vz = oz + (lc & 15);
     int r = R_{root}(c);
     if (r >= 0) o = sf_fluid(r) ? (r | 0x40000000) : r;
     if (c.error) atomicOr(ERR, 1);
@@ -2125,12 +2565,12 @@ extern "C" __global__ void ksf_blocks(const signed char *CODES, const unsigned s
     );
     let mut progs = Vec::new();
     for id in volumes {
-        progs.push(generate(c, id, seed, [vr, vh, vr])?);
+        progs.push(generate(c, id, seed, [vr, vh, vr], [16, vlo.abs(), 16])?);
     }
     // Preliminary surface: as a volume on the y = 0 plane (MaterialDensitySources), for a whole
     // region of LEVEL_R x LEVEL_R chunks: same corners (multiples of 16) and same interpolation as
     // a chunk's plane
-    let level = generate(c, s.surface_level, seed, [vr, 1, vr])?;
+    let level = generate(c, s.surface_level, seed, [vr, 1, vr], [16, 0, 16])?;
     Ok(SurfaceProgram {
         src,
         volumes: progs,

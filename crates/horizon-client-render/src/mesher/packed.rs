@@ -18,6 +18,13 @@
 //! - word 4: corners 1 and 2's light, and corners 2 and 3's alpha codes;
 //! - word 5: corner 3's light, the face (block x, y, z, the axis it faces along, which side
 //!   of the block, and where and which way its corners go round), and `FULL` clear.
+//!
+//! Rectangular faces up to one block wide and tall can use the same record size when their
+//! positions are on the 1/16-block grid and their corners share RGBA. Bit 30 of word 5
+//! marks these records. Word 0 holds RGBA, word 1 holds the plane and lower U and W (nine
+//! bits each) followed by U's extent minus one (four bits), and word 2 uses the cube UV
+//! layout. Word 3 holds the layer and light 0, word 4 lights 1 and 2, and word 5 light 3
+//! followed by W's extent minus one, axis, starting corner and winding.
 use super::TerrainVertex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,6 +35,13 @@ pub const WHITE: u32 = 0xFF_FFFF;
 /// Word 5's bit of a quad kept as four vertices; word 0 is then the slots from the record
 /// to its first vertex.
 pub const FULL: u32 = 1 << 31;
+/// Word 5's bit of a compact 1/16-block-grid rectangle record.
+pub const RECT: u32 = 1 << 30;
+/// Word 5's bit paired with `RECT` for a greedy-merged whole-block rectangle record whose
+/// `ext_u`/`ext_w` fields hold block counts (`1..=16`) and whose UVs repeat across the tile.
+/// Bit 25 of word 5 stores `uv_swap`.
+pub const GREEDY: u32 = 1 << 29;
+const GRID: u32 = 16;
 /// The step of a corner's own alpha (words 3 and 4's codes): 255 / 5.
 pub const ALPHA_STEP: u32 = 51;
 /// The draws' base vertex of a compact mesh: `PACKED_BASE + 4 * slot + corner` is a corner of
@@ -46,25 +60,56 @@ pub fn packing() -> bool {
     PACK.load(Ordering::Relaxed)
 }
 
+/// Whether every decoder of the records reads `GREEDY`: a shader pack's GLSL one
+/// (`gfx/pack_atlas.rs`) does not, so nothing is merged while a pack draws.
+static GREEDY_DECODABLE: AtomicBool = AtomicBool::new(true);
+
+pub fn greedy_decodable() -> bool {
+    GREEDY_DECODABLE.load(Ordering::Relaxed)
+}
+
+/// Sets `greedy_decodable`, replying whether that changed it.
+pub fn set_greedy_decodable(on: bool) -> bool {
+    GREEDY_DECODABLE.swap(on, Ordering::Relaxed) != on
+}
+
 /// The order corners go round a face: (du, dw) of each step.
 const ROUND: [[u32; 2]; 4] = [[0, 0], [1, 0], [1, 1], [0, 1]];
 
 /// `quad`'s record, if one gives back its four vertices exactly. `tint`: what the mesher
 /// multiplied its grey levels by (`UNKNOWN_TINT` when it does not say).
 pub fn pack_quad(quad: &[TerrainVertex; 4], tint: u32) -> Option<[u32; 6]> {
+    pack_quad_with_size(quad, tint, 1, 1)
+}
+
+/// `pack_quad` for a possibly greedy-merged rectangle of `size_u x size_w` whole blocks
+/// (when `size_u > 1 || size_w > 1`, encoded as `RECT | GREEDY` with exact RGBA and block-unit
+/// extents so UVs repeat cleanly on the GPU without overflowing `u16`).
+pub fn pack_quad_with_size(
+    quad: &[TerrainVertex; 4],
+    tint: u32,
+    size_u: u8,
+    size_w: u8,
+) -> Option<[u32; 6]> {
+    let greedy = size_u > 1 || size_w > 1;
+    if greedy && (size_u == 0 || size_u > 16 || size_w == 0 || size_w > 16) {
+        return None;
+    }
     let layer = quad[0].layer;
     if quad[1].layer != layer || quad[2].layer != layer || quad[3].layer != layer {
         return None;
     }
-    // Corners on the block grid of the section (rejects -0.0 and non-integers without libm).
+    // Corners on the model's 1/16-block grid, within the section (rejects -0.0 and non-grid
+    // values without libm).
     let mut p = [[0u32; 3]; 4];
     for (to, v) in p.iter_mut().zip(quad) {
         for (c, &x) in to.iter_mut().zip(&v.pos) {
             if !(0.0..=16.0).contains(&x) {
                 return None;
             }
-            let n = x as u32;
-            if x.to_bits() != (n as f32).to_bits() {
+            let grid = x * GRID as f32;
+            let n = grid as u32;
+            if grid.to_bits() != (n as f32).to_bits() {
                 return None;
             }
             *c = n;
@@ -85,17 +130,47 @@ pub fn pack_quad(quad: &[TerrainVertex; 4], tint: u32) -> Option<[u32; 6]> {
         _ => (0, 1),
     };
     let lo_u = p[0][u].min(p[1][u]).min(p[2][u]).min(p[3][u]);
+    let hi_u = p[0][u].max(p[1][u]).max(p[2][u]).max(p[3][u]);
     let lo_w = p[0][w].min(p[1][w]).min(p[2][w]).min(p[3][w]);
-    if lo_u > 15 || lo_w > 15 {
+    let hi_w = p[0][w].max(p[1][w]).max(p[2][w]).max(p[3][w]);
+    let ext_u = hi_u - lo_u;
+    let ext_w = hi_w - lo_w;
+    let plane = p[0][axis];
+    if greedy {
+        if ((plane | lo_u | lo_w) & (GRID - 1)) != 0
+            || ext_u != u32::from(size_u) * GRID
+            || ext_w != u32::from(size_w) * GRID
+        {
+            return None;
+        }
+    } else if ext_u == 0 || ext_u > GRID || ext_w == 0 || ext_w > GRID {
+        return None;
+    }
+    let cube =
+        !greedy && ((plane | lo_u | lo_w) & (GRID - 1)) == 0 && ext_u == GRID && ext_w == GRID;
+    if !cube
+        && (quad[1].color != quad[0].color
+            || quad[2].color != quad[0].color
+            || quad[3].color != quad[0].color)
+    {
         return None;
     }
     let mut steps = [0u32; 4];
     for (step, c) in steps.iter_mut().zip(&p) {
-        let du = c[u] - lo_u;
-        let dw = c[w] - lo_w;
-        if (du | dw) > 1 {
+        let du = if c[u] == lo_u {
+            0
+        } else if c[u] == hi_u {
+            1
+        } else {
             return None;
-        }
+        };
+        let dw = if c[w] == lo_w {
+            0
+        } else if c[w] == hi_w {
+            1
+        } else {
+            return None;
+        };
         *step = (dw << 1) | (du ^ dw);
     }
     let start = steps[0];
@@ -112,19 +187,6 @@ pub fn pack_quad(quad: &[TerrainVertex; 4], tint: u32) -> Option<[u32; 6]> {
     } else {
         return None;
     };
-    let plane = p[0][axis];
-    let mut block = [0u32; 3];
-    block[axis] = plane.min(15);
-    block[u] = lo_u;
-    block[w] = lo_w;
-    let side = plane - block[axis];
-    let orient = block[0]
-        | block[1] << 4
-        | block[2] << 8
-        | (axis as u32) << 12
-        | side << 14
-        | start << 15
-        | dir << 17;
     // UVs in 1/32 of the sprite, at most two values each way.
     let mut u_min = u32::MAX;
     let mut u_max = 0u32;
@@ -160,22 +222,87 @@ pub fn pack_quad(quad: &[TerrainVertex; 4], tint: u32) -> Option<[u32; 6]> {
         }
     }
     let rect = u_min | u_max << 6 | v_min << 12 | v_max << 18;
-    // Light in steps of 4 (smooth light averages four levels of 16).
     let mut light = [0u32; 4];
-    for (l, v) in light.iter_mut().zip(quad) {
-        let raw = u32::from(v.light);
-        if raw & 0x0303 != 0 {
-            return None;
+    let light_bits = if cube { 12 } else { 16 };
+    if cube {
+        // Smooth light averages four levels of 16. Whole faces use the 12-bit layout.
+        for (l, v) in light.iter_mut().zip(quad) {
+            let raw = u32::from(v.light);
+            if raw & 0x0303 != 0 {
+                return None;
+            }
+            *l = ((raw & 0xFF) >> 2) | ((raw >> 10) << 6);
         }
-        *l = ((raw & 0xFF) >> 2) | ((raw >> 10) << 6);
-    }
-    // The colour: each channel the grey level times the tint's, over 255.
-    let tint = if tint == UNKNOWN_TINT {
-        WHITE
     } else {
-        tint & WHITE
-    };
+        for (l, v) in light.iter_mut().zip(quad) {
+            *l = u32::from(v.light);
+        }
+    }
+    let mut words = [
+        quad[0].color,
+        0,
+        rect | select << 24,
+        u32::from(layer) | light[0] << 16,
+        light[1] | light[2] << light_bits,
+        light[3],
+    ];
+    if cube {
+        let plane = plane / GRID;
+        let mut block = [0u32; 3];
+        block[axis] = plane.min(15);
+        block[u] = lo_u / GRID;
+        block[w] = lo_w / GRID;
+        let side = plane - block[axis];
+        let orient = block[0]
+            | block[1] << 4
+            | block[2] << 8
+            | (axis as u32) << 12
+            | side << 14
+            | start << 15
+            | dir << 17;
+        words[5] |= orient << 12;
+        pack_cube_color(quad, tint, &mut words)?;
+    } else if greedy {
+        let uv_swap = (p[1][u] == p[0][u]) == (uvs[1][0] != uvs[0][0]);
+        words[1] = (plane / GRID)
+            | (lo_u / GRID) << 9
+            | (lo_w / GRID) << 18
+            | (u32::from(size_u) - 1) << 27;
+        words[5] |= (u32::from(size_w) - 1) << 16
+            | (axis as u32) << 20
+            | start << 22
+            | dir << 24
+            | u32::from(uv_swap) << 25
+            | RECT
+            | GREEDY;
+    } else {
+        words[1] = plane | lo_u << 9 | lo_w << 18 | (ext_u - 1) << 27;
+        words[5] |= (ext_w - 1) << 16 | (axis as u32) << 20 | start << 22 | dir << 24 | RECT;
+    }
+    // The checks above store every vertex field losslessly for the quads that
+    // reach here (grid positions with validated corners, 1/32 UVs held at their
+    // min/max, stepped light and alpha, and grey levels found to re-multiply to
+    // the exact colour), so the record expands back to `quad` bit for bit:
+    // assert that reconstruction instead of paying for it on every quad.
+    debug_assert!((0..4).all(|c| {
+        let a = packed_vertex(&words, c);
+        if greedy {
+            a.pos == quad[c].pos
+                && a.layer == quad[c].layer
+                && a.light == quad[c].light
+                && a.color == quad[c].color
+        } else {
+            bytemuck::bytes_of(&a) == bytemuck::bytes_of(&quad[c])
+        }
+    }));
+    Some(words)
+}
+
+fn pack_cube_color(quad: &[TerrainVertex; 4], tint: u32, words: &mut [u32; 6]) -> Option<()> {
+    // Each colour channel is the grey level times the tint's channel, over 255.
+    let tint = tint & WHITE;
     let alpha = quad[0].color & 0xFF00_0000;
+    words[0] = tint | alpha;
     let mut grays = 0u32;
     if tint == WHITE {
         for (i, v) in quad.iter().enumerate() {
@@ -211,6 +338,7 @@ pub fn pack_quad(quad: &[TerrainVertex; 4], tint: u32) -> Option<[u32; 6]> {
             grays |= g << (8 * i);
         }
     }
+    words[1] = grays;
     // Corners 1 to 3's alpha (a shader pack's `separateAo`: each corner's ambient occlusion,
     // multiples of 51 on a whole face): `ALPHA_STEP` times the code, 0 for corner 0's.
     let mut codes = [0u32; 3];
@@ -223,19 +351,9 @@ pub fn pack_quad(quad: &[TerrainVertex; 4], tint: u32) -> Option<[u32; 6]> {
             *code = a / ALPHA_STEP;
         }
     }
-    let words = [
-        tint | alpha,
-        grays,
-        rect | select << 24,
-        u32::from(layer) | light[0] << 16 | codes[0] << 28,
-        light[1] | light[2] << 12 | codes[1] << 24 | codes[2] << 27,
-        light[3] | orient << 12,
-    ];
-    debug_assert!((0..4).all(|c| {
-        let (a, b) = (packed_vertex(&words, c), quad[c]);
-        bytemuck::bytes_of(&a) == bytemuck::bytes_of(&b)
-    }));
-    Some(words)
+    words[3] |= codes[0] << 28;
+    words[4] |= codes[1] << 24 | codes[2] << 27;
+    Some(())
 }
 
 /// The tint's channels, as the mesher takes them for red, green and blue.
@@ -266,39 +384,65 @@ fn gray_of_precomputed(rgb: u32, t: [u32; 3], k: usize) -> Option<u32> {
 /// Corner `corner` of the quad `words` holds, as terrain.wgsl's `packed_corner` expands it.
 pub fn packed_vertex(words: &[u32; 6], corner: usize) -> TerrainVertex {
     let [w0, w1, w2, w3, w4, w5] = *words;
+    let i = corner as u32;
+    let rect = w5 & RECT != 0;
+    let greedy = rect && (w5 & GREEDY != 0);
+    let (pos, color) = if rect {
+        let axis = (w5 >> 20 & 3) as usize;
+        let [du, dw] = round_corner(i, w5 >> 22 & 3, w5 >> 24 & 1);
+        let mut pos = [0; 3];
+        pos[axis] = w1 & 511;
+        pos[(axis + 1) % 3] = (w1 >> 9 & 511) + du * ((w1 >> 27 & 15) + 1);
+        pos[(axis + 2) % 3] = (w1 >> 18 & 511) + dw * ((w5 >> 16 & 15) + 1);
+        let scale = if greedy { 1.0 } else { GRID as f32 };
+        (pos.map(|c| c as f32 / scale), w0)
+    } else {
+        cube_corner(words, i)
+    };
+    let select = w2 >> 24;
+    let us = select >> (2 * i) & 1;
+    let vs = select >> (2 * i + 1) & 1;
+    let uv = [w2 >> (6 * us) & 63, w2 >> (12 + 6 * vs) & 63].map(|k| (k << 10) as u16);
+    let light = if rect {
+        [w3 >> 16, w4, w4 >> 16, w5][corner] as u16
+    } else {
+        let light = [w3 >> 16, w4, w4 >> 12, w5][corner];
+        ((light & 63) << 2 | (light >> 6 & 63) << 10) as u16
+    };
+    TerrainVertex {
+        pos,
+        uv,
+        layer: (w3 & 0xFFFF) as u16,
+        light,
+        color,
+    }
+}
+
+fn round_corner(i: u32, start: u32, dir: u32) -> [u32; 2] {
+    ROUND[((start + if dir == 1 { 4 - i } else { i }) & 3) as usize]
+}
+
+fn cube_corner(words: &[u32; 6], i: u32) -> ([f32; 3], u32) {
+    let [w0, w1, _, w3, w4, w5] = *words;
     let orient = w5 >> 12 & 0x3_FFFF;
     let block = [orient & 15, orient >> 4 & 15, orient >> 8 & 15];
     let axis = (orient >> 12 & 3) as usize;
     let side = orient >> 14 & 1;
     let (start, dir) = (orient >> 15 & 3, orient >> 17 & 1);
-    let i = corner as u32;
-    let step = (start + if dir == 1 { 4 - i } else { i }) & 3;
-    let [du, dw] = ROUND[step as usize];
+    let [du, dw] = round_corner(i, start, dir);
     let mut pos = block;
     pos[axis] += side;
     pos[(axis + 1) % 3] += du;
     pos[(axis + 2) % 3] += dw;
-    let select = w2 >> 24;
-    let us = select >> (2 * i) & 1;
-    let vs = select >> (2 * i + 1) & 1;
-    let uv = [w2 >> (6 * us) & 63, w2 >> (12 + 6 * vs) & 63].map(|k| (k << 10) as u16);
-    let light = [w3 >> 16, w4, w4 >> 12, w5][corner] & 0xFFF;
-    let light = ((light & 63) << 2 | (light >> 6 & 63) << 10) as u16;
     let g = w1 >> (8 * i) & 255;
     let [r, gr, b] = channels(w0).map(|t| g * t / 255);
-    let code = [0, w3 >> 28 & 7, w4 >> 24 & 7, w4 >> 27 & 7][corner];
+    let code = [0, w3 >> 28 & 7, w4 >> 24 & 7, w4 >> 27 & 7][i as usize];
     let alpha = if code == 0 {
         w0 & 0xFF00_0000
     } else {
         (code * ALPHA_STEP) << 24
     };
-    TerrainVertex {
-        pos: pos.map(|c| c as f32),
-        uv,
-        layer: (w3 & 0xFFFF) as u16,
-        light,
-        color: r | gr << 8 | b << 16 | alpha,
-    }
+    (pos.map(|c| c as f32), r | gr << 8 | b << 16 | alpha)
 }
 
 /// The compact layout of sorted solid quads with their tints (`SectionMesh::packed`), or
@@ -313,19 +457,35 @@ pub fn layout(solid: &[TerrainVertex], tints: &[u32]) -> Vec<[u32; 6]> {
 /// reusing `out`'s allocation with no intermediate scratch buffer and aborting early once
 /// too many quads spill to beat the uncompressed vertex layout.
 pub fn layout_into(solid: &[TerrainVertex], tints: &[u32], out: &mut Vec<[u32; 6]>) {
+    layout_into_with_greedy(solid, tints, &[], out);
+}
+
+/// `layout_into`, with optional per-quad `[size_u, size_w]` dimensions for greedy-merged quads.
+pub fn layout_into_with_greedy(
+    solid: &[TerrainVertex],
+    tints: &[u32],
+    greedy: &[[u8; 2]],
+    out: &mut Vec<[u32; 6]>,
+) {
     out.clear();
     let quads = solid.as_chunks::<4>().0;
     let n = quads.len().min(tints.len());
+    let has_greedy = greedy.iter().any(|&[su, sw]| su > 1 || sw > 1);
     let pad = n.next_multiple_of(4) - n;
-    if n + pad >= 4 * n {
+    if !has_greedy && n + pad >= 4 * n {
         return;
     }
-    let max_full = (3 * n - pad - 1) / 4;
+    let max_full = if has_greedy {
+        usize::MAX
+    } else {
+        (3 * n - pad - 1) / 4
+    };
     let had_cap = out.capacity() > 0;
     out.reserve(n + pad);
     let mut full = 0usize;
-    for (q, &t) in quads[..n].iter().zip(&tints[..n]) {
-        match pack_quad(q, t) {
+    for (i, (q, &t)) in quads[..n].iter().zip(&tints[..n]).enumerate() {
+        let [su, sw] = greedy.get(i).copied().unwrap_or([1, 1]);
+        match pack_quad_with_size(q, t, su, sw) {
             Some(words) => out.push(words),
             None => {
                 full += 1;
@@ -487,11 +647,37 @@ mod tests {
     }
 
     #[test]
+    fn flat_colored_partial_faces_share_one_record_each() {
+        for axis in 0..3 {
+            for order in [[0, 1, 2, 3], [2, 3, 0, 1], [0, 3, 2, 1]] {
+                let mut quad = top(order);
+                for (corner, v) in quad.iter_mut().enumerate() {
+                    let [x, _, z] = v.pos;
+                    v.pos[axis] = 16.0;
+                    v.pos[(axis + 1) % 3] = 14.5 + (z - 5.0) * 0.25;
+                    v.pos[(axis + 2) % 3] = 15.5 + (x - 3.0) * 0.5;
+                    v.color = 0x7FA2_170F;
+                    v.light = [0x3411, 0x011F, 0xC7EF, 0xD23B][corner];
+                }
+                let record = pack_quad(&quad, UNKNOWN_TINT).expect("partial rectangle packs");
+                for (corner, v) in quad.iter().enumerate() {
+                    assert!(same(&packed_vertex(&record, corner), v));
+                }
+                let quads = [quad; 4];
+                let packed = layout(quads.as_flattened(), &[UNKNOWN_TINT; 4]);
+                assert_eq!(std::mem::size_of_val(packed.as_slice()), 96);
+                assert_eq!(std::mem::size_of_val(&quads), 384);
+            }
+        }
+    }
+
+    #[test]
     fn quads_off_the_grid_or_the_steps_keep_their_vertices() {
-        // Half a block up: a slab's top.
+        // An otherwise eligible rectangle displaced off the 1/16-block grid.
         let mut slab = top([0, 1, 2, 3]);
         for v in &mut slab {
-            v.pos[1] = 8.5;
+            v.pos[1] = 8.51;
+            v.color = 0xFF09_4271;
         }
         assert!(pack_quad(&slab, TINT).is_none());
         // A UV between the 1/32 steps.
@@ -507,6 +693,7 @@ mod tests {
     #[test]
     fn a_quad_without_a_record_points_at_its_own_vertices() {
         let mut odd = top([0, 1, 2, 3]);
+        // The rectangle layout requires one shared color, so this tinted face spills.
         for v in &mut odd {
             v.pos[1] = 8.5;
         }
@@ -574,5 +761,37 @@ mod tests {
         assert_eq!(out.capacity(), 4100);
         assert_eq!(packed_quads(&out, 4096), 4095);
         assert_eq!(out[4095][5], FULL);
+    }
+
+    #[test]
+    fn greedy_rect_packs_and_unpacks_dimensions_without_conflicting_with_rect() {
+        let v = |pos: [f32; 3], uv: [u16; 2]| TerrainVertex {
+            pos,
+            uv,
+            layer: 12 | crate::mesher::OPAQUE_LAYER,
+            light: (15 << 12) | (8 << 4),
+            color: 0xFF_88_AA_CC,
+        };
+        let q = [
+            v([0.0, 2.0, 0.0], [0, 0]),
+            v([2.0, 2.0, 0.0], [32768, 0]),
+            v([2.0, 2.0, 3.0], [32768, 32768]),
+            v([0.0, 2.0, 3.0], [0, 32768]),
+        ];
+        // axis = 1 (y), u = 2 (z), w = 0 (x) => size_u = 3, size_w = 2
+        let words = pack_quad_with_size(&q, WHITE, 3, 2).expect("greedy quad packs");
+        assert_eq!(words[5] & (RECT | GREEDY), RECT | GREEDY);
+        assert_eq!(words[5] & FULL, 0);
+        for (c, expected) in q.iter().enumerate() {
+            let got = packed_vertex(&words, c);
+            assert_eq!(got.pos, expected.pos);
+            assert_eq!(got.layer, expected.layer);
+            assert_eq!(got.light, expected.light);
+            assert_eq!(got.color, expected.color);
+        }
+        // Single greedy quad must still pack rather than bail out to vertices.
+        let mut out = Vec::new();
+        layout_into_with_greedy(&q, &[WHITE], &[[3, 2]], &mut out);
+        assert_eq!(out[0][5] & (RECT | GREEDY), RECT | GREEDY);
     }
 }
