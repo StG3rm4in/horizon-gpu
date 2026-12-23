@@ -36,6 +36,8 @@ pub fn with_commands<R>(
 }
 
 /// Native command registration and a single fake player source.
+// no wire: a native test harness, never a guest value.
+#[non_exhaustive]
 pub struct Harness {
     dispatcher: Dispatcher,
     tree: Value,
@@ -56,6 +58,8 @@ pub struct Harness {
 
 /// The server's reply, using UTF-8 byte offsets into the original line.
 #[derive(Debug)]
+// no wire: the native test harness's answer, never a guest value.
+#[non_exhaustive]
 pub struct Completion {
     /// The one replacement range shared by all suggestions in the packet.
     pub range: Range,
@@ -65,6 +69,8 @@ pub struct Completion {
 
 /// Execution status and the feedback a mod sent to the fake source.
 #[derive(Debug)]
+// no wire: the native test harness's answer, never a guest value.
+#[non_exhaustive]
 pub struct Run {
     /// The native command's result or the server's refusal.
     pub result: Result<i32, CommandError>,

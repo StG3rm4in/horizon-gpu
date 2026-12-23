@@ -24,7 +24,7 @@ Each run's game gets fresh `HORIZON_HOME`, `HORIZON_LAUNCHER_HOME`, `XDG_DATA_HO
 `XDG_CONFIG_HOME` folders under `RUN/home/`, with `HORIZON_NO_AUDIO=1` and
 `HORIZON_LAUNCHER_NO_SELF_UPDATE=1` (`lab.game_env`): nothing of the machine's own is read or written.
 The prepared game files are still found: `horizon-server` looks for them in the server folder's
-`resources/` and as `.local/horizon-client/26.3` in the program's folder or one of the three above it.
+`resources/` and as `.local/horizon-client/26.4.1` in the program's folder or one of the three above it.
 `--parallel` sets `HORIZON_PARALLEL_TICK` for the game: `serial` (`0`), `exact`, or `inherit` (the
 default), which keeps what the caller set. Each run prints the mode the game runs in and writes the
 `HORIZON_*` and `XDG_*` variables it passed to `RUN/env.txt`.
@@ -106,6 +106,8 @@ player arrives. The fixture mode takes timing out (`streaming::set_deterministic
 - `Streaming::wait` (`/forceload add`'s synchronous loads, the startup) waits for every job instead of
   taking the first result;
 - the spawn search of a new world runs in the same rounds;
+- the jobs kept in flight per worker do not grow with the time since the last update
+  (`in_flight_scale`): the clock would decide how many jobs a round takes;
 - no wait between ticks, no chunk pumping between them, no far-ring brake from the measured MSPT;
 - entity randoms from a counter per thread (`HORIZON_TEST_SEEDS=1`) instead of the clock.
 

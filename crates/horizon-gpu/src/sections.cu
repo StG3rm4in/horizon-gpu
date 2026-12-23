@@ -1,8 +1,11 @@
 // Compact sections of the fill on the GPU: what Horizon's fill_noise_states (terrain.rs) leaves in
 // a fresh TerrainChunk, from the GPU's final states (END: state on 30 bits, bits 30 and 31 the
-// post-processing marks; (x + z * 16) * h + y).
+// post-processing marks; (z + x * 16) * h + y).
 //
-// fill_noise_states writes each non-air cell once, over air, column after column (z then x), from
+// Minecraft 26.3's: 26.4 fills, dresses and carves a column in one walk, `proved.rs` keeps this off
+// until a kernel makes that walk. The cells and the order of the columns (x, then z) are 26.4's.
+//
+// fill_noise_states writes each non-air cell once, over air, column after column (x then z), from
 // top to bottom; BlockSection::set (and fill_run, its equivalent) then evolves the palette this
 // way:
 // - some air is left: palette [air, states in the order of their first write], counters;
@@ -55,8 +58,8 @@ extern "C" __global__ void ksec_sections(const unsigned *END, const unsigned cha
   for (int c = t; c < 4096; c += blockDim.x) {
     // Neighbouring threads read neighbouring cells of a column
     int y = c & 15, column = c >> 4;
-    int x = column & 15, z = column >> 4;
-    int i = (y << 8) | column;
+    int x = column >> 4, z = column & 15;
+    int i = (y << 8) | (z << 4) | x;
     unsigned v = END[column * h + s * 16 + y];
     unsigned st = v & 0x3fffffffu;
     if (st == air) {
@@ -68,7 +71,7 @@ extern "C" __global__ void ksec_sections(const unsigned *END, const unsigned cha
       ID[i] = 0;
       continue;
     }
-    int pos = (z * 16 + x) * 16 + (15 - y);
+    int pos = column * 16 + (15 - y);
     unsigned hh = (st * 2654435761u) >> 25;
     int slot = -1;
     for (int p = 0; p < SC_K; ++p) {
@@ -174,8 +177,9 @@ extern "C" __global__ void ksec_sections(const unsigned *END, const unsigned cha
 
 // Heightmaps of the fill (OCEAN_FLOOR_WG, WORLD_SURFACE_WG: 1 + the highest opaque cell, 0
 // otherwise, from the bottom of the chunk) and number of marks of each column. One block of 128
-// threads per column (z * 16 + x), which read the column at once. HM: 512 integers (ocean,
-// surface); NM: 512 counters (bit 31 of the written cells, bit 30 of all of them).
+// threads per column (x * 16 + z), which read the column at once. HM: 512 integers (ocean,
+// surface), by z * 16 + x as a heightmap; NM: 512 counters by column (bit 31 of the written cells,
+// bit 30 of all of them).
 extern "C" __global__ void ksec_heights(const unsigned *END, const unsigned char *FLAGS, unsigned nflags,
                                          unsigned air, int h, int *HM, unsigned *NM) {
   __shared__ int OC, SU;
@@ -207,26 +211,26 @@ extern "C" __global__ void ksec_heights(const unsigned *END, const unsigned char
   if (nb) atomicAdd(&NB, nb);
   __syncthreads();
   if (t == 0) {
-    HM[c] = OC;
-    HM[256 + c] = SU;
+    int hc = (c & 15) * 16 + (c >> 4);
+    HM[hc] = OC;
+    HM[256 + hc] = SU;
     NM[c] = NA;
     NM[256 + c] = NB;
   }
 }
 
-// Post-processing marks in fill_noise_states order: first bit 31 of the written cells, columns by z
-// then x, y going down; then bit 30 of all the cells, columns by x then z, y going down. A mark:
+// Post-processing marks in fill_noise_states order: first bit 31 of the written cells, then bit 30
+// of all the cells, both by columns x then z, y going down. A mark:
 // section << 16 | x | y << 4 | z << 8. One block of 256 threads, one per column; only the columns
 // that have marks reread them. MQ: [na, nb, marks a, marks b], cap each.
 extern "C" __global__ void ksec_marks(const unsigned *END, unsigned air, int h, const unsigned *NM, unsigned *MQ,
                                         int cap, int *ERR) {
   __shared__ int CA[256], CB[256];
   int t = threadIdx.x;
-  int x = t & 15, z = t >> 4;
-  int tb = x * 16 + z;
+  int x = t >> 4, z = t & 15;
   int na = (int)NM[t], nb = (int)NM[256 + t];
   CA[t] = na;
-  CB[tb] = nb;
+  CB[t] = nb;
   __syncthreads();
   if (t == 0) {
     int sa = 0, sb = 0;
@@ -243,7 +247,7 @@ extern "C" __global__ void ksec_marks(const unsigned *END, unsigned air, int h, 
   }
   __syncthreads();
   if (na == 0 && nb == 0) return;
-  int oa = CA[t], ob = CB[tb];
+  int oa = CA[t], ob = CB[t];
   unsigned *A = MQ + 2, *B = MQ + 2 + cap;
   const unsigned *col = END + t * h;
   for (int y = h - 1; y >= 0; --y) {

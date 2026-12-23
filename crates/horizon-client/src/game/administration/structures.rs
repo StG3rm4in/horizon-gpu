@@ -2,8 +2,8 @@
 //! and `getStructureWithPieceAt`), from the chunk's structure references and
 //! the generator's cached starts.
 use super::Game;
-use horizon_core::bounding_box::BoundingBox;
-use horizon_world::worldgen::structure::start::{Piece, StructureStart};
+use horizon_core::{bounding_box::BoundingBox, chunk_alias::LevelAlias};
+use horizon_world::worldgen::structure::start::StructureStart;
 use std::sync::Arc;
 
 /// A structure a position is in, by either of vanilla's two reads: `getStructureAt` tests its
@@ -76,7 +76,8 @@ pub(super) fn reaches_in(
     let Some(locator) = locator() else {
         return Vec::new();
     };
-    reaching(chunk, pos, wanted, &|x, z| Some(locator.starts_at(x, z))).unwrap_or_default()
+    let starts = |x, z| Some(locator.starts_at(x, z));
+    reaching(chunk, pos, world.chunks.alias(), wanted, &starts).unwrap_or_default()
 }
 
 /// The starts that a chunk's references name and that can hold one of its positions, in the order
@@ -84,13 +85,19 @@ pub(super) fn reaches_in(
 /// of the chunk, the starts looked up once. Natural spawning asks for the structures at each of its
 /// attempts, and the attempts in a chunk ask about the same references.
 ///
-/// A start keeps the pieces that can hold one of the chunk's positions: every piece but the jigsaw
-/// ones, whose box can move (a template piece settles on the terrain when it is placed) and is read
-/// when a position asks, as [`reaches_in`] reads it, and the jigsaw pieces whose box, which never
+/// A start keeps the pieces that can hold one of the chunk's positions: every piece that settles
+/// (`Piece::settles`: a template piece moved to the terrain when it is placed), whose box is read
+/// when a position asks, as [`reaches_in`] reads it, and the other pieces whose box, which never
 /// changes, meets the chunk's column. A start with none of those whose own box (fixed when it was
-/// made) misses the column holds none of the chunk's positions and is not kept.
+/// made) misses the column holds none of the chunk's positions and is not kept. With a chunk alias
+/// the chunk's column is the stored chunk's and those of its aliases that meet the stored chunks,
+/// as in [`reaching`].
 #[derive(Default)]
 pub(super) struct ChunkStarts {
+    /// The block corner (x, z) of the chunk as stored.
+    at: [i32; 2],
+    /// The corners of its aliases near the stored chunks (none without an alias).
+    images: Vec<[i32; 2]>,
     starts: Vec<(Arc<StructureStart>, Vec<u32>)>,
 }
 impl ChunkStarts {
@@ -111,17 +118,32 @@ impl ChunkStarts {
         let Some(locator) = locator() else {
             return Self::default();
         };
-        Self::of(at, chunk, wanted, &|x, z| locator.starts_at(x, z))
+        Self::of(at, chunk, world.chunks.alias(), wanted, &|x, z| {
+            locator.starts_at(x, z)
+        })
     }
-    /// The starts of `chunk`, the chunk at `at`, `starts` giving a chunk's starts.
+    /// The starts of `chunk`, the chunk at `at` (or the one it aliases), `starts` giving a chunk's
+    /// starts.
     fn of(
         at: (i32, i32),
         chunk: &horizon_client::chunk::Chunk,
+        alias: &LevelAlias,
         wanted: &dyn Fn(&str) -> bool,
         starts: &dyn Fn(i32, i32) -> Vec<Arc<StructureStart>>,
     ) -> Self {
-        let (x0, z0) = (at.0 << 4, at.1 << 4);
-        let column = BoundingBox::new([x0, i32::MIN, z0], [x0 + 15, i32::MAX, z0 + 15]);
+        let (cx, cz) = alias.chunk(at.0, at.1);
+        let at = [cx << 4, cz << 4];
+        let mut images = Vec::new();
+        alias.aliases_near(cx, cz, 8, |(x, z)| images.push([x << 4, z << 4]));
+        // Whether a box meets the chunk's column or one of its aliases'.
+        let meets = |b: &BoundingBox| {
+            std::iter::once(&at).chain(&images).any(|&[x, z]| {
+                b.intersects(&BoundingBox::new(
+                    [x, i32::MIN, z],
+                    [x + 15, i32::MAX, z + 15],
+                ))
+            })
+        };
         let mut kept = Vec::new();
         for (id, (sx, sz)) in &chunk.structure_refs {
             if !wanted(id) {
@@ -135,28 +157,35 @@ impl ChunkStarts {
                     .pieces
                     .iter()
                     .enumerate()
-                    .filter(|(_, piece)| {
-                        !matches!(piece, Piece::Pool(_))
-                            || piece.placed_bounding_box().intersects(&column)
-                    })
+                    .filter(|(_, piece)| piece.settles() || meets(&piece.placed_bounding_box()))
                     .map(|(i, _)| i as u32)
                     .collect();
-                if pieces.is_empty() && !start.bounding_box.intersects(&column) {
+                if pieces.is_empty() && !meets(&start.bounding_box) {
                     continue;
                 }
                 kept.push((start, pieces));
             }
         }
-        Self { starts: kept }
+        Self {
+            at,
+            images,
+            starts: kept,
+        }
     }
-    /// [`reaches_in`] at `pos`, a position of the chunk.
+    /// [`reaches_in`] at `pos`, a position of the chunk (or of an alias of it).
     pub(super) fn reaching(&self, pos: [i32; 3]) -> Vec<Reach> {
         let mut out = Vec::new();
+        let at = || {
+            std::iter::once(&self.at)
+                .chain(&self.images)
+                .map(|&[x, z]| [x | (pos[0] & 15), pos[1], z | (pos[2] & 15)])
+        };
         for (start, pieces) in &self.starts {
-            let in_box = start.bounding_box.is_inside(pos);
-            let in_piece = pieces
-                .iter()
-                .any(|&i| start.pieces[i as usize].placed_bounding_box().is_inside(pos));
+            let in_box = at().any(|pos| start.bounding_box.is_inside(pos));
+            let in_piece = pieces.iter().any(|&i| {
+                let placed = start.pieces[i as usize].placed_bounding_box();
+                at().any(|pos| placed.is_inside(pos))
+            });
             add_reach(&mut out, start, in_box, in_piece);
         }
         out
@@ -176,33 +205,60 @@ pub(super) fn cached_structures_reaching_in(
         return Some(Vec::new());
     }
     let locator = locator()?;
-    reaching(chunk, pos, &|_| true, &|x, z| locator.cached_starts_at(x, z))
+    let starts = |x, z| locator.cached_starts_at(x, z);
+    reaching(chunk, pos, world.chunks.alias(), &|_| true, &starts)
 }
 
 /// The structures `chunk` refers to that hold `pos` by either read ([`Reach`]); `starts`
 /// gives a chunk's starts. None when it can't give those of a chunk a wanted reference names.
-fn reaching(
+/// With a chunk alias a start across an edge holds `pos` at one of its aliases.
+pub(super) fn reaching(
     chunk: &horizon_client::chunk::Chunk,
     pos: [i32; 3],
+    alias: &LevelAlias,
     wanted: &dyn Fn(&str) -> bool,
     starts: &dyn Fn(i32, i32) -> Option<Vec<Arc<StructureStart>>>,
 ) -> Option<Vec<Reach>> {
     let mut out: Vec<Reach> = Vec::new();
+    // Several references can name starts of one chunk (a village and its
+    // outpost piece in the same chunk): resolve that chunk once per call.
+    let mut resolved: Option<((i32, i32), Vec<Arc<StructureStart>>)> = None;
+    // `pos` as stored, and where its aliases meet the stored chunks (none without an alias).
+    let (x, z) = alias.block(pos[0], pos[2]);
+    let pos = [x, pos[1], z];
+    let mut images = Vec::new();
+    alias.aliases_near(x >> 4, z >> 4, 8, |(cx, cz)| {
+        images.push([x + (cx - (x >> 4)) * 16, pos[1], z + (cz - (z >> 4)) * 16]);
+    });
+    let at = || std::iter::once(pos).chain(images.iter().copied());
     for (id, (sx, sz)) in &chunk.structure_refs {
         if !wanted(id) {
             continue;
         }
-        for start in starts(*sx, *sz)? {
+        let starts: &[Arc<StructureStart>] =
+            if matches!(&resolved, Some((key, _)) if *key == (*sx, *sz)) {
+                &resolved.as_ref().expect("just checked").1
+            } else {
+                resolved = Some(((*sx, *sz), starts(*sx, *sz)?));
+                &resolved.as_ref().expect("just resolved").1
+            };
+        for start in starts {
             if *start.name != **id {
                 continue;
             }
-            let in_box = start.bounding_box.is_inside(pos);
+            let in_box = at().any(|pos| start.bounding_box.is_inside(pos));
             // `structureHasPieceAt`: the placed pieces, whatever the start's box says.
-            let in_piece = start
-                .pieces
-                .iter()
-                .any(|p| p.placed_bounding_box().is_inside(pos));
-            add_reach(&mut out, &start, in_box, in_piece);
+            // A position outside every piece's made box is in none of them
+            // unless a piece settles off its made box, so only then (or
+            // inside that union) is the scan worth its placed-box reads.
+            let in_piece = at().any(|pos| {
+                (start.has_settling_piece || start.pieces_bounding_box.is_inside(pos))
+                    && start
+                        .pieces
+                        .iter()
+                        .any(|p| p.placed_bounding_box().is_inside(pos))
+            });
+            add_reach(&mut out, start, in_box, in_piece);
         }
     }
     Some(out)
@@ -231,13 +287,61 @@ fn add_reach(out: &mut Vec<Reach>, start: &StructureStart, in_box: bool, in_piec
 mod tests {
     use super::*;
     use horizon_client::chunk::Chunk;
-    use horizon_core::{density::TerrainAdjustment, position::ChunkPos};
+    use horizon_core::{chunk_alias::RepeatX, density::TerrainAdjustment, position::ChunkPos};
     use horizon_world::worldgen::structure::{
         Mirror, Rotation, StructureTemplate,
         legacy::{TemplateHandler, TemplatePiece},
         processor::ProcessorList,
         start::{Piece, StructureDef, StructureKind},
     };
+
+    /// A chunk across an aliased edge refers to the stored start, and is inside it at the
+    /// alias of the position beside the start.
+    #[test]
+    fn a_structure_across_an_aliased_edge_holds_the_position() {
+        let mut template = StructureTemplate::empty();
+        template.size = [9, 7, 13];
+        let piece = TemplatePiece::new(
+            "minecraft:fortress",
+            "minecraft:fortress/with_mast",
+            Arc::new(template),
+            [-8, 90, 0],
+            Rotation::None,
+            Mirror::None,
+            [4, 0, 15],
+            Arc::new(ProcessorList::default()),
+            true,
+            Vec::new(),
+            TemplateHandler::Plain,
+        );
+        let def = StructureDef {
+            name: "minecraft:fortress".into(),
+            kind: StructureKind::Unsupported("test".into()),
+            biomes: Default::default(),
+            step: 0,
+            terrain: TerrainAdjustment::None,
+            enhanced_terrain: None,
+        };
+        let start = Arc::new(StructureStart::new(
+            0,
+            &def,
+            ChunkPos::new(0, 0),
+            vec![Piece::Legacy(Box::new(piece))],
+        ));
+        let mut chunk = Chunk::empty(63, 0);
+        chunk.structure_refs = vec![(Arc::from("minecraft:fortress"), (0, 0))];
+        let alias = LevelAlias::new(Some(Arc::new(RepeatX(64))));
+        // Stored x 1020 is x -4 beside the start; queried there or at a further alias.
+        for x in [1020, -4, 2044] {
+            let starts = |_, _| Some(vec![start.clone()]);
+            let found = reaching(&chunk, [x, 92, 4], &alias, &|_| true, &starts).unwrap();
+            assert!(found.len() == 1 && found[0].in_piece && found[0].in_box, "{x}");
+            // The starts the chunk keeps answer the same, asked at any alias of the chunk.
+            let made = |_, _| vec![start.clone()];
+            let kept = ChunkStarts::of((x >> 4, 0), &chunk, &alias, &|_| true, &made);
+            assert_eq!(kept.reaching([x, 92, 4]), found, "{x}");
+        }
+    }
 
     /// `getStructureWithPieceAt` reads a piece where it was placed, with no start box gate: a
     /// shipwreck that settled below the box it was made in holds the blocks of its hull there,
@@ -277,7 +381,7 @@ mod tests {
         ));
         let mut chunk = Chunk::empty(home.x, home.z);
         chunk.structure_refs = vec![(Arc::from("minecraft:shipwreck"), (home.x, home.z))];
-        let at = |pos| reaching(&chunk, pos, &|_| true, &|_, _| Some(vec![start.clone()])).unwrap();
+        let at = |pos| reaching(&chunk, pos, &LevelAlias::NONE, &|_| true, &|_, _| Some(vec![start.clone()])).unwrap();
         let reach = |in_box, in_piece| {
             vec![Reach {
                 name: "minecraft:shipwreck".into(),
@@ -285,8 +389,16 @@ mod tests {
                 in_piece,
             }]
         };
-        assert_eq!(at([100, 60, 200]), reach(false, true), "in the settled hull");
-        assert_eq!(at([100, 90, 200]), reach(true, false), "in the box it left, in no piece");
+        assert_eq!(
+            at([100, 60, 200]),
+            reach(false, true),
+            "in the settled hull"
+        );
+        assert_eq!(
+            at([100, 90, 200]),
+            reach(true, false),
+            "in the box it left, in no piece"
+        );
         assert_eq!(at([100, 80, 200]), Vec::new(), "between the two");
     }
 
@@ -298,6 +410,9 @@ mod tests {
         fn bounding_box(&self) -> BoundingBox {
             let dy = self.0.load(std::sync::atomic::Ordering::Relaxed);
             self.1.moved([0, dy, 0])
+        }
+        fn settles(&self) -> bool {
+            true
         }
         fn type_name(&self) -> &'static str {
             "test:settling"
@@ -398,7 +513,7 @@ mod tests {
         let not_other = |id: &str| id != "test:other";
         for wanted in [&all as &dyn Fn(&str) -> bool, &not_other] {
             lift.store(0, Ordering::Relaxed);
-            let kept = ChunkStarts::of((cx, cz), &chunk, wanted, &starts);
+            let kept = ChunkStarts::of((cx, cz), &chunk, &LevelAlias::NONE, wanted, &starts);
             let names: Vec<&str> = kept.starts.iter().map(|(s, _)| s.name.as_str()).collect();
             let mut expected = vec![
                 "test:village",
@@ -418,14 +533,16 @@ mod tests {
                     for z in -48..-32 {
                         for y in [39, 40, 55, 60, 64, 65, 70, 80, 85, 90, 91] {
                             let pos = [x, y, z];
-                            let full = reaching(&chunk, pos, wanted, &|x, z| Some(starts(x, z)));
+                            let full = reaching(&chunk, pos, &LevelAlias::NONE, wanted, &|x, z| {
+                                Some(starts(x, z))
+                            });
                             assert_eq!(kept.reaching(pos), full.unwrap(), "{pos:?} at {dy}");
                         }
                     }
                 }
             }
         }
-        let kept = ChunkStarts::of((cx, cz), &chunk, &all, &starts);
+        let kept = ChunkStarts::of((cx, cz), &chunk, &LevelAlias::NONE, &all, &starts);
         let reach = |name: &str, in_box, in_piece| Reach {
             name: name.into(),
             in_box,
@@ -437,5 +554,59 @@ mod tests {
         lift.store(0, Ordering::Relaxed);
         let merged = kept.reaching([42, 64, -45]);
         assert_eq!(merged[0], reach("test:village", true, true), "{merged:?}");
+    }
+
+    /// A piece that cannot settle is in no piece outside its made box,
+    /// however the start's inflated box reaches: the margin the terrain
+    /// adjustment adds reads `in_box` only, and below that nothing.
+    #[test]
+    fn an_unsettled_piece_is_found_only_inside_its_made_box() {
+        let mut template = StructureTemplate::empty();
+        template.size = [9, 7, 13];
+        let piece = TemplatePiece::new(
+            "minecraft:fortress",
+            "minecraft:fortress/with_mast",
+            Arc::new(template),
+            [100, 90, 200],
+            Rotation::None,
+            Mirror::None,
+            [4, 0, 15],
+            Arc::new(ProcessorList::default()),
+            true,
+            Vec::new(),
+            TemplateHandler::Plain,
+        );
+        let def = StructureDef {
+            name: "minecraft:fortress".into(),
+            kind: StructureKind::Unsupported("test".into()),
+            biomes: Default::default(),
+            step: 0,
+            terrain: TerrainAdjustment::BeardBox,
+            enhanced_terrain: None,
+        };
+        let home = ChunkPos::new(100 >> 4, 200 >> 4);
+        let start = Arc::new(StructureStart::new(
+            0,
+            &def,
+            home,
+            vec![Piece::Legacy(Box::new(piece))],
+        ));
+        let mut chunk = Chunk::empty(home.x, home.z);
+        chunk.structure_refs = vec![(Arc::from("minecraft:fortress"), (home.x, home.z))];
+        let at = |pos| reaching(&chunk, pos, &LevelAlias::NONE, &|_| true, &|_, _| Some(vec![start.clone()])).unwrap();
+        let reach = |in_box, in_piece| {
+            vec![Reach {
+                name: "minecraft:fortress".into(),
+                in_box,
+                in_piece,
+            }]
+        };
+        assert_eq!(at([100, 92, 200]), reach(true, true), "in the piece");
+        assert_eq!(
+            at([100, 80, 200]),
+            reach(true, false),
+            "in the inflated margin only"
+        );
+        assert_eq!(at([100, 60, 200]), Vec::new(), "below the inflated box");
     }
 }

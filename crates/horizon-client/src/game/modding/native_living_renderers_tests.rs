@@ -20,6 +20,7 @@ use std::sync::{
 struct Heard {
     events: Vec<String>,
     cancel: Vec<u32>,
+    posed: Vec<u32>,
 }
 
 type Shared = Arc<Mutex<Heard>>;
@@ -250,6 +251,13 @@ impl Hooks for Scene {
             .events
             .push(format!("living_post {}", event.entity.id));
     }
+    fn living_model_posed(
+        &self,
+        _: &dyn mod_api::LoopContext,
+        event: &mut mod_api::LivingModelPosedEvent<'_>,
+    ) {
+        self.heard.lock().unwrap().posed.push(event.entity.id);
+    }
 }
 
 /// The camera, south of the entity and looking at it.
@@ -277,7 +285,7 @@ fn frame(game: &mut Game<'_>, kind: &str, id: u32) -> Vec<Vertex> {
     game.mobs.push(mob);
     game.prepare_entity_culling(glam::DVec3::ZERO);
     let mut out = Vec::new();
-    game.mob_geometry(CAMERA, 1.0, &mut out);
+    game.joined_geometry(CAMERA, 1.0, None, &mut out, &mut Vec::new());
     out
 }
 
@@ -459,11 +467,12 @@ fn physical_hand_and_worn_armor_follow_the_custom_model() {
                     0xFFFF_FFFF,
                     0,
                 ),
+                // A trimmed piece's glint is on its trim alone (`armor_glint_overlays`).
                 (
                     "entity/equipment/humanoid/iron",
                     &[440.0, 450.0],
                     0xFFFF_FFFF,
-                    ARMOR_GLINT,
+                    0,
                 ),
                 (trim.as_str(), &[440.0, 450.0], 0xFFFF_FFFF, ARMOR_GLINT),
             ] {
@@ -479,13 +488,19 @@ fn physical_hand_and_worn_armor_follow_the_custom_model() {
                 assert!(
                     heights
                         .iter()
-                        .all(|y| hits.iter().any(|v| (above(v) - y).abs() < 0.5))
+                        .all(|y| hits.iter().any(|v| (above(v) - y).abs() < 0.5)),
+                    "{texture} is missing at one of {heights:?}"
                 );
-                assert!(hits.iter().all(|v| {
-                    heights.iter().any(|y| (above(v) - y).abs() < 0.5)
-                        && v.color == color
-                        && v.layer == overlay
-                }));
+                let wrong = hits.iter().find(|v| {
+                    !heights.iter().any(|y| (above(v) - y).abs() < 0.5)
+                        || v.color != color
+                        || v.layer != overlay
+                });
+                assert!(
+                    wrong.is_none(),
+                    "{texture}, {heights:?}, {color:#X}, {overlay}: {:?}",
+                    wrong.map(|v| (above(v), v.color, v.layer))
+                );
                 if overlay == ARMOR_GLINT {
                     assert!(hits.iter().any(|v| v.glint_uv != [0.0; 2]));
                 }
@@ -551,7 +566,7 @@ fn an_invisible_sulfur_cube_carrying_a_block_runs_a_registered_renderer() {
             game.mobs.push(cube);
             game.prepare_entity_culling(glam::DVec3::ZERO);
             let mut out = Vec::new();
-            game.mob_geometry(CAMERA, 1.0, &mut out);
+            game.joined_geometry(CAMERA, 1.0, None, &mut out, &mut Vec::new());
             assert_eq!(
                 quads(&out),
                 [100.0],
@@ -599,6 +614,37 @@ fn a_screens_entity_keeps_the_layers_beside_a_registered_renderer() {
             assert_eq!(heard.len(), 2, "{heard:?}");
             assert!(heard[0].starts_with("renderer 93 "), "{heard:?}");
             assert_eq!(heard[1], "layer 93 parts false");
+        },
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_screens_local_player_draw_reports_the_server_id_to_living_model_posed() {
+    in_scene(
+        "a_screens_local_player_draw_reports_the_server_id_to_living_model_posed",
+        |game, heard, _| {
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                )
+                .expect("a player"),
+            );
+            game.player.as_mut().expect("a player").entity_id = 77;
+            let kind = game.res.player_type().clone().expect("a player type");
+            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+            // The local player's own model as a screen draws it: synthetic id 0.
+            let local = Mob::new(0, kind, at, 0.0);
+            let mut out = Vec::new();
+            game.gui_entity_geometry(&local, &mut out);
+            assert!(!out.is_empty(), "the player model draws");
+            let posed = heard.lock().unwrap().posed.clone();
+            assert!(!posed.is_empty(), "a posed body reports to the listener");
+            assert!(
+                posed.iter().all(|&id| id == 77),
+                "the synthetic id 0 is told as the server id: {posed:?}"
+            );
         },
     );
 }
@@ -692,6 +738,40 @@ fn own_yaw_is_independent_of_body_rotation_across_a_wrap() {
         assert_eq!(state.yaw, 360.0); // The shortest interpolation reaches 0 degrees modulo 360.
         assert_eq!(state.living.unwrap().body_rot, 40.0);
         assert_eq!(state.living.unwrap().y_rot, 40.0);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn entity_transform_carries_the_pose_at_the_partial_tick() {
+    super::native_entity_refs::tests::with_client_game(|game| {
+        let kind = game
+            .res
+            .mob_types()
+            .get("minecraft:zombie")
+            .unwrap()
+            .clone();
+        let mut mob = Mob::new(
+            97,
+            kind,
+            horizon_core::geometry::Vec3::new(10.5, 64.0, 0.5),
+            10.0,
+        );
+        mob.previous = horizon_core::geometry::Vec3::new(8.5, 62.0, 0.5);
+        mob.previous_yaw = 350.0;
+        mob.head_pitch = 20.0;
+        mob.previous_head_pitch = -10.0;
+        let state = super::native_mob_draw::entity_render_state(&mob, 97, 0.5);
+        // The transform a draw hands beside the state: the current and
+        // previous pose, and the pose smoothed to the frame at its partial tick.
+        let transform = horizon_client::mobs::render::entity_transform(&mob);
+        assert_eq!(transform.position, [10.5, 64.0, 0.5]);
+        assert_eq!(transform.previous_position, [8.5, 62.0, 0.5]);
+        assert_eq!(transform.position_at(0.5), [9.5, 63.0, 0.5]);
+        assert_eq!(transform.rotation, [10.0, 20.0]);
+        assert_eq!(transform.previous_rotation, Some([350.0, -10.0]));
+        // Yaw takes the short way round the wrap; pitch goes straight, as the state's.
+        assert_eq!(transform.rotation_at(0.5), [state.yaw, state.pitch]);
     });
 }
 

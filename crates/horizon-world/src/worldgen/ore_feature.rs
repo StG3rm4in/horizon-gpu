@@ -11,7 +11,11 @@ use super::{
 };
 use crate::heightmap::HeightmapType;
 use crate::registry::BlockStateId;
-use horizon_core::{geometry::Direction, random::RandomSource};
+use horizon_core::{
+    geometry::Direction,
+    jmath::{ceil_i32, floor_i32, floor_i64},
+    random::RandomSource,
+};
 
 #[derive(Clone, Debug)]
 pub struct ScatteredOreFeature {
@@ -91,7 +95,11 @@ impl ScatteredOreFeature {
                         }
                     }
                     if exposed {
-                        continue;
+                        // 26.4 `AbstractOreFeature.checkAirExposure`: the
+                        // first matching target decides the attempt, so an
+                        // air-exposed match ends it instead of falling
+                        // through to later targets.
+                        break;
                     }
                 }
                 world
@@ -192,16 +200,24 @@ impl OreFeature {
     ) -> Result<OreAttempt, FeatureExecutionError<W::Error>> {
         let blob = self.blob(random, origin)?;
         let found = column_under(world, blob.start, blob.size_xz)?;
+        let mut segment = 0.0;
         if found {
+            let ends = blob.ends();
             let start = spheres.len();
             spheres.resize(start + self.size as usize, [0f64; 4]);
-            self.spheres(random, &blob, &mut spheres[start..]);
+            self.spheres(random, &blob, ends, &mut spheres[start..]);
+            segment = blob.segment(ends, self.size);
         }
         Ok(OreAttempt {
             start: blob.start,
             size_xz: blob.size_xz,
             size_y: blob.size_y,
             found,
+            segment,
+            level: [
+                world.min_y().map_err(FeatureExecutionError::Query)?,
+                world.max_y().map_err(FeatureExecutionError::Query)?,
+            ],
         })
     }
     /// Whether the column search of a predicted attempt finds a column in `world` as it is now.
@@ -213,7 +229,7 @@ impl OreFeature {
     }
     /// `do_place`'s cell tests and writes for a blob whose cells are given by rows: the box cell
     /// (x, y, z) from the blob's start is in it when bit z of `rows[x * size_y + y]` is set. For a
-    /// `plannable` ore only (the cells are not visited in `do_place`'s order), as `place_cell`
+    /// `plannable` ore only (the cells are not visited in `do_place`'s order), as `do_place`
     /// with no air check: the first target whose rule matches is written.
     pub fn place_cells<W: FeatureWorld + PlacementContext>(
         &self,
@@ -270,24 +286,25 @@ impl OreFeature {
     /// pushed them (to check other ways of working them out); None when a cell leaves the box.
     pub fn blob_rows(spheres: &[[f64; 4]], attempt: &OreAttempt) -> Option<Vec<u32>> {
         let mut data = spheres.to_vec();
-        prune_spheres(&mut data);
+        prune_spheres(&mut data, attempt.segment);
         let (sx, sy) = (attempt.size_xz, attempt.size_y);
+        let [x_start, y_start, z_start] = attempt.start;
+        let columns =
+            TestedColumns::new::<()>(&data, [x_start, z_start], sx, attempt.level).ok()?;
         let mut rows = vec![0u32; (sx.max(0) * sy.max(0)) as usize];
-        let mut squares = SphereSquares::default();
-        for sphere in data {
-            if sphere[3] < 0.0 {
-                continue;
-            }
-            squares
-                .each_cell(sphere, attempt.start, |[x, y, z]| {
-                    let b = [0, 1, 2].map(|i| [x, y, z][i].wrapping_sub(attempt.start[i]));
-                    if b.iter().any(|&v| v < 0) || b[0] >= sx || b[1] >= sy || b[2] >= sx.min(32) {
-                        return Err(());
+        for x in 0..sx {
+            for z in 0..sx {
+                let Some((low, high)) = columns.at(x, z) else {
+                    continue;
+                };
+                for y in low..=high {
+                    let y = y.wrapping_sub(y_start);
+                    if y < 0 || y >= sy || z >= 32 {
+                        return None;
                     }
-                    rows[(b[0] * sy + b[1]) as usize] |= 1 << b[2];
-                    Ok(())
-                })
-                .ok()?;
+                    rows[(x * sy + y) as usize] |= 1 << z;
+                }
+            }
         }
         Some(rows)
     }
@@ -325,11 +342,15 @@ impl OreFeature {
             size_y: 2 * (2 + max_radius),
         })
     }
-    /// `do_place`'s spheres `[x, y, z, r]` before pruning, one `next_double` each.
-    fn spheres(&self, random: &mut impl RandomSource, blob: &Blob, data: &mut [[f64; 4]]) {
-        // The blob's ends, needed only once a column under it is found
-        // (most attempts high in To The Max's tall range find none).
-        let [x0, x1, z0, z1] = blob.ends();
+    /// `do_place`'s spheres `[x, y, z, r]` before pruning, one `next_double` each. `ends` are
+    /// the blob's ([`Blob::ends`]).
+    fn spheres(
+        &self,
+        random: &mut impl RandomSource,
+        blob: &Blob,
+        [x0, x1, z0, z1]: [f64; 4],
+        data: &mut [[f64; 4]],
+    ) {
         let [y0, y1] = blob.y;
         for (i, entry) in data.iter_mut().enumerate() {
             let step = i as f32 / self.size as f32;
@@ -350,136 +371,122 @@ impl OreFeature {
         blob: &Blob,
     ) -> Result<bool, FeatureExecutionError<W::Error>> {
         let size = self.size as usize;
-        // Vanilla ore sizes are <= 64 and their bitsets fit in <= 64 words.
+        // The decoder bounds the number of spheres at 64.
         let mut data_stack = [[0f64; 4]; 64];
-        let mut data_heap = Vec::new();
-        let data: &mut [[f64; 4]] = if size <= data_stack.len() {
-            &mut data_stack[..size]
-        } else {
-            data_heap.resize(size, [0f64; 4]);
-            &mut data_heap
-        };
-        self.spheres(random, blob, data);
-        prune_spheres(data);
-        let [x_start, y_start, z_start] = blob.start;
-        let (size_xz, size_y) = (blob.size_xz, blob.size_y);
-        let tested_len = (size_xz as usize) * (size_y as usize) * (size_xz as usize);
-        let tested_words = tested_len.div_ceil(64);
-        let mut tested_stack = [0u64; 64];
-        let mut tested_heap = Vec::new();
-        let tested: &mut [u64] = if tested_words <= tested_stack.len() {
-            &mut tested_stack[..tested_words]
-        } else {
-            tested_heap.resize(tested_words, 0u64);
-            &mut tested_heap
-        };
+        let data = &mut data_stack[..size];
+        // The blob's ends, needed only once a column under it is found
+        // (most attempts high in To The Max's tall range find none).
+        let ends = blob.ends();
+        self.spheres(random, blob, ends, data);
+        prune_spheres(data, blob.segment(ends, self.size));
+        // 26.4 first reduces every surviving sphere to a per-column Y
+        // interval (the sqrt/floor/ceil form below), then tests every cell
+        // in those intervals through one bulk section access: cells in the
+        // gaps between spheres of a column are tested too, and the first
+        // target whose rule matches decides the cell (placed, or skipped
+        // when its air check fails).
+        let level_min = world.min_y().map_err(FeatureExecutionError::Query)?;
+        let level_max = world.max_y().map_err(FeatureExecutionError::Query)?;
+        let [x_start, _, z_start] = blob.start;
+        let columns = TestedColumns::new::<W::Error>(
+            data,
+            [x_start, z_start],
+            blob.size_xz,
+            [level_min, level_max],
+        )?;
+        let overall = columns.overall;
         let mut placed = 0;
         let mut matches = TargetMemo::default();
-        let mut squares = SphereSquares::default();
-        for &sphere in &*data {
-            if sphere[3] < 0.0 {
-                continue;
-            }
-            squares.each_cell(sphere, blob.start, |[x, y, z]| {
-                if world
-                    .outside_build_height(y)
-                    .map_err(FeatureExecutionError::Query)?
-                {
-                    return Ok(());
-                }
-                let index = i64::from(x.wrapping_sub(x_start))
-                    + i64::from(y.wrapping_sub(y_start)) * i64::from(size_xz)
-                    + i64::from(z.wrapping_sub(z_start)) * i64::from(size_xz) * i64::from(size_y);
-                // The sphere bounds keep indices inside the native BitSet.
-                let Some(index) = usize::try_from(index).ok().filter(|&i| i < tested_len) else {
-                    return Err(FeatureExecutionError::WorkLimit);
-                };
-                let (word, bit) = (&mut tested[index / 64], 1u64 << (index % 64));
-                if *word & bit != 0 {
-                    return Ok(());
-                }
-                *word |= bit;
-                if self.place_cell(world, random, [x, y, z], &mut matches)? {
-                    placed += 1;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(placed > 0)
-    }
-    /// One cell of a blob, tested once: whether it may be written, then the first target rule
-    /// that matches it (and passes the air check) writes it. Whether it was written.
-    fn place_cell<W: FeatureWorld + PlacementContext>(
-        &self,
-        world: &mut W,
-        random: &mut impl RandomSource,
-        p: [i32; 3],
-        matches: &mut TargetMemo,
-    ) -> Result<bool, FeatureExecutionError<W::Error>> {
-        if !world
-            .ensure_can_write(p)
-            .map_err(FeatureExecutionError::Query)?
-        {
-            return Ok(false);
-        }
-        let Some(state) = world
-            .section_block(p)
-            .map_err(FeatureExecutionError::Query)?
-        else {
-            return Ok(false);
-        };
-        let matched = match &self.heights {
-            Some(heights) => {
-                let ranges = heights.iter().enumerate().fold(0u64, |m, (i, &(lo, hi))| {
-                    m | u64::from(lo <= p[1] && p[1] <= hi) << i
-                });
-                matches.get(state, ranges, || {
-                    self.targets
-                        .iter()
-                        .enumerate()
-                        .fold(0u32, |m, (i, (rule, _))| {
-                            m | u32::from(rule.test(state, p, random)) << i
-                        })
-                })
-            }
-            None => u32::MAX,
-        };
-        for (i, (rule, target)) in self.targets.iter().enumerate() {
-            if self.heights.is_some() {
-                if matched >> i & 1 == 0 {
+        for x_off in overall[0]..=overall[1] {
+            let x = x_start.wrapping_add(x_off);
+            for z_off in overall[2]..=overall[3] {
+                let Some((lo, hi)) = columns.at(x_off, z_off) else {
                     continue;
-                }
-            } else if !rule.test(state, p, random) {
-                continue;
-            }
-            if !skip_air_check(random, self.discard) {
-                let mut exposed = false;
-                for direction in Direction::ALL {
-                    let n = direction.normal();
-                    let q = std::array::from_fn(|i| p[i].wrapping_add(n[i]));
-                    let neighbor = world
-                        .section_block(q)
+                };
+                let z = z_start.wrapping_add(z_off);
+                let can_write = world
+                    .ensure_can_write([x, lo, z])
+                    .map_err(FeatureExecutionError::Query)?
+                    && (lo == hi
+                        || world
+                            .ensure_can_write([x, hi, z])
+                            .map_err(FeatureExecutionError::Query)?);
+                for y in lo..=hi {
+                    let p = [x, y, z];
+                    if !can_write
+                        && !world
+                            .ensure_can_write(p)
+                            .map_err(FeatureExecutionError::Query)?
+                    {
+                        continue;
+                    }
+                    let Some(state) = world
+                        .section_block(p)
                         .map_err(FeatureExecutionError::Query)?
-                        .unwrap_or(self.air[0]);
-                    if self.air.contains(&neighbor) {
-                        exposed = true;
+                    else {
+                        continue;
+                    };
+                    let matched = match &self.heights {
+                        Some(heights) => {
+                            let ranges =
+                                heights.iter().enumerate().fold(0u64, |m, (i, &(lo, hi))| {
+                                    m | u64::from(lo <= p[1] && p[1] <= hi) << i
+                                });
+                            matches.get(state, ranges, || {
+                                self.targets
+                                    .iter()
+                                    .enumerate()
+                                    .fold(0u32, |m, (i, (rule, _))| {
+                                        m | u32::from(rule.test(state, p, random)) << i
+                                    })
+                            })
+                        }
+                        None => u32::MAX,
+                    };
+                    for (i, (rule, target)) in self.targets.iter().enumerate() {
+                        if self.heights.is_some() {
+                            if matched >> i & 1 == 0 {
+                                continue;
+                            }
+                        } else if !rule.test(state, p, random) {
+                            continue;
+                        }
+                        if skip_air_check(random, self.discard) {
+                            world
+                                .set_section_block(p, *target)
+                                .map_err(FeatureExecutionError::Query)?;
+                            placed += 1;
+                        } else {
+                            let mut exposed = false;
+                            for direction in Direction::ALL {
+                                let n = direction.normal();
+                                let q = std::array::from_fn(|i| p[i].wrapping_add(n[i]));
+                                let neighbor = world
+                                    .section_block(q)
+                                    .map_err(FeatureExecutionError::Query)?
+                                    .unwrap_or(self.air[0]);
+                                if self.air.contains(&neighbor) {
+                                    exposed = true;
+                                    break;
+                                }
+                            }
+                            if !exposed {
+                                world
+                                    .set_section_block(p, *target)
+                                    .map_err(FeatureExecutionError::Query)?;
+                                placed += 1;
+                            }
+                        }
                         break;
                     }
                 }
-                if exposed {
-                    continue;
-                }
             }
-            world
-                .set_section_block(p, *target)
-                .map_err(FeatureExecutionError::Query)?;
-            return Ok(true);
         }
-        Ok(false)
+        Ok(placed > 0)
     }
 }
 /// One attempt of a planned ore ([`OreFeature::predict`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OreAttempt {
     /// The blob's box: its lowest corner, then its X and Z size and its Y size.
     pub start: [i32; 3],
@@ -487,6 +494,11 @@ pub struct OreAttempt {
     pub size_y: i32,
     /// The column search found a column: the blob was placed, with `size` spheres.
     pub found: bool,
+    /// The distance the pruning takes between the centres of two neighbouring spheres (0 for a
+    /// blob that was not placed).
+    pub segment: f64,
+    /// The level's lowest and highest Y, which the cells of each sphere are clamped to.
+    pub level: [i32; 2],
 }
 /// One attempt's blob before its spheres are drawn.
 struct Blob {
@@ -513,6 +525,19 @@ impl Blob {
             oz - cos * self.spread,
         ]
     }
+    /// 26.4 approximates each pair's centre distance as the index gap
+    /// times the whole segment length over the sphere count, instead of
+    /// measuring between the lerped centres: that length over that count.
+    fn segment(&self, [x0, x1, z0, z1]: [f64; 4], size: i32) -> f64 {
+        if size == 0 {
+            return 0.0;
+        }
+        let [y0, y1] = self.y;
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let dz = z1 - z0;
+        (dx * dx + dy * dy + dz * dz).sqrt() / size as f64
+    }
 }
 /// OreFeature.place's search for a column under a blob: an OCEAN_FLOOR_WG height at or above the
 /// box's lowest Y, over its columns.
@@ -532,8 +557,8 @@ fn column_under<W: FeatureWorld + PlacementContext>(
     {
         return Ok(found);
     }
-    for x in 0..=size_xz {
-        for z in 0..=size_xz {
+    for x in 0..size_xz {
+        for z in 0..size_xz {
             let (px, pz) = (x_start.wrapping_add(x), z_start.wrapping_add(z));
             let floor = world
                 .height(HeightmapType::OceanFloorWg, px, pz)
@@ -546,111 +571,174 @@ fn column_under<W: FeatureWorld + PlacementContext>(
     Ok(false)
 }
 /// do_place's pruning: of two spheres, the bigger one removes the other (radius -1) when the
-/// difference of their radii exceeds the distance of their centres.
-fn prune_spheres(data: &mut [[f64; 4]]) {
+/// difference of their radii exceeds the distance of their centres, taken as the gap of their
+/// indices times `segment` ([`Blob::segment`]).
+fn prune_spheres(data: &mut [[f64; 4]], segment: f64) {
     let size = data.len();
+    let mut max_radius = 0.0f64;
+    for &[_, _, _, r] in &*data {
+        if r > max_radius {
+            max_radius = r;
+        }
+    }
     for i1 in 0..size.saturating_sub(1) {
         if data[i1][3] <= 0.0 {
             continue;
         }
+        let r1 = data[i1][3];
         for i2 in i1 + 1..size {
             if data[i2][3] <= 0.0 {
                 continue;
             }
-            let dx = data[i1][0] - data[i2][0];
-            let dy = data[i1][1] - data[i2][1];
-            let dz = data[i1][2] - data[i2][2];
-            let dr = data[i1][3] - data[i2][3];
-            if dr * dr > dx * dx + dy * dy + dz * dz {
+            let d = (i2 - i1) as f64 * segment;
+            let dr = r1 - data[i2][3];
+            if dr * dr > d * d {
                 if dr > 0.0 {
                     data[i2][3] = -1.0;
                 } else {
                     data[i1][3] = -1.0;
+                    break;
                 }
+            }
+            if d > max_radius {
+                break;
             }
         }
     }
 }
-/// The cells OreFeature.doPlace tests for one sphere `[x, y, z, r]` of a
-/// blob: those of the sphere's box (clamped below to the blob's `start`)
-/// whose `xd * xd + yd * yd + zd * zd` is under 1, in vanilla's x, y, z order.
-///
-/// Along one axis, `d * d` depends on that coordinate alone, so each axis's
-/// squares are worked out once per sphere with vanilla's expression, and
-/// every sum is bit for bit vanilla's. Along an axis the squares fall and then
-/// rise (each step rounds a monotonic function, as does adding a fixed sum),
-/// so the cells of a row that pass form one run around the smallest square:
-/// it is found from there outwards, and the cells outside the sphere are
-/// never visited.
-#[derive(Default)]
-struct SphereSquares {
-    axes: [Vec<f64>; 3],
+/// The cells `doPlace` tests in a blob's box, as one Y interval per column: from the lowest cell
+/// of any of its spheres there to the highest.
+struct TestedColumns {
+    size_xz: i32,
+    /// Per column, `x * size_xz + z`: `i32::MAX` when no sphere has a cell there.
+    min: Vec<i32>,
+    max: Vec<i32>,
+    /// The box of the columns the spheres' boxes cover: x low, x high, z low, z high.
+    overall: [i32; 4],
 }
-impl SphereSquares {
-    fn each_cell<E>(
-        &mut self,
-        [xx, yy, zz, r]: [f64; 4],
-        start: [i32; 3],
-        mut cell: impl FnMut([i32; 3]) -> Result<(), E>,
-    ) -> Result<(), E> {
-        let centre = [xx, yy, zz];
-        let mut from = [0; 3];
-        let mut lowest = [0; 3];
-        for axis in 0..3 {
-            let low = ((centre[axis] - r).floor() as i32).max(start[axis]);
-            let high = ((centre[axis] + r).floor() as i32).max(low);
-            let squares = &mut self.axes[axis];
-            squares.clear();
-            squares.extend((low..=high).map(|v| {
-                let d = (f64::from(v) + 0.5 - centre[axis]) / r;
-                d * d
-            }));
-            from[axis] = low;
-            lowest[axis] = (0..squares.len())
-                .min_by(|&a, &b| squares[a].total_cmp(&squares[b]))
-                .unwrap_or(0);
-        }
-        let [xs, ys, zs] = &self.axes;
-        // Vanilla's `xd * xd >= 1.0` is `0.0 + xd * xd >= 1.0`: a square is
-        // never negative zero, and adding zero to it rounds nothing.
-        let Some((x_low, x_high)) = pass_run(xs, lowest[0], 0.0) else {
-            return Ok(());
-        };
-        for i in x_low..=x_high {
-            let xd2 = xs[i];
-            let Some((y_low, y_high)) = pass_run(ys, lowest[1], xd2) else {
+impl TestedColumns {
+    fn new<E>(
+        data: &[[f64; 4]],
+        [x_start, z_start]: [i32; 2],
+        size_xz: i32,
+        [level_min, level_max]: [i32; 2],
+    ) -> Result<Self, FeatureExecutionError<E>> {
+        let x_bound = x_start.wrapping_add(size_xz).wrapping_sub(1);
+        let z_bound = z_start.wrapping_add(size_xz).wrapping_sub(1);
+        let cells_xz = (size_xz as usize)
+            .checked_mul(size_xz as usize)
+            .ok_or(FeatureExecutionError::WorkLimit)?;
+        let mut tested_min = vec![i32::MAX; cells_xz];
+        let mut tested_max = vec![i32::MIN; cells_xz];
+        let mut overall = [size_xz, -1, size_xz, -1];
+        for &sphere in data {
+            if sphere[3] < 0.0 {
                 continue;
-            };
-            for j in y_low..=y_high {
-                let xy = xd2 + ys[j];
-                let Some((z_low, z_high)) = pass_run(zs, lowest[2], xy) else {
-                    continue;
-                };
-                for k in z_low..=z_high {
-                    cell([from[0] + i as i32, from[1] + j as i32, from[2] + k as i32])?;
+            }
+            let (x_lo, x_hi, z_lo, z_hi) = sphere_box(sphere, x_start, z_start, x_bound, z_bound)
+                .ok_or(FeatureExecutionError::InvalidState)?;
+            overall[0] = overall[0].min(x_lo.wrapping_sub(x_start));
+            overall[1] = overall[1].max(x_hi.wrapping_sub(x_start));
+            overall[2] = overall[2].min(z_lo.wrapping_sub(z_start));
+            overall[3] = overall[3].max(z_hi.wrapping_sub(z_start));
+            for x in x_lo..=x_hi {
+                for z in z_lo..=z_hi {
+                    let Some((y_lo, y_hi)) =
+                        sphere_column_range(sphere, x, z, level_min, level_max)
+                    else {
+                        continue;
+                    };
+                    let index = ((x.wrapping_sub(x_start))
+                        .wrapping_mul(size_xz)
+                        .wrapping_add(z.wrapping_sub(z_start)))
+                        as usize;
+                    if y_lo < tested_min[index] {
+                        tested_min[index] = y_lo;
+                    }
+                    if y_hi > tested_max[index] {
+                        tested_max[index] = y_hi;
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(Self {
+            size_xz,
+            min: tested_min,
+            max: tested_max,
+            overall,
+        })
+    }
+    /// The Y interval of the column (x, z) of the box, if a sphere has a cell there.
+    #[inline]
+    fn at(&self, x: i32, z: i32) -> Option<(i32, i32)> {
+        let index = x.wrapping_mul(self.size_xz).wrapping_add(z) as usize;
+        let low = self.min[index];
+        (low != i32::MAX).then(|| (low, self.max[index]))
     }
 }
-/// The run of `squares` around index `lowest` (a smallest one) where vanilla's
-/// `base + square >= 1.0` fails, or None when even the smallest reaches 1.
-/// The sums are never NaN (a sphere's radius is at least 0.5), so failing
-/// that test is being under 1.
-fn pass_run(squares: &[f64], lowest: usize, base: f64) -> Option<(usize, usize)> {
-    let passes = |i: usize| base + squares[i] < 1.0;
-    if !passes(lowest) {
+/// The clamped box `doPlace` scans for one sphere `[x, y, z, r]`: the
+/// floored centre-minus-radius corner raised to the blob start, and the
+/// floored centre-plus-radius corner clamped into it (Java
+/// `Math.clamp(long, int, int)`, which throws on an inverted range; here an
+/// empty box is an invalid state). Returns `(x_lo, x_hi, z_lo, z_hi)`.
+fn sphere_box(
+    [cx, _, cz, r]: [f64; 4],
+    x_start: i32,
+    z_start: i32,
+    x_bound: i32,
+    z_bound: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let x_lo = floor_i32(cx - r).max(x_start);
+    let z_lo = floor_i32(cz - r).max(z_start);
+    if x_lo > x_bound || z_lo > z_bound {
         return None;
     }
-    let (mut low, mut high) = (lowest, lowest);
-    while low > 0 && passes(low - 1) {
-        low -= 1;
+    let clamp = |value: f64, min: i32, max: i32| -> i32 {
+        let value = floor_i64(value);
+        if value < min as i64 {
+            min
+        } else if value > max as i64 {
+            max
+        } else {
+            value as i32
+        }
+    };
+    Some((
+        x_lo,
+        clamp(cx + r, x_lo, x_bound),
+        z_lo,
+        clamp(cz + r, z_lo, z_bound),
+    ))
+}
+
+/// The Y interval `doPlace` derives for one sphere `[cx, cy, cz, r]` at
+/// column `(x, z)`, or None when the column misses the sphere: with
+/// `dy = sqrt(r^2 - dx^2 - dz^2)` over cell-centre offsets, the cells whose
+/// centre offset lies strictly inside `dy`, via `floor(cy - 0.5 - dy) + 1`
+/// to `ceil(cy - 0.5 + dy) - 1`, clamped to the level height.
+fn sphere_column_range(
+    [cx, cy, cz, r]: [f64; 4],
+    x: i32,
+    z: i32,
+    level_min: i32,
+    level_max: i32,
+) -> Option<(i32, i32)> {
+    let dx = f64::from(x) + 0.5 - cx;
+    let rem_x = r * r - dx * dx;
+    if rem_x <= 0.0 {
+        return None;
     }
-    while high + 1 < squares.len() && passes(high + 1) {
-        high += 1;
+    let dz = f64::from(z) + 0.5 - cz;
+    let rem_xz = rem_x - dz * dz;
+    if rem_xz <= 0.0 {
+        return None;
     }
-    Some((low, high))
+    let dy = rem_xz.sqrt();
+    // Not `f64::floor`/`ceil`: libm calls on a baseline x86-64 build, two per
+    // column of every sphere.
+    let y_lo = floor_i32(cy - 0.5 - dy).wrapping_add(1).max(level_min);
+    let y_hi = ceil_i32(cy - 0.5 + dy).wrapping_sub(1).min(level_max);
+    (y_lo <= y_hi).then_some((y_lo, y_hi))
 }
 /// Recent (state, Y ranges) -> matching targets of a pure-rule ore.
 #[derive(Default)]
@@ -658,17 +746,26 @@ struct TargetMemo {
     entries: [(u32, u64, u32); 8],
     len: usize,
     next: usize,
+    /// The last answered (state, ranges): a Z run asks for it again per cell.
+    last: Option<(u32, u64, u32)>,
 }
 impl TargetMemo {
     fn get(&mut self, state: BlockStateId, ranges: u64, compute: impl FnOnce() -> u32) -> u32 {
         let key = (state.0, ranges);
+        if let Some((s, r, v)) = self.last
+            && (s, r) == key
+        {
+            return v;
+        }
         if let Some(e) = self.entries[..self.len].iter().find(|e| (e.0, e.1) == key) {
+            self.last = Some((key.0, key.1, e.2));
             return e.2;
         }
         let value = compute();
         self.entries[self.next] = (key.0, key.1, value);
         self.next = (self.next + 1) % self.entries.len();
         self.len = (self.len + 1).min(self.entries.len());
+        self.last = Some((key.0, key.1, value));
         value
     }
 }
@@ -684,42 +781,14 @@ fn skip_air_check(random: &mut impl RandomSource, discard: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::SphereSquares;
+    use super::sphere_column_range;
 
-    /// OreFeature.doPlace's loops over one sphere's whole box, as vanilla
-    /// writes them: the cells it goes on to test.
-    fn box_scan([xx, yy, zz, r]: [f64; 4], [x_start, y_start, z_start]: [i32; 3]) -> Vec<[i32; 3]> {
-        let x_min = ((xx - r).floor() as i32).max(x_start);
-        let y_min = ((yy - r).floor() as i32).max(y_start);
-        let z_min = ((zz - r).floor() as i32).max(z_start);
-        let x_max = ((xx + r).floor() as i32).max(x_min);
-        let y_max = ((yy + r).floor() as i32).max(y_min);
-        let z_max = ((zz + r).floor() as i32).max(z_min);
-        let mut cells = Vec::new();
-        for x in x_min..=x_max {
-            let xd = (f64::from(x) + 0.5 - xx) / r;
-            if xd * xd >= 1.0 {
-                continue;
-            }
-            for y in y_min..=y_max {
-                let yd = (f64::from(y) + 0.5 - yy) / r;
-                if xd * xd + yd * yd >= 1.0 {
-                    continue;
-                }
-                for z in z_min..=z_max {
-                    let zd = (f64::from(z) + 0.5 - zz) / r;
-                    if xd * xd + yd * yd + zd * zd >= 1.0 {
-                        continue;
-                    }
-                    cells.push([x, y, z]);
-                }
-            }
-        }
-        cells
-    }
-
+    /// The derived Y interval of a sphere column holds exactly the cells
+    /// whose centre offset squared sums below r^2 (away from the boundary,
+    /// where the sqrt/floor/ceil derivation and the direct sum can round
+    /// differently), for random spheres.
     #[test]
-    fn a_sphere_visits_exactly_the_cells_vanillas_box_scan_tests() {
+    fn sphere_column_range_matches_the_sphere_equation() {
         // SplitMix64: any fixed spread of spheres will do.
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut unit = move || {
@@ -729,43 +798,35 @@ mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             ((z ^ (z >> 31)) >> 11) as f64 / (1_u64 << 53) as f64
         };
-        let mut squares = SphereSquares::default();
-        let mut visited = 0;
+        let mut checked = 0usize;
         for _ in 0..20_000 {
-            // Centres and radii on whole and half blocks put cells exactly on
-            // the sphere's edge, where a sum is exactly 1.
-            let mut sphere = [0.0; 4];
             let r = 0.5 + unit() * 4.0;
-            sphere[3] = if unit() < 0.3 {
-                (r * 2.0).round() / 2.0
-            } else {
-                r
-            };
-            let mut start = [0; 3];
-            for axis in 0..3 {
-                let c = (unit() - 0.5) * 80_000.0;
-                sphere[axis] = match (unit() * 3.0) as u32 {
-                    0 => c.floor(),
-                    1 => c.floor() + 0.5,
-                    _ => c,
-                };
-                // Sometimes the blob's start cuts the sphere's box.
-                start[axis] = (sphere[axis] - sphere[3]).floor() as i32 + (unit() * 5.0) as i32 - 1;
+            let sphere = [
+                unit() * 40.0 - 20.0,
+                unit() * 40.0 - 20.0,
+                unit() * 40.0 - 20.0,
+                r,
+            ];
+            let [cx, cy, cz] = [sphere[0], sphere[1], sphere[2]];
+            for x in (cx - r - 1.0).floor() as i32..=(cx + r + 1.0).ceil() as i32 {
+                for z in (cz - r - 1.0).floor() as i32..=(cz + r + 1.0).ceil() as i32 {
+                    let range = sphere_column_range(sphere, x, z, i32::MIN / 2, i32::MAX / 2);
+                    let dx = f64::from(x) + 0.5 - cx;
+                    let dz = f64::from(z) + 0.5 - cz;
+                    for y in (cy - r - 1.0).floor() as i32..=(cy + r + 1.0).ceil() as i32 {
+                        let dy = f64::from(y) + 0.5 - cy;
+                        let sum = dx * dx + dy * dy + dz * dz;
+                        if (sum - r * r).abs() < 1e-9 {
+                            continue;
+                        }
+                        let inside = sum < r * r;
+                        let in_range = range.is_some_and(|(lo, hi)| y >= lo && y <= hi);
+                        assert_eq!(in_range, inside, "sphere {sphere:?} cell ({x}, {y}, {z})");
+                        checked += 1;
+                    }
+                }
             }
-            let mut cells = Vec::new();
-            squares
-                .each_cell::<()>(sphere, start, |p| {
-                    cells.push(p);
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(
-                cells,
-                box_scan(sphere, start),
-                "sphere {sphere:?}, start {start:?}"
-            );
-            visited += cells.len();
         }
-        assert!(visited > 100_000, "only {visited} cells");
+        assert!(checked > 100_000, "only {checked} cells");
     }
 }

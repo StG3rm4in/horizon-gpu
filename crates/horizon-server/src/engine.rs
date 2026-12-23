@@ -5,7 +5,7 @@
 use horizon_platform::mod_package::runtime_leases::Claim;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use horizon_platform::mod_package::{holder, runtime_leases, selection::LaunchArguments};
-use horizon_server_launch::config::Entities;
+use horizon_server_launch::config::{Entities, ParallelTick, Regions};
 use std::process::Command;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -152,9 +152,10 @@ pub fn spawn(
     resources: &Path,
     dir: &Path,
     low_memory: bool,
-    parallel_tick: bool,
+    parallel_tick: ParallelTick,
     worker_threads: u32,
     entities: &Entities,
+    regions: &Regions,
     transfers: Option<&str>,
 ) -> Result<(Child, Vec<Claim>), String> {
     let mut command = command(
@@ -165,6 +166,7 @@ pub fn spawn(
         parallel_tick,
         worker_threads,
         entities,
+        regions,
         transfers,
     )
     .map_err(|e| format!("{}: {e}", program.display()))?;
@@ -233,9 +235,10 @@ fn command(
     resources: &Path,
     dir: &Path,
     low_memory: bool,
-    parallel_tick: bool,
+    parallel_tick: ParallelTick,
     worker_threads: u32,
     entities: &Entities,
+    regions: &Regions,
     transfers: Option<&str>,
 ) -> std::io::Result<Command> {
     let mut command = horizon_server_launch::command_with_transfers(
@@ -243,9 +246,26 @@ fn command(
     )?;
     command.env("HORIZON_SUPERVISED", "1");
     // `[engine] parallel_tick`: the game's switch, for a host that cannot set its environment. Off leaves
-    // the variable alone, so one the operator set still works.
-    if parallel_tick {
-        command.env("HORIZON_PARALLEL_TICK", "1");
+    // the variable alone, so one the operator set still works; Auto hands the decision to the game's own
+    // machine, which then shares only the heavy ticks.
+    match parallel_tick {
+        ParallelTick::Off => {}
+        ParallelTick::On => {
+            command.env("HORIZON_PARALLEL_TICK", "1");
+        }
+        ParallelTick::Auto => {
+            command.env("HORIZON_PARALLEL_TICK", "auto");
+        }
+    }
+    // `[regions] enabled`: region ticking has a switch of its own (`HORIZON_REGIONS`), which `parallel_tick` alone
+    // never turns on. It runs on the parallel tick's helpers, so it turns that on too.
+    // A variable the operator already set wins, so `HORIZON_PARALLEL_TICK=0` or `HORIZON_REGIONS=0` still turn it off.
+    if regions.enabled {
+        for (name, value) in [("HORIZON_REGIONS", "1"), ("HORIZON_PARALLEL_TICK", "1")] {
+            if std::env::var_os(name).is_none() {
+                command.env(name, value);
+            }
+        }
     }
     // `[engine] worker_threads`: the threads the game's pools share out, the chunk workers one fewer. 0 leaves
     // the variable alone (the machine's count, or one the operator set).
@@ -396,9 +416,10 @@ mod tests {
                 &dir,
                 &dir,
                 low_memory,
-                false,
+                ParallelTick::Off,
                 0,
                 &Entities::default(),
+                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -423,9 +444,10 @@ mod tests {
                 &dir,
                 &dir,
                 false,
-                false,
+                ParallelTick::Off,
                 worker_threads,
                 &Entities::default(),
+                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -438,8 +460,10 @@ mod tests {
         assert_eq!(threads(0), None);
     }
 
+    /// `[engine] parallel_tick` reaches the game as its variable: nothing for Off (so one the operator
+    /// set still applies), `1` for On and `auto` for Auto, which the game then decides itself.
     #[test]
-    fn parallel_tick_reaches_the_game_only_when_it_is_on() {
+    fn parallel_tick_reaches_the_game_only_when_it_is_set() {
         let switch = |parallel_tick| {
             let dir = std::env::temp_dir();
             let command = command(
@@ -450,6 +474,7 @@ mod tests {
                 parallel_tick,
                 0,
                 &Entities::default(),
+                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -458,8 +483,48 @@ mod tests {
                 .find(|(k, _)| *k == "HORIZON_PARALLEL_TICK")
                 .and_then(|(_, v)| v.map(|v| v.to_owned()))
         };
-        assert_eq!(switch(true).as_deref(), Some(std::ffi::OsStr::new("1")));
-        assert_eq!(switch(false), None);
+        assert_eq!(switch(ParallelTick::Off), None);
+        assert_eq!(
+            switch(ParallelTick::On).as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            switch(ParallelTick::Auto).as_deref(),
+            Some(std::ffi::OsStr::new("auto"))
+        );
+    }
+
+    #[test]
+    fn regions_reach_the_game_only_when_they_are_on() {
+        let env = |regions: Regions, name: &str| {
+            let dir = std::env::temp_dir();
+            let command = command(
+                Path::new("horizon-client"),
+                &dir,
+                &dir,
+                false,
+                ParallelTick::Off,
+                0,
+                &Entities::default(),
+                &regions,
+                None,
+            )
+            .unwrap();
+            command
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        let on = Regions {
+            enabled: true,
+            ..Regions::default()
+        };
+        assert_eq!(
+            env(on.clone(), "HORIZON_PARALLEL_TICK").as_deref(),
+            Some("1")
+        );
+        assert_eq!(env(on, "HORIZON_REGIONS").as_deref(), Some("1"));
+        assert_eq!(env(Regions::default(), "HORIZON_REGIONS"), None);
     }
 
     #[test]
@@ -471,9 +536,10 @@ mod tests {
                 &dir,
                 &dir,
                 false,
-                false,
+                ParallelTick::Off,
                 0,
                 &entities,
+                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -526,9 +592,10 @@ mod tests {
                 &dir,
                 &dir,
                 false,
-                false,
+                ParallelTick::Off,
                 0,
                 &Entities::default(),
+                &Regions::default(),
                 transfers,
             )
             .unwrap();
@@ -682,9 +749,10 @@ mod tests {
                 &root.join("res"),
                 &server,
                 false,
-                false,
+                ParallelTick::Off,
                 0,
                 &Entities::default(),
+                &Regions::default(),
                 None,
             ) {
                 Err(e) if e.contains("Text file busy") && tries < 50 => {

@@ -28,9 +28,20 @@ mod impact;
 /// The table a catch rolls where no mod's fishing medium names one.
 const FISHING_TABLE: &str = "minecraft:gameplay/fishing";
 
+/// Resolve the loot table a catch rolls against the currently loaded loot data:
+/// the medium's table if it still exists, otherwise the vanilla fishing table.
+fn catch_loot_table<'a>(
+    loot: &horizon_world::loot::LootData,
+    medium: Option<&'a HookMedium>,
+) -> &'a str {
+    medium
+        .and_then(|m| m.loot_table.as_deref())
+        .filter(|table| loot.has_table(table))
+        .unwrap_or(FISHING_TABLE)
+}
+
 /// `FishingHook.retrieve`: the table's named random sequence, or the level
 /// random when a datapack table does not name one.
-#[allow(clippy::too_many_arguments)]
 fn fishing_loot(
     loot: &horizon_world::loot::LootData,
     table: &str,
@@ -71,11 +82,14 @@ pub(super) struct Hook {
     pub(super) caster: Option<u32>,
     pub(super) caster_generation: horizon_client::join_seq::JoinSeq,
     /// Its entity id, which a server's players track it under.
-    id: u32,
+    pub(super) id: u32,
     pub(super) position: Vec3,
     pub(super) previous: Vec3,
     velocity: Vec3,
     state: State,
+    /// `Projectile.leftOwner`: set once the bobber has cleared the angler's
+    /// vehicle tree, which it may hit from then on.
+    left_owner: bool,
     last_deflected_by: Option<u32>,
     needs_sync: bool,
     tick_count: i32,
@@ -94,6 +108,7 @@ pub(super) struct Hook {
     medium: Option<HookMedium>,
     /// The position a server's update put it heading for.
     lerp: HookLerp,
+    pub(in crate::game) base: super::native_entity_base::EntityBaseState,
     pub(super) random: EntityRandom,
 }
 /// What a hook keeps of the mod's fishing medium it floats in.
@@ -206,6 +221,10 @@ fn pull_item(item: &mut horizon_client::entities::ItemEntity, delta: Vec3) {
     item.needs_sync = true;
 }
 /// `FishingHook.pullEntity`: add a tenth of the vector from the hook to its owner.
+/// The entity event `FishingHook.retrieve` broadcasts when it pulls what the
+/// hook holds (`handleEntityEvent` runs `pullEntity` on the client).
+pub(super) const HOOK_PULL_EVENT: i8 = 31;
+
 fn pull_hooked(velocity: Vec3, hook: Vec3, owner: Vec3) -> Vec3 {
     Vec3::new(
         velocity.x + (owner.x - hook.x) * 0.1,
@@ -214,13 +233,16 @@ fn pull_hooked(velocity: Vec3, hook: Vec3, owner: Vec3) -> Vec3 {
     )
 }
 /// Minecarts a hook can catch. `AbstractMinecart.isPickable` is true while the
-/// cart exists, and `Projectile.canHitEntity` skips the vehicle the owner rides.
+/// cart exists, and `Projectile.canHitEntity` skips anything sharing the
+/// owner's root vehicle (`Entity.isPassengerOfSameVehicle`), which the
+/// caller supplies as `shares_root` so a cart slot-linked under the owner's
+/// vehicle is skipped too.
 fn minecart_hook_targets<'a>(
     carts: impl Iterator<Item = &'a super::minecarts::Minecart> + 'a,
-    own_vehicle: Option<u32>,
+    shares_root: impl Fn((u32, Option<u32>)) -> bool + 'a,
 ) -> impl Iterator<Item = (u32, Aabb)> + 'a {
     carts
-        .filter(move |c| Some(c.id) != own_vehicle)
+        .filter(move |c| !shares_root((c.id, None)))
         .map(|c| (c.id, c.bounds()))
 }
 horizon_mod_runtime::impl_attachment_lifetime!(Hook);
@@ -234,6 +256,91 @@ impl horizon_client::join_seq::Joined for Hook {
     }
 }
 impl Hook {
+    /// Construct the hook with the rod's effect bonuses and the
+    /// angler's aim.
+    fn cast(
+        id: u32,
+        eye: Vec3,
+        feet: Vec3,
+        rotation: (f32, f32),
+        enchantments: &horizon_items::enchant::Enchantments,
+        rod: &ItemStack,
+        level_random: &mut LevelRandom,
+        entity_random: &mut EntityRandom,
+    ) -> Self {
+        // FishingRodItem.use: the angler is THIS_ENTITY in both effects,
+        // with ORIGIN the angler's position (`entityContext`).
+        let ctx = horizon_items::enchant::EffectContext {
+            this: Some("minecraft:player"),
+            origin: Some([feet.x, feet.y, feet.z]),
+            ..Default::default()
+        };
+        let lure = (enchantments
+            .modify_entity_value(
+                rod,
+                "minecraft:fishing_time_reduction",
+                &ctx,
+                level_random,
+                entity_random,
+                0.0,
+            )
+            .max(0.0)
+            * 20.0) as i32;
+        let luck = (enchantments.modify_entity_value(
+            rod,
+            "minecraft:fishing_luck_bonus",
+            &ctx,
+            level_random,
+            entity_random,
+            0.0,
+        ) as i32)
+            .max(0);
+        let (y_sin, y_cos, dir_y) = cast_direction(rotation.0, rotation.1);
+        // snapTo(x, getEyeY(), z): the hook's feet start at the owner's eye.
+        let start = Vec3::new(
+            eye.x - f64::from(y_sin) * 0.3,
+            eye.y,
+            eye.z - f64::from(y_cos) * 0.3,
+        );
+        // The hook's own random (`Entity.random`).
+        let mut random = EntityRandom::own(random_source::entity());
+        let uuid = horizon_client::save::insecure_uuid(&mut random);
+        // FishingHook's second random is reseeded from UUID/game time on
+        // use, but its construction still takes its own unique seed.
+        let _synchronized = random_source::create();
+        let v = cast_velocity(y_sin, y_cos, dir_y, &mut random);
+        Self {
+            uuid,
+            attachment_lifetime: Default::default(),
+            join: horizon_client::join_seq::JoinSeq::UNJOINED,
+            caster: None,
+            caster_generation: horizon_client::join_seq::JoinSeq::UNJOINED,
+            id,
+            position: start,
+            previous: start,
+            velocity: v,
+            state: State::Flying,
+            left_owner: false,
+            last_deflected_by: None,
+            needs_sync: false,
+            tick_count: 0,
+            life: 0,
+            on_ground: false,
+            nibble: 0,
+            time_until_lured: 0,
+            time_until_hooked: 0,
+            fish_angle: 0.0,
+            out_of_water: 0,
+            open_water: true,
+            luck,
+            lure,
+            medium: None,
+            lerp: HookLerp::default(),
+            base: Default::default(),
+            random,
+        }
+    }
+
     fn hit_entity(&mut self, id: u32, deflects: bool) -> EntityCollision {
         if deflects {
             let first = self.last_deflected_by != Some(id);
@@ -247,6 +354,17 @@ impl Hook {
         self.state = State::Hooked(id);
         self.velocity = Vec3::ZERO;
         EntityCollision::Hooked
+    }
+
+    /// The world border's branch of `Projectile.hitTargetOrDeflectSelf`
+    /// (`FishingHook.shouldBounceOnWorldBorder`): `deflect(REVERSE, 0.2)`,
+    /// one draw from its random, and no `onHit`: the cast comes back at a
+    /// tenth of its speed and doesn't land outside.
+    fn border_bounce(&mut self) {
+        let (velocity, _) =
+            horizon_client::projectiles::border_bounce(self.velocity, &mut self.random);
+        self.velocity = velocity;
+        self.needs_sync = true;
     }
 
     pub(super) fn bounds(&self) -> Aabb {
@@ -295,6 +413,44 @@ fn rebound(velocity: Vec3, hit: Vec3, at: Vec3) -> Vec3 {
     velocity.normalize().scale(hit.distance_squared(at))
 }
 impl Game<'_> {
+    /// `Entity.saveWithoutId` of the bobber `h`: `FishingHook.addAdditionalSaveData`
+    /// adds nothing, so its compound is the common entity fields alone. The
+    /// rotation and fall distance it isn't tracked with here are left out.
+    fn hook_nbt(&self, h: &Hook) -> horizon_core::nbt::Tag {
+        use horizon_core::nbt::Tag;
+        let raw = self.persist.raw.get(&h.id);
+        let mut tag = horizon_client::entity_nbt::entity_base_tag(
+            "minecraft:fishing_bobber",
+            h.position,
+            h.velocity,
+            [0.0; 2],
+            h.uuid,
+            raw,
+        );
+        if let Tag::Compound(map) = &mut tag {
+            map.remove(&"Rotation".into());
+            map.remove(&"fall_distance".into());
+            // `(short) remainingFireTicks`: the cast wraps, as for the other projectiles.
+            map.insert("Fire".into(), Tag::Short(h.base.fire_ticks as i16));
+            map.insert("OnGround".into(), Tag::Byte(i8::from(h.on_ground)));
+            map.insert(
+                "Invulnerable".into(),
+                Tag::Byte(i8::from(h.base.invulnerable)),
+            );
+            for (key, flag) in [
+                ("Silent", h.base.silent),
+                ("Glowing", h.base.glowing),
+                ("NoGravity", h.base.no_gravity),
+            ] {
+                if flag {
+                    map.insert(key.into(), Tag::Byte(1));
+                } else {
+                    map.remove(&key.into());
+                }
+            }
+        }
+        tag
+    }
     /// Run real `catchingFish` states for the vanilla differential harness.
     pub(super) fn fishing_tick_reference(&mut self) -> Vec<serde_json::Value> {
         self.world.weather.raining = false;
@@ -323,12 +479,7 @@ impl Game<'_> {
     }
     /// Exercise the actual rod-use path with a table without a named sequence.
     pub(super) fn fishing_fallback_reference(&mut self) -> Vec<serde_json::Value> {
-        let rod = ItemStack {
-            item: Arc::from("minecraft:fishing_rod"),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let rod = ItemStack::new("minecraft:fishing_rod", 1);
         let mut rows = Vec::new();
         for seed in [0_i64, 1, 42, 123456789, -1] {
             let position = self.player.as_ref().expect("harness player").position;
@@ -387,12 +538,9 @@ impl Game<'_> {
         let x = f64::from(block[0]) + 0.5;
         let z = f64::from(block[2]) + 0.5;
         self.player.as_mut().unwrap().position = Vec3::new(x, 300.0, z - 2.0);
-        let old_offhand = self.offhand.replace(ItemStack {
-            item: Arc::from("minecraft:fishing_rod"),
-            count: 1,
-            damage: 0,
-            extra: None,
-        });
+        let old_offhand = self
+            .offhand
+            .replace(ItemStack::new("minecraft:fishing_rod", 1));
         let old_hook = self.hook.extract();
         self.world.weather.raining = false;
         let mut rows = Vec::new();
@@ -459,9 +607,17 @@ impl Game<'_> {
             .get(&stack.item)
             .is_some_and(|i| i.is("minecraft:fishing_rod"))
     }
+    /// Whether `stack` acts as a cast fishing rod (`fishing_rod_cast`).
+    pub(super) fn can_cast_rod(&self, stack: &ItemStack) -> bool {
+        self.stack_can_perform(
+            stack,
+            super::item_abilities::ability::FISHING_ROD_CAST,
+            self.is_rod(stack),
+        )
+    }
     fn holds_rod(&self) -> bool {
-        self.held().is_some_and(|s| self.is_rod(s))
-            || self.offhand.as_ref().is_some_and(|s| self.is_rod(s))
+        self.held().is_some_and(|s| self.can_cast_rod(s))
+            || self.offhand.as_ref().is_some_and(|s| self.can_cast_rod(s))
     }
     /// `FishingRodItem.use`.
     pub(super) fn use_fishing_rod(&mut self, stack: &ItemStack) -> bool {
@@ -484,7 +640,7 @@ impl Game<'_> {
                 return true;
             }
         }
-        let Some(p) = self.player.as_ref() else {
+        let Some(p) = self.player.as_mut() else {
             return false;
         };
         let at = [p.position.x, p.position.y, p.position.z];
@@ -513,54 +669,23 @@ impl Game<'_> {
                 0.5,
                 pitch,
             );
-            // FishingHook(player, level, luck, lureSpeed)
-            let lure = stack.enchantment_level("minecraft:lure") as i32 * 5 * 20;
-            let luck = stack.enchantment_level("minecraft:luck_of_the_sea") as i32;
-            let (yaw, pitch) = (self.yaw, self.pitch);
-            let (y_sin, y_cos, dir_y) = cast_direction(yaw, pitch);
-            let eye_y = p.position.y + f64::from(p.dimensions.eye_height);
-            // snapTo(x, getEyeY(), z): the hook's feet start at the owner's eye.
-            let start = Vec3::new(
-                p.position.x - f64::from(y_sin) * 0.3,
-                eye_y,
-                p.position.z - f64::from(y_cos) * 0.3,
-            );
-            // The hook's own random (`Entity.random`).
-            let mut random = EntityRandom::own(random_source::entity());
-            let uuid = horizon_client::save::insecure_uuid(&mut random);
-            // FishingHook's second random is reseeded from UUID/game time on
-            // use, but its construction still takes its own unique seed.
-            let _synchronized = random_source::create();
-            let v = cast_velocity(y_sin, y_cos, dir_y, &mut random);
             self.next_entity += 1;
-            self.install_fishing_hook(Hook {
-                uuid,
-                attachment_lifetime: Default::default(),
-                join: horizon_client::join_seq::JoinSeq::UNJOINED,
-                caster: None,
-                caster_generation: horizon_client::join_seq::JoinSeq::UNJOINED,
-                id: self.next_entity,
-                position: start,
-                previous: start,
-                velocity: v,
-                state: State::Flying,
-                last_deflected_by: None,
-                needs_sync: false,
-                tick_count: 0,
-                life: 0,
-                on_ground: false,
-                nibble: 0,
-                time_until_lured: 0,
-                time_until_hooked: 0,
-                fish_angle: 0.0,
-                out_of_water: 0,
-                open_water: true,
-                luck,
-                lure,
-                medium: None,
-                lerp: HookLerp::default(),
-                random,
-            });
+            let eye = Vec3::new(
+                p.position.x,
+                p.position.y + f64::from(p.dimensions.eye_height),
+                p.position.z,
+            );
+            let hook = Hook::cast(
+                self.next_entity,
+                eye,
+                p.position,
+                (self.yaw, self.pitch),
+                &world_stations!(self).enchantments,
+                stack,
+                &mut self.world.random,
+                &mut p.random,
+            );
+            self.install_fishing_hook(hook);
             // FishingRodItem.use counts a cast, not a reel-in.
             self.award_stat("used", &stack.item, 1);
             self.use_vibration(stack, "minecraft:item_interact_start");
@@ -568,7 +693,22 @@ impl Game<'_> {
         self.swing_arm();
         true
     }
-    /// The boat the hook's owner rides (`Entity.isPassengerOfSameVehicle`).
+    /// The hook's owner and the vehicle it rides, for
+    /// `Projectile.canHitEntity`'s root-vehicle comparison
+    /// (`Entity.isPassengerOfSameVehicle`): the acting guest when a guest's
+    /// hook is flying, else this player.
+    fn hook_owner(&self) -> (u32, Option<u32>) {
+        let id = match self.lan_acting {
+            None => self.own_entity_id() as u32,
+            Some(conn) => self
+                .lan
+                .as_ref()
+                .and_then(|h| h.hub.guests.iter().find(|g| g.conn == conn))
+                .map_or(0, |g| g.entity_id as u32),
+        };
+        (id, self.own_vehicle())
+    }
+    /// The vehicle the hook's owner rides directly.
     fn own_vehicle(&self) -> Option<u32> {
         match self.lan_acting {
             None => self.riding,
@@ -580,6 +720,107 @@ impl Game<'_> {
                     .and_then(|g| g.vehicle)
             }),
         }
+    }
+    /// The vehicle `id` rides directly, from every place a hook target or an
+    /// intermediate vehicle can keep it: a mob's mount (resident or retained
+    /// off-level), an armor stand's vehicle, a player's ride, or the saved
+    /// passenger slots linking a boat, minecart or primed TNT under its
+    /// vehicle (`link_loaded_passenger`).
+    fn hook_direct_vehicle(&self, id: u32) -> Option<u32> {
+        if let Some(vehicle) = self.mob_object(id).and_then(|m| m.mount) {
+            return Some(vehicle);
+        }
+        if let Some(vehicle) = self
+            .resident_entities
+            .general
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.mount)
+        {
+            return Some(vehicle);
+        }
+        if let Some(vehicle) = self
+            .armor_stands
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.vehicle)
+        {
+            return Some(vehicle);
+        }
+        if let Some(host) = self.lan.as_ref()
+            && let Some(vehicle) = host
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.entity_id as u32 == id)
+                .and_then(|g| g.vehicle)
+        {
+            return Some(vehicle);
+        }
+        if id != 0
+            && u32::try_from(self.own_entity_id()).ok() == Some(id)
+            && let Some(vehicle) = self.riding
+        {
+            return Some(vehicle);
+        }
+        self.slot_passenger_vehicle(id)
+    }
+    /// `Entity.getRootVehicle` of the entity `own_id` riding `vehicle`, over
+    /// every list above: the bottom of its stack (itself when it rides
+    /// nothing), following non-mob intermediates instead of stopping at
+    /// them. The bound only guards a broken loop: an acyclic stack is at
+    /// most as deep as the entities and vehicles there are.
+    fn hook_root_vehicle(&self, own_id: u32, vehicle: Option<u32>) -> u32 {
+        let bound = self.mobs.len()
+            + self.armor_stands.len()
+            + self.boats.len()
+            + self.carts.len()
+            + self.tnts.len()
+            + self.creatures.hook_targets.len()
+            + self.persist.off_level.len()
+            + self.persist.passenger_slots.len()
+            + 2;
+        let (mut root, mut next) = (own_id, vehicle.or_else(|| self.hook_direct_vehicle(own_id)));
+        for _ in 0..=bound {
+            let Some(v) = next else { break };
+            root = v;
+            next = self.hook_direct_vehicle(v);
+        }
+        root
+    }
+    /// Whether `reach` touches the angler or a pickable entity `in_tree`
+    /// (`ItemEntity` is not pickable).
+    fn hook_tree_near(&self, reach: Aabb, in_tree: &impl Fn((u32, Option<u32>)) -> bool) -> bool {
+        let acting = self.lan_acting;
+        self.player_view()
+            .is_some_and(|p| p.bounds.intersects(reach))
+            || self.mobs.iter().any(|m| {
+                m.alive() && m.bounds().intersects(reach) && in_tree((m.id, m.mount))
+            })
+            || self
+                .creatures
+                .hook_targets
+                .iter()
+                .any(|t| t.conn != acting && t.bounds.intersects(reach) && in_tree((t.id, None)))
+            || self.armor_stands.iter().any(|a| {
+                a.health > 0.0
+                    && !a.marker
+                    && a.bounds().intersects(reach)
+                    && in_tree((a.id, a.vehicle))
+            })
+            || self
+                .boats
+                .iter()
+                .any(|b| b.bounds().intersects(reach) && in_tree((b.id, None)))
+            || self
+                .carts
+                .iter()
+                .any(|c| c.bounds().intersects(reach) && in_tree((c.id, None)))
+            || self
+                .tnts
+                .iter()
+                .any(|t| t.id != 0 && t.bounds().intersects(reach) && in_tree((t.id, None)))
     }
     /// `FishingHook.retrieve`: the rod damage it costs.
     fn retrieve_hook(&mut self, rod: &ItemStack) -> u32 {
@@ -628,14 +869,10 @@ impl Game<'_> {
                     .hook_pulls
                     .push((id, Vec3::new(d.x * 0.1, d.y * 0.1, d.z * 0.1)));
             }
-            // CriteriaTriggers.FISHING_ROD_HOOKED with no items.
-            let hooked = self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
-                .map(|m| self.mob_entity(m));
-            if let Some(hooked) = hooked {
-                self.trigger_fishing_rod_hooked(rod, &hooked, &[]);
+            // CriteriaTriggers.FISHING_ROD_HOOKED with no items, whatever
+            // the hook is in.
+            if let Some((hooked, stack)) = self.hooked_entity_view(id) {
+                self.trigger_fishing_rod_hooked(rod, &hooked, stack.as_ref(), &[]);
             }
             // `hookedIn instanceof ItemEntity ? 3 : 5`.
             damage = if hooked_item { 3 } else { 5 };
@@ -655,11 +892,7 @@ impl Game<'_> {
             // explicit random source. LootContext uses the table's sequence,
             // or the level random if the table has no sequence.
             let luck = hook.luck as f32 + owner_luck;
-            let table = hook
-                .medium
-                .as_ref()
-                .and_then(|m| m.loot_table.as_deref())
-                .unwrap_or(FISHING_TABLE);
+            let table = catch_loot_table(&loot, hook.medium.as_ref());
             let items = fishing_loot(
                 &loot,
                 table,
@@ -674,6 +907,7 @@ impl Game<'_> {
                 .into_iter()
                 .map(|stack| {
                     let mut item = ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: Arc::from(stack.item.as_str()),
                         count: stack.count.max(1) as u32,
                         damage: stack.damage.max(0) as u32,
@@ -727,7 +961,17 @@ impl Game<'_> {
                 fishing_open_water: Some(hook.open_water),
                 ..Default::default()
             };
-            self.trigger_fishing_rod_hooked(rod, &bobber, &caught);
+            self.trigger_fishing_rod_hooked(rod, &bobber, None, &caught);
+            if self.provenance_on() {
+                let actor = self.provenance_player_actor(self.lan_acting_uuid);
+                let at = bobber.position.map(|v| v.floor() as i32);
+                self.provenance_minted(
+                    &mut caught,
+                    horizon_core::provenance::MintSource::Fishing,
+                    actor,
+                    at,
+                );
+            }
             for item in caught.iter().cloned() {
                 let fish = self
                     .res
@@ -973,6 +1217,7 @@ impl Game<'_> {
             speed: [speed; 3],
             count: count as i32,
             randomization: 0,
+            force: false,
         });
     }
     /// `FishingHook.tick`.
@@ -1051,42 +1296,84 @@ impl Game<'_> {
                 // segment so a fast hook cannot tunnel or catch through a wall.
                 let to = h.position.add_vector(h.velocity);
                 let block_hit = self.hook_block_hit(h.position, to);
-                let entity_end = block_hit.map_or(to, |hit| hit.location);
+                // `clipIncludingBorder`: a cast that would leave the world
+                // border stops on it, and entities past it are out of reach.
+                let block_end = block_hit.map_or(to, |hit| hit.location);
+                let border = self.hook_border_stop(h.position, block_end);
+                let entity_end = border.map_or(block_end, |b| b.at);
+                let block_hit = block_hit.filter(|_| border.is_none());
                 let owner = self.lan_acting;
-                let own_vehicle = self.own_vehicle();
+                let hook_owner = self.hook_owner();
+                // `Projectile.canHitEntity`: nothing sharing the owner's
+                // root vehicle is hit — not the vehicle itself, nor a fellow
+                // passenger on it, nor the owner. A target's own vehicle is
+                // its direct one where it has one (a stand's, a guest's), and
+                // the root walk follows non-mob intermediates (a stand, a
+                // slot-linked boat/cart/TNT) instead of stopping at them.
+                let owner_root = self.hook_root_vehicle(hook_owner.0, hook_owner.1);
+                let in_tree = |target: (u32, Option<u32>)| {
+                    self.hook_root_vehicle(target.0, target.1) == owner_root
+                };
+                // `Projectile.checkLeftOwner`, before the move: the rule above
+                // holds only until the bobber's box, grown by its motion and by
+                // 1, touches nothing pickable in the angler's vehicle tree.
+                if !h.left_owner {
+                    let reach = h
+                        .bounds()
+                        .expand_towards(h.velocity)
+                        .inflate(Vec3::new(1.0, 1.0, 1.0));
+                    h.left_owner = !self.hook_tree_near(reach, &in_tree);
+                }
+                let left_owner = h.left_owner;
+                let shares_root = |target: (u32, Option<u32>)| !left_owner && in_tree(target);
+                let guest_vehicle = |conn: Option<u32>| {
+                    conn.and_then(|c| {
+                        self.lan
+                            .as_ref()
+                            .and_then(|h| h.hub.guests.iter().find(|g| g.conn == c))
+                            .and_then(|g| g.vehicle)
+                    })
+                };
                 let hit = first_entity_hit(
                     h.position,
                     entity_end,
                     entity_hit_margin(h.tick_count),
                     self.mobs
                         .iter()
-                        .filter(|m| m.alive() && Some(m.id) != own_vehicle)
+                        .filter(|m| m.alive() && !shares_root((m.id, m.mount)))
                         .map(|m| (m.id, m.bounds()))
                         .chain(
                             self.creatures
                                 .hook_targets
                                 .iter()
-                                .filter(|t| t.conn != owner)
+                                .filter(|t| {
+                                    t.conn != owner && !shares_root((t.id, guest_vehicle(t.conn)))
+                                })
                                 .map(|t| (t.id, t.bounds)),
                         )
                         .chain(
                             self.armor_stands
                                 .iter()
-                                .filter(|a| a.health > 0.0 && !a.marker)
+                                .filter(|a| {
+                                    a.health > 0.0 && !a.marker && !shares_root((a.id, a.vehicle))
+                                })
                                 .map(|a| (a.id, a.bounds())),
                         )
                         .chain(
                             self.boats
                                 .iter()
-                                .filter(|b| Some(b.id) != own_vehicle)
+                                .filter(|b| !shares_root((b.id, None)))
                                 .map(|b| (b.id, b.bounds())),
                         )
-                        .chain(minecart_hook_targets(self.carts.iter(), own_vehicle))
+                        .chain(minecart_hook_targets(self.carts.iter(), &shares_root))
+                        // `FishingHook.canHitEntity` exempts a live ItemEntity
+                        // from the root-vehicle rule: a dropped item is hooked
+                        // even where it shares the owner's root vehicle.
                         .chain(self.dropped.iter().map(|i| (i.id, i.bounds())))
                         .chain(
                             self.tnts
                                 .iter()
-                                .filter(|t| t.id != 0)
+                                .filter(|t| t.id != 0 && !shares_root((t.id, None)))
                                 .map(|t| (t.id, t.bounds())),
                         ),
                 );
@@ -1137,6 +1424,7 @@ impl Game<'_> {
                     }
                 } else if let Some(hit) = block_hit.filter(|_| !canceled && hit.is_none()) {
                     let projectile = ProjectileHitter {
+                        id: h.id,
                         owner: Some(horizon_client::mobs::Who::Player),
                         guest: self.lan_acting,
                         arrow: false,
@@ -1150,7 +1438,13 @@ impl Game<'_> {
                     {
                         log::error!("fishing block impact: {error}");
                     }
-                    self.target_block_hit(&projectile, pos, hit.location, face);
+                    self.target_block_hit(
+                        &projectile,
+                        |g| Some(g.hook_nbt(&h)),
+                        pos,
+                        hit.location,
+                        face,
+                    );
                     // Projectile.onHit on a block: PROJECTILE_LAND.
                     self.projectile_landed_event(
                         h.id,
@@ -1158,6 +1452,8 @@ impl Game<'_> {
                         [hit.location.x, hit.location.y, hit.location.z],
                     );
                     h.velocity = rebound(h.velocity, hit.location, h.position);
+                } else if border.is_some() && hit.is_none() {
+                    h.border_bounce();
                 }
             }
             State::Hooked(id) => {
@@ -1296,6 +1592,32 @@ impl Game<'_> {
         );
         Some(h)
     }
+    /// `FishingRodHookedTrigger.trigger`'s `entity`: `hook.getHookedIn()` as
+    /// the predicates see it (a mob, a dropped item, TNT, an armor stand, a
+    /// boat, a minecart or a player), and the stack of a hooked `ItemEntity`.
+    fn hooked_entity_view(&self, id: u32) -> Option<(EntityView, Option<ItemStack>)> {
+        use super::commands::Target;
+        if let Some(m) = self.mobs.iter().find(|m| m.id == id) {
+            return Some((self.mob_entity(m), None));
+        }
+        if let Some(item) = self.dropped.iter().find(|i| i.id == id) {
+            return Some((self.item_entity_view(item), Some(item.stack.clone())));
+        }
+        if let Some(b) = self.boats.iter().find(|b| b.id == id) {
+            return Some((self.boat_entity(b), None));
+        }
+        let target = if self.tnts.iter().any(|t| t.id != 0 && t.id == id) {
+            Target::Tnt(id)
+        } else if self.armor_stands.iter().any(|a| a.id == id) {
+            Target::Stand(id)
+        } else if self.carts.iter().any(|c| c.id == id) {
+            Target::Cart(id)
+        } else {
+            let t = self.creatures.hook_targets.iter().find(|t| t.id == id)?;
+            Target::Guest(t.conn?)
+        };
+        Some((self.entity_view_of(target), None))
+    }
     /// The players a hook can catch: everyone but spectators and the dead
     /// (`Projectile.canHitEntity`), the host and the guests in the level.
     pub(super) fn refresh_hook_targets(&mut self) {
@@ -1327,8 +1649,7 @@ impl Game<'_> {
             let conn = self.lan.as_ref().and_then(|host| {
                 host.hub
                     .guests
-                    .iter()
-                    .find(|g| g.entity_id as u32 == id)
+                    .find_entity(id as i32, |_| true)
                     .map(|g| g.conn)
             });
             if let Some(conn) = conn {
@@ -1347,7 +1668,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn main_hand_rod(&self) -> bool {
-        self.held().is_some_and(|s| self.is_rod(s))
+        self.held().is_some_and(|s| self.can_cast_rod(s))
     }
     /// The hook's position this frame.
     fn hook_position(&self, alpha: f64) -> Option<glam::DVec3> {
@@ -1361,30 +1682,36 @@ impl Game<'_> {
     }
     /// FishingHookRenderer: the bobbers (this player's and the others' a
     /// server tracks), camera-facing half-block quads centred on the hooks.
-    pub(super) fn fishing_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
-        let hooks: Vec<glam::DVec3> = self
-            .hook_position(alpha)
-            .into_iter()
-            .chain(self.remote_hook_ends(alpha).into_iter().map(|(h, _)| h))
-            .collect();
-        if hooks.is_empty() {
-            return;
-        }
-        let Some(r) = self
+    pub(super) fn fishing_geometry(
+        &self,
+        camera: glam::DVec3,
+        alpha: f64,
+    ) -> impl Fn(Option<&RemoteHook>, &mut Vec<Vertex>) + '_ {
+        let sprite = self
             .gui
             .atlas
             .sprites
             .get("entity/fishing/fishing_hook")
-            .copied()
-        else {
-            return;
-        };
+            .copied();
         let forward = glam::DVec3::from_array(view_vector(self.yaw, self.pitch));
         let right = forward.cross(glam::DVec3::Y).normalize_or_zero();
         let up = right.cross(forward).normalize_or_zero();
         let s = 0.25;
-        let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
-        for p in hooks {
+        move |hook, out| {
+            let Some(r) = sprite else { return };
+            let p = if let Some(h) = hook {
+                if !self.mobs.iter().any(|m| m.id == h.owner) {
+                    return;
+                }
+                let p = h.previous.lerp(h.position, alpha);
+                glam::DVec3::new(p.x, p.y, p.z)
+            } else {
+                let Some(p) = self.hook_position(alpha) else {
+                    return;
+                };
+                p
+            };
+            let uv = [[r.u0, r.v1], [r.u1, r.v1], [r.u1, r.v0], [r.u0, r.v0]];
             let light =
                 self.world
                     .light(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
@@ -1483,25 +1810,41 @@ impl Game<'_> {
                 model.previous_body_yaw,
                 model.body_yaw,
             );
-            let angle = f64::from(body * (std::f64::consts::PI / 180.0) as f32);
-            let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
-            let right = f64::from(invert) * 0.35;
-            let crouch = if p.pose == Pose::Crouching {
-                -0.1875
-            } else {
-                0.0
-            };
-            Some(
-                eye + glam::DVec3::new(
-                    -cos * right - sin * 0.8,
-                    crouch - 0.45,
-                    -sin * right + cos * 0.8,
-                ),
-            )
+            // `LivingEntity.getScale` is a float in vanilla.
+            let scale = p.attribute_value("minecraft:scale").unwrap_or(1.0) as f32;
+            Some(eye + rod_hand_offset(invert, body, p.pose == Pose::Crouching, scale))
         }
     }
 }
+
+/// `FishingHookRenderer.getPlayerHandPos` outside first person: beside the
+/// body, turned by the body yaw. The hand offsets (`0.35`, `0.8`, `0.45`)
+/// scale with the player's `minecraft:scale` (`LivingEntity.getScale`);
+/// the crouch dip does not.
+fn rod_hand_offset(invert: f32, body_yaw: f32, crouching: bool, scale: f32) -> glam::DVec3 {
+    let scale = f64::from(scale);
+    let angle = f64::from(body_yaw * (std::f64::consts::PI / 180.0) as f32);
+    let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
+    let right = f64::from(invert) * 0.35 * scale;
+    // The dip approximates vanilla's arms sinking 3.2 model pixels; 1.8.9's crouch
+    // pose leaves them where they are, so no dip applies.
+    let crouch = if crouching && !horizon_client::mobs::anim::legacy_crouch_pose() {
+        -0.1875
+    } else {
+        0.0
+    };
+    glam::DVec3::new(
+        -cos * right - sin * (0.8 * scale),
+        crouch - 0.45 * scale,
+        -sin * right + cos * (0.8 * scale),
+    )
+}
 impl Game<'_> {
+    /// FishingRodItem.use's inputs after the real cast, for command parity.
+    pub(super) fn fishing_cast_settings(&self) -> Option<(i32, i32)> {
+        self.hook.as_ref().map(|hook| (hook.lure, hook.luck))
+    }
+
     /// The hooks drawn here, with their owners' ids (0 for this player's own).
     pub(super) fn hooks_status(&self) -> Vec<serde_json::Value> {
         let at = |p: Vec3| [p.x, p.y, p.z];
@@ -1515,6 +1858,25 @@ impl Game<'_> {
                 serde_json::json!({"id": id, "kind": "minecraft:fishing_bobber", "owner": owner, "position": at(p)})
             })
             .collect()
+    }
+    /// The local player's fishing hook: its position, whether a fish is biting
+    /// (`nibble > 0` -- the server's DATA_BITING on a server, the local bite timer in a
+    /// single-player world), and whether its block is in open water right now
+    /// (`FishingHook.calculateOpenWater`, live at read time, not the loot-time tracked
+    /// flag the bobbing tick forces back to true during the lure wait). None when no
+    /// hook is out.
+    pub(in crate::game) fn local_fishing_hook(&self) -> Option<(Vec3, bool, bool)> {
+        let hook = self.hook.as_ref()?;
+        let block = [
+            hook.position.x.floor() as i32,
+            hook.position.y.floor() as i32,
+            hook.position.z.floor() as i32,
+        ];
+        Some((
+            hook.position,
+            hook.nibble > 0,
+            self.calculate_open_water(block),
+        ))
     }
     /// The cast hooks of the level in place and who cast each: the player in
     /// place, then the guests here. A guest displaced by a nested swap holds
@@ -1578,6 +1940,32 @@ impl Game<'_> {
             EntityLookup::Taken | EntityLookup::Missing => None,
         }
     }
+    /// Mutable access to the cast hook with an entity id.
+    pub(in crate::game) fn fishing_hook_by_id_mut(&mut self, id: u32) -> Option<&mut Hook> {
+        use horizon_client::join_seq::residency::{Kind, Source, table::EntityLookup};
+        let found = self
+            .resident_entities
+            .table
+            .borrow_mut()
+            .server_entity_lookup(id, |at| self.locate_server_resident_owner(at));
+        let EntityLookup::Found { location, .. } = found else {
+            return None;
+        };
+        if location.owner.kind != Kind::Hook {
+            return None;
+        }
+        let Source::Hook { caster } = location.source else {
+            return None;
+        };
+        if caster == self.lan_acting {
+            self.hook.as_mut().filter(|h| h.id == id)
+        } else {
+            caster
+                .and_then(|conn| self.lan.as_mut()?.play.get_mut(&conn))
+                .and_then(|play| play.hook.as_mut())
+                .filter(|h| h.id == id)
+        }
+    }
     /// Takes a cast hook out of the level (`Entity.discard`).
     pub(in crate::game) fn remove_fishing_hook(&mut self, id: u32) {
         use horizon_client::join_seq::residency::{Kind, Source, table::EntityLookup};
@@ -1615,11 +2003,84 @@ impl Game<'_> {
     }
 }
 
+/// A bobber a mod cast for an entity that is not a player (`entity_launch_fishing_hook`): flown
+/// by the step a client takes for another player's hook, tracked with its owner so the clients
+/// draw the line, and catching nothing. It lives in no level list and is not saved.
+pub(in crate::game) struct NpcHook {
+    id: u32,
+    owner: u32,
+    dim: &'static str,
+    position: Vec3,
+    velocity: Vec3,
+    state: State,
+    on_ground: bool,
+    random: EntityRandom,
+}
+
+impl NpcHook {
+    /// A bobber of entity `owner` starting at `at` in level `dim`, flying with `velocity`.
+    pub(in crate::game) fn new(
+        id: u32,
+        owner: u32,
+        dim: &'static str,
+        at: Vec3,
+        velocity: Vec3,
+    ) -> Self {
+        Self {
+            id,
+            owner,
+            dim,
+            position: at,
+            velocity,
+            state: State::Flying,
+            on_ground: false,
+            random: EntityRandom::own(random_source::entity()),
+        }
+    }
+    pub(in crate::game) fn owner(&self) -> u32 {
+        self.owner
+    }
+    /// The level it flies in.
+    pub(in crate::game) fn dim(&self) -> &'static str {
+        self.dim
+    }
+    pub(in crate::game) fn position(&self) -> Vec3 {
+        self.position
+    }
+    /// `FishingHook`'s entity for the players tracking it, as `Hook::track` sends a player's.
+    pub(in crate::game) fn track(&self, out: &mut States) {
+        let p = self.position;
+        let uuid = [0x6e70_6368_u32 as i32, self.owner as i32, 0, self.id as i32];
+        let e = out.add(
+            self.id as i32,
+            horizon_client::lan::playerdata::ints_uuid(uuid),
+            "minecraft:fishing_bobber",
+        );
+        e.position = [p.x, p.y, p.z];
+        e.velocity = [self.velocity.x, self.velocity.y, self.velocity.z];
+        e.on_ground = self.on_ground;
+        e.data = self.owner as i32;
+    }
+}
+
+impl Game<'_> {
+    /// One tick of an NPC bobber: the movement of `FishingHook.tick` without the fishing.
+    pub(in crate::game) fn step_npc_hook(&mut self, hook: &mut NpcHook, owner: Vec3) {
+        (hook.position, hook.velocity, hook.state, hook.on_ground) = self.client_hook_step(
+            hook.id,
+            Some(owner),
+            (hook.position, hook.velocity, hook.state, hook.on_ground),
+            &mut hook.random,
+        );
+    }
+}
+
 /// A hook a server tracks to this client (`FishingHook.recreateFromPacket`)
 /// that another player cast: drawn where the server puts it, its line
 /// running to that player's hand.
 pub(super) struct RemoteHook {
-    id: u32,
+    join: horizon_client::join_seq::JoinSeq,
+    pub(super) id: u32,
     uuid: [i32; 4],
     pub(super) owner: u32,
     pub(super) owner_fishing: bool,
@@ -1631,6 +2092,8 @@ pub(super) struct RemoteHook {
     lerp: HookLerp,
     pub(super) random: EntityRandom,
 }
+
+horizon_client::impl_joined!(RemoteHook);
 
 fn push_remote_hook(
     hooks: &mut Vec<RemoteHook>,
@@ -1644,6 +2107,7 @@ fn push_remote_hook(
         h.owner_fishing = false;
     }
     hooks.push(RemoteHook {
+        join: horizon_client::join_seq::JoinSeq::next(),
         id,
         uuid,
         owner,
@@ -1772,6 +2236,7 @@ impl Hook {
             previous: at,
             velocity: Vec3::ZERO,
             state: State::Flying,
+            left_owner: false,
             last_deflected_by: None,
             needs_sync: false,
             tick_count: 0,
@@ -1787,6 +2252,7 @@ impl Hook {
             lure: 0,
             medium: None,
             lerp: HookLerp::default(),
+            base: Default::default(),
             random: EntityRandom::own(random),
         }
     }
@@ -1824,6 +2290,10 @@ impl Game<'_> {
             if let Some(h) = host.play.get(&g.conn).and_then(|p| p.hook.as_ref()) {
                 h.track(g.entity_id, out);
             }
+        }
+        let level = self.dim.id();
+        for hook in self.npc_hooks.iter().filter(|h| h.dim() == level) {
+            hook.track(out);
         }
     }
 
@@ -1886,6 +2356,52 @@ impl Game<'_> {
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// `FishingHook.handleEntityEvent(31)`: the server reeled in another
+    /// player's hook (`FishingHook.retrieve`), and `pullEntity` moves what it
+    /// hooked where that entity is simulated. On a client that is this player
+    /// and the vehicle it controls (`Entity.canSimulateMovement`): a server
+    /// leaves a player's own movement to its client, so without this a rod
+    /// never pulls the player on a vanilla server.
+    pub(super) fn remote_hook_event(&mut self, id: i32, event: i8) {
+        if event != HOOK_PULL_EVENT {
+            return;
+        }
+        let Some(own) = self.remote.as_ref().map(|r| r.entity_id as u32) else {
+            return;
+        };
+        let Some(h) = self.remote_hooks.iter().find(|h| h.id == id as u32) else {
+            return;
+        };
+        let State::Hooked(hooked) = h.state else {
+            return;
+        };
+        // `getOwner() != null`: the angler must be in this client's level.
+        let Some(owner) = self
+            .mobs
+            .iter()
+            .find(|m| m.id == h.owner)
+            .map(|m| m.position)
+        else {
+            return;
+        };
+        let hook = h.position;
+        let pulled = |v: Vec3| pull_hooked(v, hook, owner);
+        if hooked == own {
+            if let Some(p) = self.player.as_mut() {
+                p.velocity = pulled(p.velocity);
+            }
+        } else if self.controls_boat(hooked)
+            && let Some(i) = self.boats.iter().position(|b| b.id == hooked)
+        {
+            // `controls_boat` holds for any vehicle it steers first: a mount falls through.
+            self.boats.update(i, |b| b.velocity = pulled(b.velocity));
+        } else if self.driven_mount().is_some_and(|m| m.id == hooked)
+            && let Some(m) = self.mob_index.get_mut(&mut self.mobs, hooked)
+        {
+            m.velocity = pulled(m.velocity);
         }
     }
 
@@ -1988,6 +2504,16 @@ impl Game<'_> {
         .flatten()
     }
 
+    /// The stop on this level's world border of a hook's clip from `from`
+    /// that ended at `end` (`CollisionGetter.clipIncludingBorder`).
+    fn hook_border_stop(
+        &self,
+        from: Vec3,
+        end: Vec3,
+    ) -> Option<horizon_client::projectiles::BorderStop> {
+        horizon_client::projectiles::border_stop(from, end, self.border.bounds())
+    }
+
     /// `FishingHook.tick`: one tick of movement without the fishing (the
     /// server's): position, motion, state and whether it rests on the ground.
     fn client_hook_step(
@@ -2021,7 +2547,12 @@ impl Game<'_> {
                 return (position, velocity, state, on_ground);
             }
             State::Flying => {
-                if let Some(hit) = self.hook_block_hit(position, position.add_vector(velocity)) {
+                let to = position.add_vector(velocity);
+                let hit = self.hook_block_hit(position, to);
+                // A border hit's `deflect` turns nothing on a client, and
+                // `onHit` does not run there either.
+                let end = hit.map_or(to, |hit| hit.location);
+                if let Some(hit) = hit.filter(|_| self.hook_border_stop(position, end).is_none()) {
                     velocity = rebound(velocity, hit.location, position);
                 }
             }
@@ -2138,37 +2669,38 @@ impl Game<'_> {
     /// Other players' hooks: the bobber and its line to the owner's hand
     /// (`FishingHookRenderer.getPlayerHandPos` in third person), as
     /// (hook, hand) this frame.
-    fn remote_hook_ends(&self, alpha: f64) -> Vec<(glam::DVec3, glam::DVec3)> {
-        let lerp = |a: Vec3, b: Vec3| {
+    fn remote_hook_ends(
+        &self,
+        alpha: f64,
+    ) -> impl Iterator<Item = (glam::DVec3, glam::DVec3)> + '_ {
+        let lerp = move |a: Vec3, b: Vec3| {
             glam::DVec3::new(
                 a.x + (b.x - a.x) * alpha,
                 a.y + (b.y - a.y) * alpha,
                 a.z + (b.z - a.z) * alpha,
             )
         };
-        self.remote_hooks
-            .iter()
-            .filter_map(|h| {
-                let owner = self.mobs.iter().find(|m| m.id == h.owner)?;
-                let feet = lerp(owner.previous, owner.position);
-                let body = mod_api::client::camera::lerp(
-                    alpha as f32,
-                    owner.previous_body_yaw,
-                    owner.body_yaw,
-                );
-                let angle = f64::from(body * (std::f64::consts::PI / 180.0) as f32);
-                let (sin, cos) = (f64::from(trig::sin(angle)), f64::from(trig::cos(angle)));
-                // The right arm; a crouching owner's eyes are lower.
-                let eye = owner.eye_y() - owner.position.y;
-                let hand = feet
-                    + glam::DVec3::new(
-                        -cos * 0.35 - sin * 0.8,
-                        eye - 0.45,
-                        -sin * 0.35 + cos * 0.8,
-                    );
-                Some((lerp(h.previous, h.position), hand))
-            })
-            .collect()
+        self.remote_hooks.iter().filter_map(move |h| {
+            let owner = self.mobs.iter().find(|m| m.id == h.owner)?;
+            let feet = lerp(owner.previous, owner.position);
+            let body = mod_api::client::camera::lerp(
+                alpha as f32,
+                owner.previous_body_yaw,
+                owner.body_yaw,
+            );
+            // `getPlayerHandPos` for any owner: the right arm, scaled
+            // by the owner's `minecraft:scale`, from its eye height
+            // (lower crouching, as `eye_y` already is).
+            let offset = rod_hand_offset(
+                1.0,
+                body,
+                owner.pose() == mod_api::Pose::Crouching,
+                owner.model_scale(),
+            );
+            let eye = owner.eye_y() - owner.position.y;
+            let hand = feet + glam::DVec3::new(offset.x, eye + offset.y, offset.z);
+            Some((lerp(h.previous, h.position), hand))
+        })
     }
 }
 
@@ -2184,7 +2716,77 @@ fn cast_direction(yaw: f32, pitch: f32) -> (f32, f32, f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hook, cast_direction, entity_hit_margin, first_entity_hit, pull_item, rebound};
+    use super::{
+        Hook, cast_direction, entity_hit_margin, first_entity_hit, pull_item, rebound,
+        rod_hand_offset,
+    };
+
+    /// `FishingHookRenderer.getPlayerHandPos`: the 0.35/0.8/0.45 hand
+    /// offsets grow with the player's scale; at scale 1 they are vanilla's
+    /// bare constants, and the crouch dip stays unscaled.
+    #[test]
+    fn rod_hand_offsets_scale_with_the_player() {
+        // Body yaw 0: sin 0, cos 1, so the offset is (-invert*0.35,
+        // crouch - 0.45, 0.8), each hand offset times the scale.
+        let one = rod_hand_offset(1.0, 0.0, false, 1.0);
+        assert!((one.x + 0.35).abs() < 1e-12, "{one}");
+        assert!((one.y + 0.45).abs() < 1e-12, "{one}");
+        assert!((one.z - 0.8).abs() < 1e-12, "{one}");
+        let two = rod_hand_offset(1.0, 0.0, false, 2.0);
+        assert!((two.x + 0.7).abs() < 1e-12, "{two}");
+        assert!((two.y + 0.9).abs() < 1e-12, "{two}");
+        assert!((two.z - 1.6).abs() < 1e-12, "{two}");
+        // The left hand flips the side offset; the -0.1875 crouch dip is
+        // added unscaled on top of the scaled -0.45.
+        let crouched = rod_hand_offset(-1.0, 0.0, true, 2.0);
+        assert!((crouched.x - 0.7).abs() < 1e-12, "{crouched}");
+        assert!((crouched.y - (-0.1875 - 0.9)).abs() < 1e-12, "{crouched}");
+        assert!((crouched.z - 1.6).abs() < 1e-12, "{crouched}");
+        // The scale enters as vanilla's float `getScale`, not the f64
+        // attribute value: 0.1f32 widened, times the bare constants.
+        let tenth = rod_hand_offset(1.0, 0.0, false, 0.1f32);
+        let s = f64::from(0.1f32);
+        assert!((tenth.x + 0.35 * s).abs() < 1e-12, "{tenth}");
+        assert!((tenth.y + 0.45 * s).abs() < 1e-12, "{tenth}");
+        assert!((tenth.z - 0.8 * s).abs() < 1e-12, "{tenth}");
+    }
+
+    #[test]
+    fn fishing_cast_reads_bonuses_from_a_custom_rod_enchantment() {
+        use super::{EntityRandom, ItemStack, LegacyRandom, LevelRandom, Vec3};
+        use horizon_items::enchant::Enchantments;
+        use serde_json::json;
+
+        let definition = json!({"effects": {
+            "minecraft:fishing_time_reduction": [
+                {"effect": {"type": "minecraft:add", "value": 2.625}}
+            ],
+            "minecraft:fishing_luck_bonus": [
+                {"effect": {"type": "minecraft:set", "value": 4.75}}
+            ]
+        }});
+        let id = "test:angler";
+        let enchantments = Enchantments::default()
+            .with_entries([(id, &definition)])
+            .unwrap()
+            .unwrap();
+        let mut rod = ItemStack::new("minecraft:fishing_rod", 1);
+        rod.data_mut().enchantments.push((id.into(), 1));
+        let mut level = LevelRandom::for_level(LegacyRandom::new(42));
+        let mut entity = EntityRandom::own(LegacyRandom::new(17));
+
+        let hook = Hook::cast(
+            1,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            (0.0, 0.0),
+            &enchantments,
+            &rod,
+            &mut level,
+            &mut entity,
+        );
+        assert_eq!((hook.lure, hook.luck), (52, 4));
+    }
 
     /// Compare the production loot selector to a real FishingHook.retrieve oracle.
     #[test]
@@ -2390,6 +2992,7 @@ mod tests {
             fall_distance: 0.0,
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             health: 5,
             fire_ticks: 0,
@@ -2401,6 +3004,7 @@ mod tests {
             previous: Vec3::ZERO,
             velocity: Vec3::new(0.2, 0.0, -0.1),
             on_ground: true,
+            support: Default::default(),
             vertical_collision: false,
             horizontal_collision: false,
             age: 0,
@@ -2410,6 +3014,7 @@ mod tests {
             needs_sync: false,
             stuck: Vec3::ZERO,
             was_touching_water: false,
+            size_answer: None,
         };
 
         pull_item(&mut item, Vec3::new(0.5, 0.1, -0.2));
@@ -2503,7 +3108,9 @@ mod tests {
         use super::super::minecarts::{CartKind, Minecart};
         let cart = Minecart::new(7, CartKind::Rideable, Vec3::new(0.6, 0.0, 0.0));
         let ridden = Minecart::new(3, CartKind::Chest, Vec3::new(0.2, 0.0, 0.0));
-        let boxes = super::minecart_hook_targets([&cart, &ridden].into_iter(), Some(3));
+        let boxes = super::minecart_hook_targets([&cart, &ridden].into_iter(), |target| {
+            super::super::spear::shares_root_vehicle(&[], (1, Some(3)), target)
+        });
         assert_eq!(
             first_entity_hit(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 0.0, boxes).map(|(id, _)| id),
             Some(7)
@@ -2537,6 +3144,78 @@ mod tests {
         assert!(!hooks.iter().any(|h| h.owner == 7 && h.owner_fishing));
         assert!(hooks.iter().any(|h| h.owner == 12 && h.owner_fishing));
     }
+
+    #[test]
+    fn catch_rolls_present_medium_table_and_falls_back_after_reload_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let vanilla_table = root
+            .path()
+            .join("data/minecraft/loot_table/gameplay/fishing.json");
+        std::fs::create_dir_all(vanilla_table.parent().unwrap()).unwrap();
+        std::fs::write(
+            &vanilla_table,
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:cod"}]}]}"#,
+        )
+        .unwrap();
+
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(root.path()).unwrap();
+        let custom_files = [(
+            "loot_table/test:custom_fishing".to_owned(),
+            vec![
+                br#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:emerald"}]}]}"#
+                    .to_vec(),
+            ],
+        )];
+        let medium = Some(super::HookMedium {
+            loot_table: Some("test:custom_fishing".into()),
+            lure_ticks: None,
+        });
+
+        let roll_with = |loot: &horizon_world::loot::LootData| {
+            let table = super::catch_loot_table(loot, medium.as_ref());
+            let mut sequences = horizon_client::random_sequences::RandomSequences::default();
+            let mut level_random = horizon_core::random::LevelRandom::for_level(
+                horizon_core::random::LegacyRandom::new(12345),
+            );
+            super::fishing_loot(
+                loot,
+                table,
+                &mut sequences,
+                &mut level_random,
+                12345,
+                0.0,
+                None,
+                true,
+            )
+            .into_iter()
+            .map(|stack| (stack.item, stack.count))
+            .collect::<Vec<_>>()
+        };
+
+        let with_custom = horizon_world::loot::LootData::load(
+            root.path(),
+            &horizon_world::loot::PackOverlay::new(&custom_files),
+            &defaults,
+        )
+        .unwrap();
+        assert!(with_custom.has_table("test:custom_fishing"));
+        assert_eq!(
+            roll_with(&with_custom),
+            vec![("minecraft:emerald".into(), 1)]
+        );
+
+        // Reloading without the pack removes the cached medium's table; catching
+        // falls back to the vanilla fishing table.
+        let reloaded = horizon_world::loot::LootData::load(
+            root.path(),
+            &horizon_world::loot::PackOverlay::NONE,
+            &defaults,
+        )
+        .unwrap();
+        assert!(!reloaded.has_table("test:custom_fishing"));
+        assert_eq!(roll_with(&reloaded), vec![("minecraft:cod".into(), 1)]);
+    }
 }
 
 #[cfg(test)]
@@ -2550,3 +3229,11 @@ mod fishing_air_tests;
 #[cfg(test)]
 #[path = "fishing_tests/fishing_catch_tests.rs"]
 mod fishing_catch_tests;
+
+#[cfg(test)]
+#[path = "fishing_tests/remote_pull_tests.rs"]
+mod remote_pull_tests;
+
+#[cfg(test)]
+#[path = "fishing_tests/root_vehicle_tests.rs"]
+mod root_vehicle_tests;

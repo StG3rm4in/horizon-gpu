@@ -6,7 +6,7 @@
 //! section changed is remeshed once.
 use crate::chunk::index;
 use crate::fast_hash::FxHashMap;
-use crate::world::World;
+use crate::world::{RECORDER_WRITES_KEPT, World, recorder_order};
 
 // Three quarters of a section's worth of writes in one column. A section
 // delta normally needs 3–4 wire bytes per position, even for a uniform fill.
@@ -63,6 +63,7 @@ impl World {
     /// Sparse edits enter the normal network block log. Dense edits queue the
     /// column for a resend. Mobs' paths are left alone and the column and its
     /// neighbours are lit again whole, through `dirty_light`.
+    /// The anticheat recorder's `recorder_writes` takes each block of both.
     pub fn edit_runs(
         &mut self,
         runs: &[Run],
@@ -147,6 +148,11 @@ impl World {
                         {
                             log.push((r.x, yy, r.z));
                         }
+                        if let Some(writes) = &mut self.recorder_writes
+                            && writes.len() < RECORDER_WRITES_KEPT
+                        {
+                            writes.push(((r.x, yy, r.z), old, r.state, recorder_order()));
+                        }
                         if tracked_memo.get(old, &mut tracked)
                             || tracked_memo.get(r.state, &mut tracked)
                         {
@@ -191,7 +197,7 @@ impl World {
                 })
                 .expect("looked up above");
             self.revision = self.revision.wrapping_add(1);
-            self.modified.insert(key);
+            self.mark_dirty(key);
             // remeshed once (with the neighbours whose faces and light it touches), lit again whole
             for (s, _) in changed.iter().enumerate().filter(|c| *c.1) {
                 for ds in -1..=1 {

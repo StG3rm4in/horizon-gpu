@@ -21,8 +21,9 @@
 //! The loop stays serial under `HORIZON_TEST_SEEDS`, with few ticking mobs,
 //! when one island holds most of them, and while a native mod may hook a
 //! mob's turn, as the build finds it (`horizon_mod_api_gen::mob_turn`), whenever a turn would
-//! call back into the game ([`HostSerial`]), and while a fox may stop for a meal, which the game
-//! serves between two turns.
+//! call back into the game ([`HostSerial`]), on a tick a lingering cloud doses mobs between their
+//! turns (`potions/cloud_tick.rs`), and while a fox may stop for a meal, which the game serves
+//! between two turns.
 //! Everything else a mob can reach in its turn is in its reach: a pet's teleport to its owner, a
 //! teleporting meal, a changed speed, a wither's head targets and a warden's suspects; a raid's
 //! raiders share an island. How each bound is derived: `docs/mob-islands.md`.
@@ -63,7 +64,11 @@ const MIN_SENSE: f64 = 32.0;
 /// villager's points of interest: `sections_to_village` looks up to seven sections away, plus the
 /// candidate positions it tests (`land_random_pos` within 15 blocks).
 const VILLAGE_SENSE: f64 = 7.0 * 16.0 + 32.0;
-/// How far a villager can claim a new point of interest in one tick (the acquisition range).
+/// How far a villager can claim a new point of interest in one tick (the acquisition range,
+/// `pois_in_range` radius 48): the points it may claim are the POI blocks within it, enumerated
+/// from the world (`pois_in_block_box`), not the whole box around it, so a villager with no POI
+/// block in range claims nothing and joins no reader. A reach too wide to enumerate (a
+/// teleporting meal's fall) keeps the whole box instead.
 const POI_CLAIM: f64 = 48.0;
 /// Margin added to every reach.
 const SLACK: f64 = 2.0;
@@ -163,6 +168,17 @@ pub(super) fn may_group() -> bool {
     lanes() > 1
 }
 
+/// Whether the serial loop's turns follow the islands' rules too, so that the path a tick takes
+/// never shows: whenever the islands may run at all, and in a test that sets its lanes, the runs
+/// on one lane included. Otherwise the serial loop is upstream's, and vanilla's.
+pub(super) fn rules_apply() -> bool {
+    #[cfg(test)]
+    if LANES.with(Cell::get).is_some() {
+        return true;
+    }
+    horizon_client::parallel::may_depart_from_vanilla()
+}
+
 /// The threads the loop may run on, capped at the machine's available parallelism and at the
 /// tick's helpers ([`on_helpers`]).
 fn lanes() -> usize {
@@ -199,8 +215,7 @@ fn mods_hook_turns() -> bool {
     option_env!("HORIZON_MOB_TURN") == Some("hooked")
 }
 
-const MOB_TURN_HOOKS: &[mod_api::HookId] =
-    include!(concat!(env!("OUT_DIR"), "/mob_turn_hooks.rs"));
+const MOB_TURN_HOOKS: &[mod_api::HookId] = include!(concat!(env!("OUT_DIR"), "/mob_turn_hooks.rs"));
 
 /// Both global subscribers and scoped parts can run in a turn.
 pub(super) fn listens_to_mob_turn() -> bool {
@@ -233,12 +248,17 @@ impl Plan {
     }
 }
 
+/// A test of a block column, made for one group's thread.
+pub(super) type Columns = Box<dyn Fn(i32, i32) -> bool + Send>;
+
 /// What the islands need from the game besides the loop's own state.
 pub(super) struct Islands<'t> {
     /// The host's own player's UUID, when one is in the level (`Game::who_by_uuid`).
     pub uuid: Option<[i32; 4]>,
     /// A new entity-ticking test for a group's thread (`Game::entity_ticking_area`).
-    pub ticking: &'t dyn Fn() -> Box<dyn Fn(i32, i32) -> bool + Send>,
+    pub ticking: &'t dyn Fn() -> Columns,
+    /// A new test of the level's tick list for a group's thread (`Game::entity_tick_list_area`).
+    pub listed: &'t dyn Fn() -> Columns,
     /// What keeps the tick serial on the game's side.
     pub host: HostSerial,
 }
@@ -259,6 +279,9 @@ pub(super) struct HostSerial {
     /// A fox may stop for a meal (`fox::may_reach_meal`): its turn pauses for the game to serve
     /// it (`TickProgress::Consumption`).
     pub meal: bool,
+    /// A lingering cloud that joined before a mob doses mobs this tick: its dose, between two
+    /// turns, reaches every mob in its box, whatever their island (`CloudDoses::between_turns`).
+    pub cloud_doses: bool,
 }
 
 impl Islands<'_> {
@@ -310,6 +333,9 @@ impl Islands<'_> {
         }
         if self.host.meal {
             return Some(Verdict::Meal);
+        }
+        if self.host.cloud_doses {
+            return Some(Verdict::CloudDoses);
         }
         None
     }
@@ -563,12 +589,12 @@ impl Islands<'_> {
         let level = horizon_client::block_contact::current_level();
         let tnt = horizon_client::mobs::sulfur_cube::tnt_explodes();
         let rebuild = super::prep::hookless(turns.base);
-        let (nearest, single_player, difficulty) =
-            (turns.nearest, turns.single_player, turns.difficulty);
+        let (nearest, single_player) = (turns.nearest, turns.single_player);
+        let (difficulty, moon, lazy) = (turns.difficulty, turns.moon, turns.lazy);
         let lookup = LoopLookup(self.uuid);
         let canceled = turns.canceled;
         let sampling = super::super::tick_profile::sampling();
-        let run = |g: &mut Group, ticking: Box<dyn Fn(i32, i32) -> bool + Send>| {
+        let run = |g: &mut Group, (ticking, listed): (Columns, Columns)| {
             prepare(g);
             let foreign = Foreign {
                 board,
@@ -580,11 +606,15 @@ impl Islands<'_> {
             let mut turns = Turns {
                 base: &base,
                 ticking: &*ticking,
+                listed: &*listed,
+                lazy,
                 nearest,
                 single_player,
                 canceled: &|id| canceled(id),
                 difficulty,
+                moon,
                 cached_difficulty: None,
+                cached_moon: Vec::new(),
             };
             if let Some(seeds) = seeds {
                 horizon_client::random_source::replay_seeds(Arc::clone(seeds), || {
@@ -595,9 +625,12 @@ impl Islands<'_> {
             }
             g.release();
         };
-        let tickings: Vec<_> = groups.iter().map(|_| (self.ticking)()).collect();
-        let mut parts = groups.iter_mut().zip(tickings);
-        let (first, first_ticking) = parts.next().expect("a plan has groups");
+        let areas: Vec<_> = groups
+            .iter()
+            .map(|_| ((self.ticking)(), (self.listed)()))
+            .collect();
+        let mut parts = groups.iter_mut().zip(areas);
+        let (first, first_areas) = parts.next().expect("a plan has groups");
         // The helpers' sampled costs, added to this thread's once every lane is done.
         let helped = std::sync::Mutex::new(Vec::new());
         #[cfg(test)]
@@ -608,12 +641,12 @@ impl Islands<'_> {
             // waiting for it before the scope waits for them.
             let first_done = first.random.lane_done();
             let pending: Vec<_> = parts
-                .map(|(g, ticking)| {
+                .map(|(g, areas)| {
                     let done = g.random.lane_done();
-                    (g, ticking, done)
+                    (g, areas, done)
                 })
                 .collect();
-            for (g, ticking, done) in pending {
+            for (g, areas, done) in pending {
                 let (run, helped) = (&run, &helped);
                 #[cfg(test)]
                 let failure = failure.clone();
@@ -649,7 +682,7 @@ impl Islands<'_> {
                         }
                     }
                     let _lent = OnHelper::take(tnt, sampling);
-                    horizon_client::block_contact::in_level(level, || run(g, ticking));
+                    horizon_client::block_contact::in_level(level, || run(g, areas));
                     let costs = super::super::tick_profile::end_helper();
                     helped
                         .lock()
@@ -657,7 +690,7 @@ impl Islands<'_> {
                         .push(costs);
                 });
             }
-            run(first, first_ticking);
+            run(first, first_areas);
             drop(first_done);
         });
         let helped = helped
@@ -746,8 +779,9 @@ struct Reach {
     links: Vec<u32>,
     /// Its raid: a raid's raiders order their hurts across the raid (`raider::next_hurt_seq`).
     raid: Option<i32>,
-    /// Where a teleport can take it far from `body` (a pet to its owner), and what it reads there.
-    away: Option<Away>,
+    /// Where a teleport can take it far from `body` (a pet to its owner, a leashed cat to its
+    /// holder, a mob outside the world border to its edge), and what it reads there.
+    away: Vec<Away>,
 }
 
 /// A mob's reach at a place it can teleport to, apart from where it stands: planned as one more
@@ -770,6 +804,54 @@ fn jump(species: Species) -> f64 {
         _ => 0.0,
     }
 }
+/// How far a cat's morning gift can land it from the block it hops around, on each horizontal axis
+/// (`CatRelaxOnOwnerGoal.giveMorningGift`): 5 blocks from that block's corner. It hops around its
+/// own block, or its lead holder's while leashed ([`holder_places`]), then drops to the ground.
+const GIFT_HOP: f64 = 6.0;
+/// Where the holder of `m`'s lead can stand when `m` has its turn: a mob may have had its own
+/// first; players, boats and knots do not move during the loop.
+fn holder_places(m: &Mob, mobs: &[Mob], turns: &Turns, owners: &[([i32; 4], Vec3)]) -> Vec<Aabb> {
+    let around = |at: Vec3, by: f64| grow(Aabb::new(at, at), by);
+    match m.extra.leash {
+        None => Vec::new(),
+        Some(leash::Holder::Player) => owners
+            .iter()
+            .filter(|p| m.extra.leash_player.is_none_or(|uuid| uuid == p.0))
+            .map(|p| around(p.1, 0.0))
+            .collect(),
+        Some(leash::Holder::Mob(id)) => mobs
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| {
+                let motion = 2.0 * o.velocity.length_squared().sqrt()
+                    + jump(o.species())
+                    + locomotion(o).unwrap_or(0.0)
+                    + SLACK;
+                around(o.position, motion)
+            })
+            .into_iter()
+            .collect(),
+        Some(holder) => leash::holder_state(turns.base, holder)
+            .map(|h| around(h.position, SLACK))
+            .into_iter()
+            .collect(),
+    }
+}
+/// Where a random teleport puts a mob whose landing would be in `body` but outside the world
+/// border: its target is clamped into the border first (`living::random_teleport`), however far
+/// that is. None while the border holds all of `body`.
+fn clamped_to_border(body: Aabb, turns: &Turns) -> Option<Aabb> {
+    let [x0, z0, x1, z1] = turns.base.border?.bounds(0.0);
+    let (lo, hi) = (body.min_position(), body.max_position());
+    if lo.x >= x0 && lo.z >= z0 && hi.x <= x1 && hi.z <= z1 {
+        return None;
+    }
+    let clamp = |v: f64, low: f64, high: f64| v.min(high).max(low);
+    Some(Aabb::new(
+        Vec3::new(clamp(lo.x, x0, x1), lo.y, clamp(lo.z, z0, z1)),
+        Vec3::new(clamp(hi.x, x0, x1), hi.y, clamp(hi.z, z0, z1)),
+    ))
+}
 /// The widest `TeleportRandomly` diameter of the items `m` holds in either hand (a used item is
 /// always one of them), whatever its species: a mob that finishes eating one (`Fox.aiStep` today)
 /// lands within half of it on each axis, then drops to the ground. None when it holds none; a
@@ -780,8 +862,8 @@ fn teleport_consumable(m: &Mob, items: &horizon_client::items::Items) -> Option<
     [MAINHAND, OFFHAND]
         .into_iter()
         .filter_map(|slot| m.extra.slot_stack(slot))
-        .filter_map(|stack| horizon_client::item_sync::consumable(stack, items))
-        .flat_map(|c| c.effects)
+        .filter_map(|stack| stack.consumable(items.items.get(&stack.item)))
+        .flat_map(|c| &c.effects)
         .filter_map(|e| match e {
             horizon_client::items::ConsumeEffect::TeleportRandomly(t) => {
                 Some(f64::from(t.diameter).abs())
@@ -889,12 +971,6 @@ fn locomotion(m: &Mob) -> Option<f64> {
     let speed = (modifier * walk.max(fly)).max(f64::from(m.ai.speed).abs());
     // One `moveRelative` of travel, and one more of a jump (a rabbit's hop) or a swimmer's climb.
     let push = speed.max(f64::from(m.kind.air_speed).abs()).max(0.1);
-    // A ridden camel's dash: 22.2222 times its movement speed along its look, and 0.6 up.
-    let dash = if matches!(m.species(), Species::Camel | Species::CamelHusk) {
-        22.2222 * walk + 0.6
-    } else {
-        0.0
-    };
     let boost = effects()
         .filter(|e| e.0 == "minecraft:jump_boost")
         .map(|e| 0.1 * f64::from(e.1.saturating_add(1)))
@@ -904,6 +980,13 @@ fn locomotion(m: &Mob) -> Option<f64> {
         .max(m.attrs.jump_strength.abs())
         .max(m.kind.jump_strength.abs())
         + boost;
+    // A ridden camel's dash: 22.2222 times its movement speed along its look, and 1.4285 times
+    // its jump power up (`Camel.executeRidersJump`).
+    let dash = if matches!(m.species(), Species::Camel | Species::CamelHusk) {
+        22.2222 * walk + 1.4285 * jump
+    } else {
+        0.0
+    };
     // A ridden horse's jump pushes 0.4 forward, a sprinting jump 0.2.
     let reach = 2.0 * push + dash + 0.4 + 0.2 + jump;
     reach.is_finite().then_some(reach)
@@ -1026,6 +1109,7 @@ fn reaches_why(
     }
     let bright = horizon_client::mobs::undead::bright_for_night_goals(turns.base);
     let mut out = Vec::with_capacity(mobs.len());
+    let mut villagers: Vec<usize> = Vec::new();
     for (m, s) in mobs.iter().zip(snapshot) {
         if !(m.position.x.is_finite() && m.position.y.is_finite() && m.position.z.is_finite())
             || !(m.velocity.x.is_finite() && m.velocity.y.is_finite() && m.velocity.z.is_finite())
@@ -1046,41 +1130,77 @@ fn reaches_why(
             Some(d) => Some(d / 2.0 + 1.0),
             None => None,
         };
+        // A tame cat may leave its owner's bed in this turn, and a gift with it.
+        let gift = s.species == Species::Cat && m.extra.tame;
         let motion = 2.0 * (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
             + jump(s.species)
             + meal.unwrap_or(0.0)
+            + if gift { GIFT_HOP } else { 0.0 }
             + locomotion(m).ok_or_else(|| Unbounded::of(Verdict::UnboundedLocomotion, m, s.id))?
             + SLACK;
         let mut body = grow(s.bounds, motion);
-        // Endermen and teleporting meals search down to the world's bottom.
-        if meal.is_some() || s.species == Species::Enderman {
+        // Endermen, teleporting meals and cats with a gift search down to the world's bottom.
+        let drops = meal.is_some() || gift || s.species == Species::Enderman;
+        let to_floor = |b: Aabb| {
             let floor = f64::from(i32::MIN);
-            body = union_box(
-                body,
+            union_box(
+                b,
                 Aabb::new(
-                    Vec3::new(body.min(Axis::X), floor, body.min(Axis::Z)),
-                    Vec3::new(body.max(Axis::X), floor + 1.0, body.max(Axis::Z)),
+                    Vec3::new(b.min(Axis::X), floor, b.min(Axis::Z)),
+                    Vec3::new(b.max(Axis::X), floor + 1.0, b.max(Axis::Z)),
                 ),
-            );
+            )
+        };
+        if drops {
+            body = to_floor(body);
         }
         let sense_range = m.attrs.follow_range.max(MIN_SENSE) + SLACK;
-        // A pet that teleports to its owner moves on from there in the same turn.
-        let away = owner_destinations(m, owners).map(|near_owner| {
-            let body = grow(near_owner, motion);
-            let centre = |axis| (body.min(axis) + body.max(axis)) / 2.0;
-            Away {
-                at: (centre(Axis::X), centre(Axis::Z)),
-                body,
-                sense: grow(body, sense_range),
-                village_reads: reads_villages(s.species, bright).then(|| grow(body, VILLAGE_SENSE)),
-            }
-        });
-        let claims = (s.species == Species::Villager).then(|| {
+        // The other places a teleport can put it: a pet's near its owner, a cat's gift near its
+        // lead holder, and the edge of the world border for one that lands outside of it.
+        let mut places: Vec<Aabb> = owner_destinations(m, owners).into_iter().collect();
+        if gift && m.extra.leash.is_some() {
+            let hop = GIFT_HOP + f64::from(m.width());
+            let held = holder_places(m, mobs, turns, owners);
+            places.extend(held.into_iter().map(|at| to_floor(grow(at, hop))));
+        }
+        if drops {
+            let outside: Vec<Aabb> = std::iter::once(body)
+                .chain(places.iter().copied())
+                .filter_map(|b| clamped_to_border(b, turns))
+                .map(|b| grow(b, f64::from(m.width())))
+                .collect();
+            places.extend(outside);
+        }
+        // It moves on from there in the same turn.
+        let away = places
+            .into_iter()
+            .map(|place| {
+                let body = grow(place, motion);
+                let centre = |axis| (body.min(axis) + body.max(axis)) / 2.0;
+                Away {
+                    at: (centre(Axis::X), centre(Axis::Z)),
+                    body,
+                    sense: grow(body, sense_range),
+                    village_reads: reads_villages(s.species, bright)
+                        .then(|| grow(body, VILLAGE_SENSE)),
+                }
+            })
+            .collect();
+        // The points of interest it already holds; the ones it may claim this tick are
+        // added below, once per column of villagers.
+        let claims = if s.species == Species::Villager {
             [s.job, s.bed, s.potential_job, s.meeting]
                 .into_iter()
                 .flatten()
-                .fold(grow(body, POI_CLAIM), |b, p| union_box(b, point_box(p)))
-        });
+                .fold(None, |b: Option<Aabb>, p| {
+                    Some(b.map_or_else(|| point_box(p), |b| union_box(b, point_box(p))))
+                })
+        } else {
+            None
+        };
+        if s.species == Species::Villager {
+            villagers.push(out.len());
+        }
         let mut links: Vec<u32> = [
             match s.target {
                 Some(Who::Mob(id)) => Some(id),
@@ -1099,6 +1219,8 @@ fn reaches_why(
             m.extra.rider,
             (s.caravan > 0).then(|| s.caravan - 1),
             s.school.0,
+            // Its turn asks whether the last mob it hurt still lives (`LivingEntity.baseTick`).
+            m.last_hurt_mob.map(|(id, _)| id),
         ]
         .into_iter()
         .flatten()
@@ -1131,6 +1253,54 @@ fn reaches_why(
             raid: horizon_client::mobs::raider::state(m).and_then(|r| r.raid_id),
             away,
         });
+    }
+    // The points of interest a villager may claim this tick: the POI blocks within the
+    // acquisition range of its column's bodies (`pois_in_range` finds candidates only
+    // among the world's POI blocks). Enumerated once per column, as the planner groups
+    // them; a column whose box is too wide to enumerate (a teleporting meal's body
+    // reaches the world's floor) keeps the whole acquisition box instead.
+    let mut claim_columns: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+    for &i in &villagers {
+        let at = out[i].at;
+        let key = ((at.0 / CELL).floor() as i32, (at.1 / CELL).floor() as i32);
+        claim_columns.entry(key).or_default().push(i);
+    }
+    for members in claim_columns.into_values() {
+        let body = members
+            .iter()
+            .map(|&i| out[i].body)
+            .reduce(union_box)
+            .expect("a column has a villager");
+        let near = grow(body, POI_CLAIM + SLACK);
+        let chunks =
+            |axis: Axis| (near.max(axis) / CELL).floor() - (near.min(axis) / CELL).floor() + 1.0;
+        let add = if chunks(Axis::X) * chunks(Axis::Z) > 24.0 * 24.0 || chunks(Axis::Y) > 48.0 {
+            Some(grow(body, POI_CLAIM))
+        } else {
+            let lo = [
+                near.min(Axis::X).floor() as i32,
+                near.min(Axis::Y).floor() as i32,
+                near.min(Axis::Z).floor() as i32,
+            ];
+            let hi = [
+                near.max(Axis::X).floor() as i32,
+                near.max(Axis::Y).floor() as i32,
+                near.max(Axis::Z).floor() as i32,
+            ];
+            horizon_client::mobs::villager_brain::pois_in_block_box(turns.base, lo, hi)
+                .iter()
+                .fold(None, |b: Option<Aabb>, &p| {
+                    Some(b.map_or_else(|| point_box(p), |b| union_box(b, point_box(p))))
+                })
+        };
+        if let Some(add) = add {
+            for &i in &members {
+                out[i].claims = Some(match out[i].claims {
+                    Some(c) => union_box(c, add),
+                    None => add,
+                });
+            }
+        }
     }
     Ok(out)
 }
@@ -1192,12 +1362,7 @@ impl Cells {
             (i64::from(x1) - i64::from(x0) + 1).checked_mul(i64::from(z1) - i64::from(z0) + 1)?;
         usize::try_from(n).ok()
     }
-    fn visit(
-        b: Aabb,
-        size: f64,
-        budget: &mut usize,
-        mut f: impl FnMut((i32, i32)),
-    ) -> Option<()> {
+    fn visit(b: Aabb, size: f64, budget: &mut usize, mut f: impl FnMut((i32, i32))) -> Option<()> {
         let (x0, z0, x1, z1) = cells(b, size)?;
         *budget = budget.checked_sub(Self::count(b, size)?)?;
         for x in x0..=x1 {
@@ -1273,6 +1438,8 @@ enum Verdict {
     PendingPushes,
     /// A fox may stop for a meal (`HostSerial::meal`).
     Meal,
+    /// A lingering cloud doses mobs between their turns (`HostSerial::cloud_doses`).
+    CloudDoses,
 }
 
 impl Verdict {
@@ -1296,6 +1463,7 @@ impl Verdict {
             Verdict::OffLevel => "off_level",
             Verdict::PendingPushes => "pending_pushes",
             Verdict::Meal => "meal",
+            Verdict::CloudDoses => "cloud_doses",
         }
     }
 
@@ -1408,9 +1576,17 @@ fn connect_columns(
     min_range: usize,
 ) -> std::result::Result<(), Verdict> {
     if workers < 2 {
-        return scan_columns(columns, bodies, claims, claiming, 0..columns.len(), budget, |a, b| {
-            sets.join(a, b);
-        });
+        return scan_columns(
+            columns,
+            bodies,
+            claims,
+            claiming,
+            0..columns.len(),
+            budget,
+            |a, b| {
+                sets.join(a, b);
+            },
+        );
     }
 
     let size = columns.len().div_ceil(workers).max(min_range);
@@ -1424,7 +1600,13 @@ fn connect_columns(
             let mut left = cap;
             let mut edges = Vec::new();
             let result = scan_columns(
-                columns, bodies, claims, claiming, range.clone(), &mut left, |a, b| {
+                columns,
+                bodies,
+                claims,
+                claiming,
+                range.clone(),
+                &mut left,
+                |a, b| {
                     if a != b {
                         edges.push((a, b));
                     }
@@ -1480,8 +1662,7 @@ fn islands_in_cells(
     let mut columns: Vec<Column> = Vec::with_capacity(n);
     let mut column_of: FxHashMap<(i32, i32), u32> =
         FxHashMap::with_capacity_and_hasher(n, Default::default());
-    let mut index: FxHashMap<u32, u32> =
-        FxHashMap::with_capacity_and_hasher(n, Default::default());
+    let mut index: FxHashMap<u32, u32> = FxHashMap::with_capacity_and_hasher(n, Default::default());
     for (i, r) in reaches.iter().enumerate() {
         index.entry(r.id).or_insert(i as u32);
         // Where it stands, then where a teleport can take it, each in its own column.
@@ -1533,7 +1714,16 @@ fn islands_in_cells(
         } else {
             1
         };
-        connect_columns(&columns, &bodies, &claims, &claiming, &mut sets, &mut budget, workers, 1)
+        connect_columns(
+            &columns,
+            &bodies,
+            &claims,
+            &claiming,
+            &mut sets,
+            &mut budget,
+            workers,
+            1,
+        )
     })?;
     let mut raids = FxHashMap::<i32, u32>::default();
     for (i, r) in reaches.iter().enumerate() {
@@ -1752,6 +1942,12 @@ fn difference(serial: &Group, grouped: &Group, grouped_mobs: &[Mob]) -> Option<S
             random.next_long(),
         )
     };
+    // The game forgets these at the join, in no order.
+    let credits = |g: &Group| {
+        let mut ids = g.credit_expired.clone();
+        ids.sort_unstable();
+        ids
+    };
     [
         (serial.keep != grouped.keep, "the kept mobs"),
         (
@@ -1764,6 +1960,7 @@ fn difference(serial: &Group, grouped: &Group, grouped_mobs: &[Mob]) -> Option<S
             "the death marks or player bindings",
         ),
         (serial.ticked != grouped.ticked, "the ticked mobs"),
+        (credits(serial) != credits(grouped), "the kill credits"),
         (
             snapshot(serial) != snapshot(grouped),
             "the snapshot entries",
@@ -1802,1842 +1999,5 @@ fn report_check(difference: Option<String>, groups: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TurnSubscriptions(&'static [Option<mod_api::HookId>]);
-
-    impl mod_api::Hooks for TurnSubscriptions {
-        fn subscribed(&self) -> &'static [Option<mod_api::HookId>] {
-            self.0
-        }
-    }
-
-    #[test]
-    fn mob_turn_gate_uses_loaded_subscriptions() {
-        use mod_api::HookId;
-
-        let cases: &[(&[Option<HookId>], bool)] = &[
-            (&[], false),
-            (&[Some(HookId::ServerTick)], false),
-            (&[Some(HookId::LivingHeal)], true),
-            (&[Some(HookId::LivingJump)], true),
-            (&[Some(HookId::LivingDamagePost)], true),
-            (&[Some(HookId::EntityInvulnerabilityCheck)], true),
-            (&[Some(HookId::LivingShieldBlock)], true),
-            (&[Some(HookId::LivingUseTotem)], true),
-            (&[Some(HookId::LivingHealCause)], true),
-            (&[Some(HookId::FarmlandTrample)], true),
-        ];
-        for &(subscriptions, expected) in cases {
-            let entry = mod_api::ModEntry::new("turn-probe", Box::new(TurnSubscriptions(subscriptions)));
-            mod_platform::testing::with_mods(vec![entry].into(), || {
-                assert_eq!(listens_to_mob_turn(), expected);
-            });
-        }
-        assert!(MOB_TURN_HOOKS.iter().any(|id| matches!(id, HookId::EntityInside)));
-    }
-
-    #[test]
-    fn requested_workers_never_exceed_available_hardware() {
-        assert_eq!(capped_lanes(64, Some(3)), 3);
-        assert_eq!(capped_lanes(64, Some(1)), 1);
-        assert_eq!(capped_lanes(64, None), 1);
-        assert_eq!(capped_lanes(2, Some(64)), 2);
-        assert_eq!(capped_lanes(0, Some(64)), 1);
-        assert_eq!(capped_lanes(64, Some(64)), 8);
-    }
-
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn startup_and_turn_failures_release_lanes_and_preserve_payload() {
-        let (sent, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for (at, expected) in [
-                (
-                    FailAt::Spawn,
-                    "injected failure before a lane is handed to a helper",
-                ),
-                (FailAt::Setup, "injected worker setup failure"),
-                (FailAt::Turn, "injected mob turn failure"),
-            ] {
-                let mut game = super::super::super::native_machines::tests::server_game();
-                for x in [0.5, 1.5, 2.5] {
-                    game.spawn_mob("minecraft:cow", [x, 65.0, 0.5], true, SpawnSite::Plain)
-                        .unwrap();
-                }
-                let mobs: Vec<Mob> = std::mem::take(&mut game.mobs).into_iter().collect();
-                let snapshot = mobs.iter().map(|m| m.seen(None, game.items())).collect();
-                let base = game.mob_world_base(&[]);
-                let players = super::super::super::natural_spawning::NearestPlayers::new(&[]);
-                let nearest = super::super::prep::MobsNearest::new(
-                    &players,
-                    &super::super::prep::positions(&mobs),
-                    false,
-                );
-                let mut turns = Turns {
-                    base: &base,
-                    ticking: &|_, _| true,
-                    nearest: &nearest,
-                    single_player: Some(None),
-                    canceled: &|_| false,
-                    difficulty: &|_| {
-                        horizon_client::mobs::spawning::LocalDifficulty::new(2, 0, 0, 0.0)
-                    },
-                    cached_difficulty: None,
-                };
-                let start = Start {
-                    events: Vec::new(),
-                    random: LevelRandom::for_level(horizon_core::random::LegacyRandom::new(7)),
-                    guests: Vec::new(),
-                    player: None,
-                    bindings: Default::default(),
-                    died: Default::default(),
-                    ticked: Default::default(),
-                };
-                let shared = Shared {
-                    uuid: None,
-                    level_id: "minecraft:overworld",
-                    path_changes: &[],
-                    guest_ids: &[],
-                    guest_identities: &[],
-                    items: game.items(),
-                    registry: game.pack.assets.registry,
-                    block_registries: &game.pack.block_registries,
-                    damage_hooks: &game.damage_hooks,
-                };
-                FAIL_THREADS.with(|f| {
-                    *f.borrow_mut() = Some(FailThreads {
-                        at,
-                        started: Arc::new(std::sync::Barrier::new(2)),
-                    });
-                });
-                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Islands {
-                        uuid: None,
-                        ticking: &|| Box::new(|_, _| true),
-                        host: HostSerial::default(),
-                    }
-                    .run(
-                        Plan {
-                            groups: vec![vec![0], vec![1], vec![2]],
-                        },
-                        &mut mobs.clone(),
-                        snapshot,
-                        start,
-                        &mut turns,
-                        &shared,
-                    );
-                }));
-                FAIL_THREADS.with(|f| *f.borrow_mut() = None);
-                let payload = caught.expect_err("injected failure reaches the server caller");
-                let text = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-                assert_eq!(
-                    text,
-                    Some(expected),
-                    "the original panic payload reaches the caller"
-                );
-            }
-            sent.send(()).unwrap();
-        });
-        finished
-            .recv_timeout(std::time::Duration::from_secs(120))
-            .expect("started workers finish after spawn/setup failure, with no stranded lane");
-    }
-
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn verification_detects_snapshot_and_gaussian_only_differences() {
-        use horizon_core::random::RandomSource;
-        let mut game = super::super::super::native_machines::tests::server_game();
-        game.spawn_mob("minecraft:cow", [0.5, 65.0, 0.5], true, SpawnSite::Plain)
-            .unwrap();
-        let mobs = game.mobs.to_vec();
-        let snapshot = mobs
-            .iter()
-            .map(|m| m.seen(None, game.items()))
-            .collect::<Vec<_>>();
-        let mut random = LevelRandom::for_level(horizon_core::random::LegacyRandom::new(7));
-        random.next_gaussian();
-        let start = Start {
-            events: Vec::new(),
-            random,
-            guests: Vec::new(),
-            player: None,
-            bindings: Default::default(),
-            died: Default::default(),
-            ticked: Default::default(),
-        };
-        let serial = Group::new(mobs.clone(), snapshot.clone(), start.clone());
-        let mut grouped = Group::new(Vec::new(), snapshot, start);
-        assert_eq!(difference(&serial, &grouped, &mobs), None);
-        assert_eq!(
-            difference(&serial, &grouped, &[]),
-            Some("1 mobs serially, 0 in groups".into())
-        );
-        grouped.snapshot[0].position.x += 1.0;
-        assert_eq!(
-            difference(&serial, &grouped, &mobs),
-            Some("the snapshot entries differ".into())
-        );
-        grouped.snapshot[0] = serial.snapshot[0].clone();
-        // Consuming the cached Gaussian changes no LCG bits, only the stream's cache.
-        grouped.random.next_gaussian();
-        assert_eq!(serial.random.state(), grouped.random.state());
-        assert_eq!(
-            difference(&serial, &grouped, &mobs),
-            Some("the level random differ".into())
-        );
-    }
-
-    #[test]
-    fn extreme_plan_boxes_fall_back_without_overflow_or_visits() {
-        let b = Aabb::new(Vec3::new(-1e30, 0.0, -1e30), Vec3::new(1e30, 1.0, 1e30));
-        for size in [CELL, INDEX_CELL] {
-            let mut budget = PLAN_BUDGET;
-            assert!(Cells::visit(b, size, &mut budget, |_| panic!("over budget")).is_none());
-        }
-    }
-
-    /// Mobs of a random scene: herds and strays far apart, faster mobs and wider reads, a few
-    /// villagers claiming far away, village readers, pets near an owner elsewhere, links by id
-    /// (to mobs of the list or not) and raids. Unique ids; most mobs tick.
-    fn random_scene(seed: u64) -> Vec<Reach> {
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut next = move |n: u64| {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (state >> 33) % n
-        };
-        let mut list = Vec::new();
-        for _ in 0..4 + next(6) {
-            let (cx, cz) = (next(6000) as f64 - 3000.0, next(6000) as f64 - 3000.0);
-            let spread = 8 + next(200);
-            for _ in 0..60 + next(80) {
-                let id = 3 * list.len() as u32 + 1;
-                let x = cx + next(spread) as f64 - spread as f64 / 2.0 + next(100) as f64 / 100.0;
-                let z = cz + next(spread) as f64 - spread as f64 / 2.0 + next(100) as f64 / 100.0;
-                let mut r = at(id, x, z);
-                r.ticking = next(10) > 0;
-                r.body = grow(r.body, (next(3) * next(8)) as f64);
-                r.sense = grow(r.body, MIN_SENSE + 16.0 * next(2) as f64 + SLACK);
-                match next(200) {
-                    0 | 1 => {
-                        let (dx, dz) = (next(1000) as i32 - 500, next(1000) as i32 - 500);
-                        let poi = point_box([x as i32 + dx, 64, z as i32 + dz]);
-                        r.claims = Some(union_box(grow(r.body, POI_CLAIM), poi));
-                    }
-                    2 | 3 => r.village_reads = Some(grow(r.body, VILLAGE_SENSE)),
-                    4 => {
-                        let (ax, az) = (next(6000) as f64 - 3000.0, next(6000) as f64 - 3000.0);
-                        let body = grow(point_box([ax as i32, 64, az as i32]), 4.0);
-                        r.away = Some(Away {
-                            at: (ax, az),
-                            body,
-                            sense: grow(body, MIN_SENSE + SLACK),
-                            village_reads: None,
-                        });
-                    }
-                    5 => r.links.push(3 * next(1500) as u32 + 1),
-                    6 => r.raid = Some(next(3) as i32),
-                    _ => {}
-                }
-                list.push(r);
-            }
-        }
-        list
-    }
-
-    /// The plan as it was before `INDEX_CELL` (`islands_why` before the commit "mob islands: the
-    /// plan finds a column's boxes by cells of 32 blocks"): the columns' boxes found by cells of
-    /// `CELL` blocks, a column met in several of the cells a read covers tested again in each,
-    /// and the maps grown from empty. It is kept whole here, its cell index included, so that the
-    /// plan at every cell size is checked against the old one rather than against itself.
-    fn plan_before_index_cells(
-        reaches: &[Reach],
-        lanes: usize,
-        census: &mut Census,
-    ) -> std::result::Result<Plan, Verdict> {
-        /// The cells of `CELL` blocks a box covers, as (x0, z0, x1, z1).
-        fn cells(b: Aabb) -> Option<(i32, i32, i32, i32)> {
-            let (x0, x1, z0, z1) = (
-                b.min(Axis::X),
-                b.max(Axis::X),
-                b.min(Axis::Z),
-                b.max(Axis::Z),
-            );
-            if !(x0.is_finite() && x1.is_finite() && z0.is_finite() && z1.is_finite()) {
-                return None;
-            }
-            let c = |v: f64| (v / CELL).floor() as i32;
-            Some((c(x0), c(z0), c(x1), c(z1)))
-        }
-        /// Boxes by the cells they cover, each visit paid from a budget.
-        #[derive(Default)]
-        struct Cells {
-            map: FxHashMap<(i32, i32), Vec<u32>>,
-        }
-        impl Cells {
-            /// How many cells `b` covers; None when that is no count.
-            fn count(b: Aabb) -> Option<usize> {
-                let (x0, z0, x1, z1) = cells(b)?;
-                let n = (i64::from(x1) - i64::from(x0) + 1)
-                    .checked_mul(i64::from(z1) - i64::from(z0) + 1)?;
-                usize::try_from(n).ok()
-            }
-            fn visit(b: Aabb, budget: &mut usize, mut f: impl FnMut((i32, i32))) -> Option<()> {
-                let (x0, z0, x1, z1) = cells(b)?;
-                *budget = budget.checked_sub(Self::count(b)?)?;
-                for x in x0..=x1 {
-                    for z in z0..=z1 {
-                        f((x, z));
-                    }
-                }
-                Some(())
-            }
-            fn insert(&mut self, i: u32, b: Aabb, budget: &mut usize) -> Option<()> {
-                Self::visit(b, budget, |cell| self.map.entry(cell).or_default().push(i))
-            }
-            fn query(&self, b: Aabb, budget: &mut usize, mut f: impl FnMut(u32)) -> Option<()> {
-                let mut found = 0usize;
-                Self::visit(b, budget, |cell| {
-                    if let Some(list) = self.map.get(&cell) {
-                        found += list.len();
-                        list.iter().copied().for_each(&mut f);
-                    }
-                })?;
-                *budget = budget.checked_sub(found)?;
-                Some(())
-            }
-        }
-        let ticking = reaches.iter().filter(|r| r.ticking).count();
-        census.ticking = ticking;
-        if lanes < 2 {
-            return Err(Verdict::OneLane);
-        }
-        if ticking < MIN_TICKING {
-            return Err(Verdict::FewTicking);
-        }
-        let n = reaches.len();
-        let mut budget = PLAN_BUDGET;
-        let mut sets = Sets {
-            parent: (0..n as u32).collect(),
-        };
-        // Joining two mobs that can't reach each other only costs parallelism, never the
-        // result, so the plan works in columns of CELL blocks: every mob of a column is one
-        // island, and a column joins every column its mobs' reaches meet. A column holds the box
-        // around its mobs' bodies, around their reads, around its villagers' points of interest
-        // and around the village reads of the mobs that make them.
-        #[derive(Clone, Copy)]
-        struct Column {
-            first: u32,
-            body: Aabb,
-            sense: Aabb,
-            claims: Option<Aabb>,
-            village_reads: Option<Aabb>,
-        }
-        let widen = |a: Option<Aabb>, b: Option<Aabb>| match (a, b) {
-            (Some(a), Some(b)) => Some(union_box(a, b)),
-            (a, b) => a.or(b),
-        };
-        let mut columns: Vec<Column> = Vec::new();
-        let mut column_of = FxHashMap::<(i32, i32), u32>::default();
-        let mut index = FxHashMap::<u32, u32>::default();
-        for (i, r) in reaches.iter().enumerate() {
-            index.entry(r.id).or_insert(i as u32);
-            // Where it stands, then where a teleport can take it, each in its own column.
-            let away = r
-                .away
-                .iter()
-                .map(|a| (a.at, a.body, a.sense, None, a.village_reads));
-            let parts = std::iter::once((r.at, r.body, r.sense, r.claims, r.village_reads));
-            for (at, body, sense, claims, village_reads) in parts.chain(away) {
-                let key = ((at.0 / CELL).floor() as i32, (at.1 / CELL).floor() as i32);
-                let next = columns.len() as u32;
-                let c = *column_of.entry(key).or_insert(next);
-                if c == next {
-                    columns.push(Column {
-                        first: i as u32,
-                        body,
-                        sense,
-                        claims,
-                        village_reads,
-                    });
-                    continue;
-                }
-                sets.join(columns[c as usize].first, i as u32);
-                let col = &mut columns[c as usize];
-                col.body = union_box(col.body, body);
-                col.sense = union_box(col.sense, sense);
-                col.claims = widen(col.claims, claims);
-                col.village_reads = widen(col.village_reads, village_reads);
-            }
-        }
-        // Columns by the cells their boxes cover, and the columns that claim.
-        let (mut bodies, mut claims) = (Cells::default(), Cells::default());
-        let mut claiming = Vec::new();
-        for (c, col) in columns.iter().enumerate() {
-            bodies
-                .insert(c as u32, col.body, &mut budget)
-                .ok_or(Verdict::OverBudget)?;
-            if let Some(b) = col.claims {
-                claims
-                    .insert(c as u32, b, &mut budget)
-                    .ok_or(Verdict::OverBudget)?;
-                claiming.push(c as u32);
-            }
-        }
-        for col in &columns {
-            bodies
-                .query(col.sense, &mut budget, |j| {
-                    let other = &columns[j as usize];
-                    if other.body.intersects(col.sense) {
-                        sets.join(col.first, other.first);
-                    }
-                })
-                .ok_or(Verdict::OverBudget)?;
-            if let Some(reads) = col.village_reads {
-                let mut meet = |j: u32| {
-                    let other = &columns[j as usize];
-                    if other.claims.is_some_and(|b| b.intersects(reads)) {
-                        sets.join(col.first, other.first);
-                    }
-                };
-                // A village read covers some four hundred cells, and a level has few claiming
-                // columns: testing each of them finds the same ones for less.
-                if claiming.len() < Cells::count(reads).ok_or(Verdict::OverBudget)? {
-                    budget = budget
-                        .checked_sub(claiming.len())
-                        .ok_or(Verdict::OverBudget)?;
-                    claiming.iter().copied().for_each(&mut meet);
-                } else {
-                    claims
-                        .query(reads, &mut budget, &mut meet)
-                        .ok_or(Verdict::OverBudget)?;
-                }
-            }
-        }
-        let mut raids = FxHashMap::<i32, u32>::default();
-        for (i, r) in reaches.iter().enumerate() {
-            for id in &r.links {
-                if let Some(&j) = index.get(id) {
-                    sets.join(i as u32, j);
-                }
-            }
-            if let Some(raid) = r.raid {
-                let first = *raids.entry(raid).or_insert(i as u32);
-                sets.join(first, i as u32);
-            }
-        }
-        // Islands, in the order of their first mob; their ticking mobs are their weight.
-        let mut islands: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut slot = FxHashMap::<u32, usize>::default();
-        for (i, r) in reaches.iter().enumerate() {
-            let root = sets.find(i as u32);
-            let k = *slot.entry(root).or_insert_with(|| {
-                islands.push((0, Vec::new()));
-                islands.len() - 1
-            });
-            islands[k].1.push(i);
-            islands[k].0 += usize::from(r.ticking);
-        }
-        let largest = islands.iter().map(|i| i.0).max().unwrap_or(0);
-        (census.islands, census.largest) = (islands.len(), largest);
-        if largest * 4 > ticking * 3 {
-            return Err(Verdict::OneIsland);
-        }
-        // Heaviest first (stable: ties keep the list's order), each to the lightest group.
-        islands.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let mut groups: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new()); lanes];
-        for (weight, members) in islands {
-            let g = groups
-                .iter_mut()
-                .min_by_key(|g| g.0)
-                .ok_or(Verdict::OneGroup)?;
-            g.0 += weight;
-            g.1.extend(members);
-        }
-        let mut groups: Vec<Vec<usize>> = groups
-            .into_iter()
-            .filter(|g| !g.1.is_empty())
-            .map(|g| g.1)
-            .collect();
-        for g in &mut groups {
-            g.sort_unstable();
-        }
-        if groups.len() > 1 {
-            Ok(Plan { groups })
-        } else {
-            Err(Verdict::OneGroup)
-        }
-    }
-
-    /// The plan does not depend on the size of the cells it finds the boxes by: at the columns'
-    /// own size (`CELL`) and at smaller and larger ones, every random scene gives the groups the
-    /// plan gave before `INDEX_CELL` ([`plan_before_index_cells`]), or keeps the tick serial for
-    /// the same reason, and its census finds the same islands; so does `islands_why`, the tick's
-    /// own entry.
-    #[test]
-    fn the_plan_is_the_same_whatever_cells_find_the_boxes() {
-        let (mut cases, mut grouped) = (0, 0);
-        for seed in 0..48 {
-            let list = random_scene(seed);
-            for lanes in [2, 4, 7] {
-                let census_of = |census: Census| (census.ticking, census.islands, census.largest);
-                let plan = |cell: f64| {
-                    let mut census = Census::default();
-                    let plan = islands_in_cells(&list, lanes, &mut census, cell);
-                    (plan.map(|p| p.groups), census_of(census))
-                };
-                let expected = {
-                    let mut census = Census::default();
-                    let plan = plan_before_index_cells(&list, lanes, &mut census);
-                    (plan.map(|p| p.groups), census_of(census))
-                };
-                assert_ne!(expected.0, Err(Verdict::OverBudget), "seed {seed}: too big a scene");
-                cases += 1;
-                grouped += usize::from(expected.0.is_ok());
-                for cell in [CELL, 24.0, INDEX_CELL, 64.0, 128.0] {
-                    let found = plan(cell);
-                    assert_eq!(found, expected, "seed {seed}, {lanes} lanes, cells of {cell}");
-                }
-                let tick = {
-                    let mut census = Census::default();
-                    let plan = islands_why(&list, lanes, &mut census);
-                    (plan.map(|p| p.groups), census_of(census))
-                };
-                assert_eq!(tick, expected, "seed {seed}, {lanes} lanes: islands_why");
-            }
-        }
-        assert!(grouped * 4 > cases, "too few scenes split ({grouped} of {cases})");
-    }
-
-    #[test]
-    fn parallel_spatial_merges_ranges_and_matches_serial_budget() {
-        if horizon_client::parallel::helpers() < 2 {
-            eprintln!("skipping parallel spatial test: at least two tick helpers are required");
-            return;
-        }
-        const WORKERS: usize = 2;
-        const TEST_MIN_RANGE: usize = 4;
-        // Two four-column ranges. Bodies 3 and 4 meet across the split;
-        // column 0 also reads a claim from column 7 in the second range.
-        let columns: Vec<_> = [0.0, 20.0, 40.0, 60.0, 80.0, 1000.0, 2000.0, 175.0]
-            .into_iter()
-            .enumerate()
-            .map(|(i, x)| {
-                let first = i as u32;
-                let reach = at(first, x, 0.0);
-                Column {
-                    first,
-                    body: reach.body,
-                    sense: reach.sense,
-                    claims: (i == 7).then(|| grow(reach.body, POI_CLAIM)),
-                    village_reads: (i == 0).then(|| grow(reach.body, VILLAGE_SENSE)),
-                }
-            })
-            .collect();
-        assert_eq!(columns.len(), WORKERS * TEST_MIN_RANGE);
-
-        let mut bodies = Cells::new(INDEX_CELL, columns.len());
-        let mut claims = Cells::new(INDEX_CELL, 0);
-        let mut claiming = Vec::new();
-        let mut budget = PLAN_BUDGET;
-        for col in &columns {
-            bodies.insert(col.first, col.body, &mut budget).unwrap();
-            if let Some(bounds) = col.claims {
-                claims.insert(col.first, bounds, &mut budget).unwrap();
-                claiming.push(col.first);
-            }
-        }
-        let run = |workers, mut left| {
-            let mut sets = Sets { parent: (0..columns.len() as u32).collect() };
-            connect_columns(
-                &columns, &bodies, &claims, &claiming, &mut sets, &mut left, workers,
-                TEST_MIN_RANGE,
-            )?;
-            let roots: Vec<_> = (0..columns.len() as u32).map(|i| sets.find(i)).collect();
-            Ok::<_, Verdict>((roots, left))
-        };
-
-        let serial = run(1, budget).unwrap();
-        assert_eq!(serial.0, vec![0, 0, 0, 0, 0, 5, 6, 0]);
-        assert_eq!(run(WORKERS, budget).unwrap(), serial);
-        let spent = budget - serial.1;
-        // The exact total fits, even though the first range spends more than half.
-        assert_eq!(run(WORKERS, spent), Ok((serial.0, 0)));
-        // Both ranges fit this cap individually, but their sum exceeds it.
-        assert_eq!(run(1, spent - 1), Err(Verdict::OverBudget));
-        assert_eq!(run(WORKERS, spent - 1), Err(Verdict::OverBudget));
-        assert_eq!(run(WORKERS, 0), Err(Verdict::OverBudget));
-    }
-
-    /// A mob with a one-block body at (x, z), reading 34 blocks around it (`MIN_SENSE` + `SLACK`).
-    fn at(id: u32, x: f64, z: f64) -> Reach {
-        let feet = Vec3::new(x, 64.0, z);
-        let body = grow(Aabb::new(feet, Vec3::new(x + 1.0, 65.0, z + 1.0)), SLACK);
-        Reach {
-            at: (x, z),
-            ticking: true,
-            body,
-            sense: grow(body, MIN_SENSE + SLACK),
-            village_reads: None,
-            claims: None,
-            id,
-            links: Vec::new(),
-            raid: None,
-            away: None,
-        }
-    }
-
-    /// `count` mobs around (x, z), ids from `first`.
-    fn herd(first: u32, count: u32, x: f64, z: f64) -> Vec<Reach> {
-        (0..count)
-            .map(|k| at(first + k, x + f64::from(k % 8), z + f64::from(k / 8)))
-            .collect()
-    }
-
-    /// The group holding each mob of the list.
-    fn group_of(plan: &Plan, n: usize) -> Vec<usize> {
-        let mut of = vec![usize::MAX; n];
-        for (g, members) in plan.groups.iter().enumerate() {
-            for &k in members {
-                assert_eq!(of[k], usize::MAX, "mob {k} is in two groups");
-                of[k] = g;
-            }
-        }
-        assert!(of.iter().all(|&g| g != usize::MAX), "a mob is in no group");
-        of
-    }
-
-    /// Herds far apart, their mobs interleaved in the list: one group each, every group in list
-    /// order.
-    #[test]
-    fn far_herds_go_to_their_own_groups_in_list_order() {
-        let (a, b) = (herd(0, 200, 0.0, 0.0), herd(1000, 200, 1000.0, 0.0));
-        let list: Vec<Reach> = a.into_iter().zip(b).flat_map(|(a, b)| [a, b]).collect();
-        let plan = islands(&list, 2).expect("two herds split");
-        let of = group_of(&plan, list.len());
-        for (k, r) in list.iter().enumerate() {
-            assert_eq!(of[k], of[(r.id >= 1000) as usize], "mob {}", r.id);
-        }
-        assert_ne!(of[0], of[1]);
-        assert!(plan.groups.iter().all(|g| g.is_sorted()));
-    }
-
-    /// A herd whose reads meet another's bodies joins it; a herd out of reach stays apart, and
-    /// so does one past the reach a mob's move and sense add up to.
-    #[test]
-    fn herds_within_reach_share_an_island() {
-        let mut list = herd(0, 150, 0.0, 0.0);
-        // 30 blocks past the first herd's edge: within its 34 blocks of sense.
-        list.extend(herd(1000, 150, 38.0, 0.0));
-        list.extend(herd(2000, 150, 500.0, 0.0));
-        list.extend(herd(3000, 150, 1000.0, 0.0));
-        let plan = islands(&list, 4).expect("three islands");
-        let of = group_of(&plan, list.len());
-        assert_eq!(of[0], of[150], "within reach");
-        assert_ne!(of[0], of[300]);
-        assert_ne!(of[300], of[450]);
-        assert_eq!(plan.groups.len(), 3);
-    }
-
-    /// Mobs linked by id (a target, a leash, a raid...) share an island at any distance.
-    #[test]
-    fn links_join_mobs_at_any_distance() {
-        let mut list = herd(0, 150, 0.0, 0.0);
-        list.extend(herd(1000, 150, 1000.0, 0.0));
-        list.extend(herd(2000, 150, 2000.0, 0.0));
-        list.extend(herd(3000, 150, 3000.0, 0.0));
-        list[5].links.push(1007);
-        list[460].raid = Some(9);
-        list[301].raid = Some(9);
-        let plan = islands(&list, 4).expect("two islands");
-        let of = group_of(&plan, list.len());
-        assert_eq!(of[0], of[150], "the link");
-        assert_eq!(of[300], of[450], "the raid");
-        assert_ne!(of[0], of[300]);
-        // An id that isn't in the list joins nothing.
-        list[5].links = vec![99_999];
-        assert_eq!(islands(&list, 4).expect("three islands").groups.len(), 3);
-    }
-
-    /// A villager's points of interest join the mobs that read the village data near them.
-    #[test]
-    fn village_readers_join_the_villagers_they_read() {
-        let mut list = herd(0, 150, 0.0, 0.0);
-        list.extend(herd(1000, 150, 1000.0, 0.0));
-        list.extend(herd(2000, 150, 2000.0, 0.0));
-        // A villager of the first herd claims a bed 600 blocks away; a mob of the third herd
-        // reads the villages around it.
-        let bed = point_box([600, 64, 0]);
-        list[3].claims = Some(union_box(grow(list[3].body, POI_CLAIM), bed));
-        list[300].village_reads = Some(grow(point_box([600, 64, 0]), 4.0));
-        let plan = islands(&list, 3).expect("two islands");
-        let of = group_of(&plan, list.len());
-        assert_eq!(of[0], of[300]);
-        assert_ne!(of[0], of[150]);
-    }
-
-    /// Exercise the actual Mob/Seen-to-reach conversion, not just hand-built planner boxes.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn actual_reaches_cover_links_villages_and_bounded_moves() {
-        let mut game = super::super::super::native_machines::tests::server_game();
-        game.spawn_mob("minecraft:enderman", [0.5, 180.0, 0.5], true, SpawnSite::Plain)
-            .unwrap();
-        let enderman = game.mobs.pop().unwrap();
-        game.spawn_mob("minecraft:cow", [0.5, 65.0, 0.5], true, SpawnSite::Plain)
-            .unwrap();
-        let kind = Arc::clone(&game.mobs[0].kind);
-        let mut mobs: Vec<_> = (0..400)
-            .map(|i| {
-                let x = f64::from(i / 100 * 1000 + i % 8);
-                let z = f64::from(i % 100 / 8);
-                let key = (x as i32 >> 4, z as i32 >> 4);
-                if !game.world.chunks.contains_key(&key) {
-                    game.world.chunks.insert(
-                        key,
-                        Arc::new(horizon_client::chunk::Chunk::empty(key.0, key.1)),
-                    );
-                }
-                Mob::new(i, Arc::clone(&kind), Vec3::new(x, 65.0, z), 0.0)
-            })
-            .collect();
-        let mut snapshot: Vec<_> = mobs.iter().map(|m| m.seen(None, game.items())).collect();
-        let base = game.mob_world_base(&[]);
-        let players = super::super::super::natural_spawning::NearestPlayers::new(&[]);
-        let nearest = super::super::prep::MobsNearest::new(
-            &players,
-            &super::super::prep::positions(&mobs),
-            false,
-        );
-        let turns = Turns {
-            base: &base,
-            ticking: &|_, _| true,
-            nearest: &nearest,
-            single_player: Some(None),
-            canceled: &|_| false,
-            difficulty: &|_| horizon_client::mobs::spawning::LocalDifficulty::new(2, 0, 0, 0.0),
-            cached_difficulty: None,
-        };
-        // The host player stands in the third herd.
-        let owners = [([0, 0, 0, 7], Vec3::new(2003.5, 65.0, 3.5))];
-        let plan = |mobs: &[Mob], snapshot: &[Seen]| {
-            islands(&reaches(mobs, snapshot, &turns, &owners).unwrap(), 4).unwrap()
-        };
-        assert_eq!(plan(&mobs, &snapshot).groups.len(), 4);
-        for relation in 0..8 {
-            let mut linked = snapshot.clone();
-            match relation {
-                0 => linked[0].target = Some(Who::Mob(100)),
-                1 => linked[0].hurt_by = Some((Who::Mob(100), 1)),
-                2 => linked[0].leash = Some(leash::Holder::Mob(100)),
-                3 => linked[0].vehicle = Some(100),
-                4 => linked[0].caravan = 101,
-                5 => linked[0].school.0 = Some(100),
-                6 => mobs[0].mount = Some(100),
-                _ => mobs[0].extra.rider = Some(100),
-            }
-            let of = group_of(&plan(&mobs, &linked), mobs.len());
-            assert_eq!(of[0], of[100], "relation {relation}");
-            assert_ne!(of[0], of[200]);
-            mobs[0].mount = None;
-            mobs[0].extra.rider = None;
-        }
-        horizon_client::mobs::raider::state_mut(&mut mobs[0]).raid_id = Some(7);
-        horizon_client::mobs::raider::state_mut(&mut mobs[100]).raid_id = Some(7);
-        let of = group_of(&plan(&mobs, &snapshot), mobs.len());
-        assert_eq!(of[0], of[100], "one raid cannot split");
-        horizon_client::mobs::raider::state_mut(&mut mobs[0]).raid_id = None;
-        horizon_client::mobs::raider::state_mut(&mut mobs[100]).raid_id = None;
-        snapshot[0].species = Species::Villager;
-        snapshot[0].bed = Some([2000, 65, 0]);
-        snapshot[200].species = Species::IronGolem;
-        let of = group_of(&plan(&mobs, &snapshot), mobs.len());
-        assert_eq!(of[0], of[200], "a remote bed reaches its village reader");
-        assert_ne!(of[0], of[100]);
-        snapshot[0].species = Species::Cow;
-        snapshot[0].bed = None;
-        snapshot[200].species = Species::Cow;
-        assert_eq!(plan(&mobs, &snapshot).groups.len(), 4);
-        let unchanged = mobs[0].clone();
-        // A wither's side head keeps its target by id (`wither::target_pos`).
-        snapshot[0].species = Species::Wither;
-        mobs[0].extra.ints[1] = 100;
-        let of = group_of(&plan(&mobs, &snapshot), mobs.len());
-        assert_eq!(of[0], of[100], "a wither's head target");
-        assert_ne!(of[0], of[200]);
-        mobs[0] = unchanged.clone();
-        // A warden's suspect, kept in its anger.
-        snapshot[0].species = Species::Warden;
-        let mut warden = horizon_client::mobs::warden::Warden::default();
-        warden.anger.increase(Who::Mob(300), 80);
-        mobs[0].extra.warden = Some(Box::new(warden));
-        let of = group_of(&plan(&mobs, &snapshot), mobs.len());
-        assert_eq!(of[0], of[300], "a warden's suspect");
-        assert_ne!(of[0], of[100]);
-        snapshot[0].species = Species::Cow;
-        mobs[0] = unchanged.clone();
-        // A pet joins the mobs near its owner, and only those; another player's pet nothing.
-        mobs[0].extra.owner = Some([0, 0, 0, 7]);
-        let of = group_of(&plan(&mobs, &snapshot), mobs.len());
-        assert_eq!(of[0], of[200], "the pet's owner stands in the third herd");
-        assert_ne!(of[0], of[100]);
-        assert_ne!(of[0], of[300]);
-        mobs[0].extra.owner = Some([0, 0, 0, 8]);
-        assert_eq!(plan(&mobs, &snapshot).groups.len(), 4, "no such owner here");
-        mobs[0] = unchanged.clone();
-        // A nearby teleport candidate can land far below the enderman.
-        let watch = [enderman.seen(None, game.items())];
-        let reach = reaches(std::slice::from_ref(&enderman), &watch, &turns, &owners).unwrap();
-        let landing = enderman.bounds_at(Vec3::new(20.5, 65.0, 0.5));
-        assert!(enderman.position.y - landing.min(Axis::Y) > jump(Species::Enderman));
-        for axis in [Axis::X, Axis::Y, Axis::Z] {
-            assert!(reach[0].body.min(axis) <= landing.min(axis));
-            assert!(reach[0].body.max(axis) >= landing.max(axis));
-        }
-        // Chorus fruit: half its 16-block diameter around the mob, and down to the world's floor.
-        mobs[0]
-            .extra
-            .set_main_hand(Some("minecraft:chorus_fruit".into()));
-        let r = &reaches(&mobs, &snapshot, &turns, &owners).unwrap()[0];
-        let plain = &reaches(
-            std::slice::from_ref(&unchanged),
-            &snapshot[..1],
-            &turns,
-            &owners,
-        )
-        .unwrap()[0];
-        assert!((r.body.max(Axis::X) - plain.body.max(Axis::X) - 9.0).abs() < 1e-9);
-        assert!(r.body.min(Axis::Y) < -1e9);
-        assert_eq!(plan(&mobs, &snapshot).groups.len(), 4, "its own herd only");
-        mobs[0] = unchanged.clone();
-        // Changed locomotion grows the reach by its bound, even from rest and with NoAI: a
-        // Speed II effect by a few blocks, a speed of 128 to the next herd, not the one after.
-        mobs[0]
-            .extra
-            .effects
-            .push(horizon_client::mobs::StoredEffect::new(
-                "minecraft:speed",
-                100,
-                1,
-            ));
-        let speedy = reaches(&mobs, &snapshot, &turns, &owners).unwrap()[0].body;
-        let grown = speedy.max(Axis::X) - plain.body.max(Axis::X);
-        assert!(grown > 1.0 && grown < 10.0, "{grown}");
-        assert_eq!(plan(&mobs, &snapshot).groups.len(), 4);
-        mobs[0] = unchanged.clone();
-        for attr in [
-            horizon_client::mobs::finalize::Attr::MovementSpeed,
-            horizon_client::mobs::finalize::Attr::FlyingSpeed,
-        ] {
-            horizon_client::mobs::finalize::set_base(&mut mobs[0], attr, 128.0);
-            mobs[0].no_ai = true;
-            let of = group_of(&plan(&mobs, &snapshot), mobs.len());
-            assert_eq!(of[0], of[100], "{attr:?}");
-            assert_ne!(of[0], of[200], "{attr:?}");
-            mobs[0] = unchanged.clone();
-        }
-        let bad = |mobs: &[Mob], snapshot: &[Seen]| {
-            let bad = reaches_why(mobs, snapshot, &turns, &owners).err().unwrap();
-            (bad.verdict, bad.mob.map(|m| m.0))
-        };
-        mobs[0].velocity.x = f64::NAN;
-        assert_eq!(
-            bad(&mobs, &snapshot),
-            (Verdict::UnboundedState, Some(snapshot[0].id))
-        );
-        mobs[0] = unchanged;
-        mobs[0].position.y = f64::NAN;
-        assert_eq!(
-            bad(&mobs, &snapshot),
-            (Verdict::UnboundedState, Some(snapshot[0].id))
-        );
-        assert_eq!(
-            bad(&mobs, &snapshot[..399]),
-            (Verdict::UnboundedLists, None)
-        );
-        // Who reads the villages, by day and by night (`reads_villages`), whatever the lanes.
-        let mut day = game.mob_world_base(&[]);
-        day.daylight = true;
-        let mut night = game.mob_world_base(&[]);
-        night.daylight = false;
-        let readers = [
-            (Species::Villager, true, true),
-            (Species::IronGolem, true, true),
-            (Species::Fox, true, true),
-            (Species::Zombie, false, true),
-            (Species::Husk, false, true),
-            (Species::ZombieVillager, false, true),
-            (Species::Drowned, false, false),
-            (Species::ZombifiedPiglin, false, false),
-            (Species::Cow, false, false),
-        ];
-        for (species, by_day, by_night) in readers {
-            let mut seen = snapshot[1..2].to_vec();
-            seen[0].species = species;
-            for (base, reads) in [(&day, by_day), (&night, by_night)] {
-                let turns = Turns {
-                    base,
-                    ticking: &|_, _| true,
-                    nearest: &nearest,
-                    single_player: Some(None),
-                    canceled: &|_| false,
-                    difficulty: &|_| {
-                        horizon_client::mobs::spawning::LocalDifficulty::new(2, 0, 0, 0.0)
-                    },
-                    cached_difficulty: None,
-                };
-                let r = &reaches(&mobs[1..2], &seen, &turns, &[]).unwrap()[0];
-                let by = if base.daylight { "day" } else { "night" };
-                assert_eq!(r.village_reads.is_some(), reads, "{species:?} by {by}");
-            }
-        }
-    }
-
-    /// A later id is visible frozen without waiting; an earlier id waits for its publication,
-    /// and a lane that unwinds without publishing releases the lookup instead of hanging it.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn foreign_lookup_observes_serial_visibility_and_unwind() {
-        let mut game = super::super::super::native_machines::tests::server_game();
-        game.spawn_mob("minecraft:cow", [0.5, 65.0, 0.5], true, SpawnSite::Plain)
-            .unwrap();
-        let template = game.mobs[0].seen(None, game.items());
-        let (sent, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let draws = OrderedDraws::new(&horizon_core::random::LegacyRandom::new(7), 2);
-            let mut frozen = vec![template.clone(), template];
-            frozen[0].id = 10;
-            frozen[1].id = 11;
-            let board = Board {
-                index: [(10, 0), (11, 1)].into_iter().collect(),
-                frozen,
-                published: vec![OnceLock::new(), OnceLock::new()],
-                lane_of: vec![0, 1],
-                lanes: 2,
-                draws,
-            };
-            let foreign = Foreign {
-                board: &board,
-                reader: Cell::new(0),
-            };
-            assert_eq!(foreign.seen(11).unwrap().position, board.frozen[1].position);
-            assert!(foreign.seen(999).is_none());
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    let mut random = board.draws.lane(0);
-                    let _done = random.lane_done();
-                    random.begin_item(0);
-                    let publisher = Foreign {
-                        board: &board,
-                        reader: Cell::new(0),
-                    };
-                    let mut moved = board.frozen[0].clone();
-                    moved.position.x = 42.0;
-                    publisher.publish(0, &moved);
-                });
-                let later = Foreign {
-                    board: &board,
-                    reader: Cell::new(1),
-                };
-                assert_eq!(later.seen(10).unwrap().position.x, 42.0);
-            });
-            let missing = Board {
-                published: vec![OnceLock::new(), OnceLock::new()],
-                draws: OrderedDraws::new(&horizon_core::random::LegacyRandom::new(7), 2),
-                ..board
-            };
-            std::thread::scope(|s| {
-                let earlier = s.spawn(|| {
-                    let random = missing.draws.lane(0);
-                    let _done = random.lane_done();
-                    panic!("turn failed before publication");
-                });
-                let later = Foreign {
-                    board: &missing,
-                    reader: Cell::new(1),
-                };
-                assert!(later.seen(10).is_none());
-                assert!(earlier.join().is_err());
-            });
-            let _ = sent.send(());
-        });
-        finished
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("foreign wait released");
-    }
-
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn moved_riders_use_loaded_and_ticking_state_at_their_turn() {
-        let mut game = super::super::super::native_machines::tests::server_game();
-        game.spawn_mob("minecraft:cow", [0.5, 65.0, 0.5], true, SpawnSite::Plain)
-            .unwrap();
-        let kind = Arc::clone(&game.mobs[0].kind);
-        game.world.chunks.insert(
-            (62, 0),
-            Arc::new(horizon_client::chunk::Chunk::empty(62, 0)),
-        );
-        let mobs: Vec<_> = [1.5, 0.5, 1001.5, 1001.5]
-            .into_iter()
-            .enumerate()
-            .map(|(i, x)| {
-                let mut m = Mob::new(
-                    i as u32 + 10,
-                    Arc::clone(&kind),
-                    Vec3::new(x, 65.0, 0.5),
-                    0.0,
-                );
-                m.no_ai = true;
-                m.persistent = true;
-                m
-            })
-            .collect();
-        let mut list: horizon_client::join_seq::JoinList<Mob> = mobs.into_iter().collect();
-        horizon_client::mobs::riders::link(&mut list, 11, 10);
-        horizon_client::mobs::riders::link(&mut list, 13, 12);
-        let mut mobs: Vec<Mob> = list.into_iter().collect();
-        let snapshot: Vec<_> = mobs.iter().map(|m| m.seen(None, game.items())).collect();
-        // A passenger is repositioned after the initial snapshot: one enters the ticking area,
-        // another leaves the loaded area. The turn must not reuse those initial roles.
-        mobs[1].position.x = 1.5;
-        mobs[3].position.x = 1024.5;
-        let base = game.mob_world_base(&[]);
-        let players = super::super::super::natural_spawning::NearestPlayers::new(&[]);
-        let nearest = super::super::prep::MobsNearest::new(
-            &players,
-            &super::super::prep::positions(&mobs),
-            false,
-        );
-        let ticking = |x: i32, _: i32| x.rem_euclid(1000) >= 1;
-        let mut turns = Turns {
-            base: &base,
-            ticking: &ticking,
-            nearest: &nearest,
-            single_player: Some(None),
-            canceled: &|_| false,
-            difficulty: &|_| horizon_client::mobs::spawning::LocalDifficulty::new(2, 0, 0, 0.0),
-            cached_difficulty: None,
-        };
-        let start = Start {
-            events: Vec::new(),
-            random: LevelRandom::for_level(horizon_core::random::LegacyRandom::new(7)),
-            guests: Vec::new(),
-            player: None,
-            bindings: Default::default(),
-            died: Default::default(),
-            ticked: Default::default(),
-        };
-        let shared = Shared {
-            uuid: None,
-            level_id: "minecraft:overworld",
-            path_changes: &[],
-            guest_ids: &[],
-            guest_identities: &[],
-            items: game.items(),
-            registry: game.pack.assets.registry,
-            block_registries: &game.pack.block_registries,
-            damage_hooks: &game.damage_hooks,
-        };
-        let mut serial = Group::new(mobs.clone(), snapshot.clone(), start.clone());
-        serial.run(&mut turns, &shared, None);
-        turns.cached_difficulty = None;
-        let grouped = Islands {
-            uuid: None,
-            ticking: &|| Box::new(ticking),
-            host: HostSerial::default(),
-        }
-        .run(
-            Plan {
-                groups: vec![vec![0, 1], vec![2, 3]],
-            },
-            &mut mobs,
-            snapshot,
-            start,
-            &mut turns,
-            &shared,
-        );
-        let expected: FxHashSet<_> = [10, 11, 12].into_iter().collect();
-        assert_eq!(serial.ticked, expected);
-        assert_eq!(grouped.ticked, expected);
-        // The mobs are back in the rows, in the list's order; the result holds none.
-        assert!(grouped.mobs.is_empty());
-        assert_eq!(mobs.iter().map(|m| m.id).collect::<Vec<_>>(), [10, 11, 12, 13]);
-        assert_eq!(difference(&serial, &grouped, &mobs), None);
-    }
-
-    /// The loop stays serial with too few ticking mobs, one island holding most of them, or one
-    /// lane; resting mobs weigh nothing.
-    #[test]
-    fn small_or_lopsided_loops_run_serially() {
-        let mut list = herd(0, 100, 0.0, 0.0);
-        list.extend(herd(1000, 100, 1000.0, 0.0));
-        assert!(islands(&list, 2).is_none(), "200 ticking mobs");
-        list.extend(herd(2000, 100, 2000.0, 0.0));
-        assert!(islands(&list, 2).is_some());
-        assert!(islands(&list, 1).is_none(), "one lane");
-        let mut lopsided = herd(0, 400, 0.0, 0.0);
-        lopsided.extend(herd(1000, 100, 1000.0, 0.0));
-        assert!(islands(&lopsided, 2).is_none(), "one island holds 4 in 5");
-        // The small herd's resting mobs leave the big one 400 of 400 ticking mobs.
-        let mut resting = herd(0, 300, 0.0, 0.0);
-        resting.extend(herd(1000, 300, 1000.0, 0.0).into_iter().map(|r| Reach {
-            ticking: false,
-            ..r
-        }));
-        assert!(islands(&resting, 2).is_none());
-    }
-
-    /// A serial tick says why: the verdict the `mob_islands.ticks` counter is labelled with, and
-    /// what the plan found (how many tick, how many islands, the largest) when it got that far.
-    #[test]
-    fn a_serial_tick_names_its_rule() {
-        let why = |list: &[Reach], lanes| {
-            let mut census = Census::default();
-            let verdict = islands_why(list, lanes, &mut census).err();
-            (verdict, (census.ticking, census.islands, census.largest))
-        };
-        let mut few = herd(0, 100, 0.0, 0.0);
-        few.extend(herd(1000, 100, 1000.0, 0.0));
-        assert_eq!(why(&few, 2), (Some(Verdict::FewTicking), (200, 0, 0)));
-        let mut three = few.clone();
-        three.extend(herd(2000, 100, 2000.0, 0.0));
-        assert_eq!(why(&three, 1), (Some(Verdict::OneLane), (300, 0, 0)));
-        assert_eq!(why(&three, 2), (None, (300, 3, 100)));
-        let mut lopsided = herd(0, 400, 0.0, 0.0);
-        lopsided.extend(herd(1000, 100, 1000.0, 0.0));
-        assert_eq!(why(&lopsided, 2), (Some(Verdict::OneIsland), (500, 2, 400)));
-    }
-
-    fn separated_herds_game() -> Game<'static> {
-        let mut game = super::super::super::native_machines::tests::server_game();
-        game.build_registries();
-        game.set_allow_commands(true);
-        let feet = Vec3::new(104.5, 65.0, 8.5);
-        game.player = Some(horizon_client::motion::PlayerMotion::new(game.motion, feet).unwrap());
-        for x in -3..=16 {
-            for z in -3..=3 {
-                let chunk = horizon_client::chunk::Chunk::empty(x, z);
-                game.world.chunks.insert((x, z), Arc::new(chunk));
-            }
-        }
-        game.update_chunk_tickets();
-        let stone = game.pack.assets.registry.default_state("minecraft:stone");
-        let kinds = [
-            "pig",
-            "cow",
-            "sheep",
-            "chicken",
-            "wolf",
-            "rabbit",
-            "goat",
-            "frog",
-            "armadillo",
-            "camel",
-        ];
-        for herd in 0..3 {
-            let x0 = 96 * herd;
-            for x in x0..x0 + 20 {
-                for z in 0..20 {
-                    game.world.set(x, 64, z, stone.unwrap()).unwrap();
-                }
-            }
-            // Packed 0.6 blocks apart: they push each other.
-            for k in 0..110 {
-                let x = f64::from(x0 + 2) + f64::from(k % 10) * 0.6;
-                let z = 2.0 + f64::from(k / 10) * 0.6;
-                let kind = kinds[k as usize % kinds.len()];
-                assert!(game.run_command(&format!("summon {kind} {x:.2} 66 {z:.2}")));
-            }
-        }
-        game
-    }
-
-    /// Mob ticks in islands on several threads leave every mob, the level random and the death
-    /// marks as the serial loop does: three herds of animals far apart, packed so they push each
-    /// other, some with brains that draw from the level random (no villagers: their village reads
-    /// reach the next herd).
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn islands_tick_their_mobs_as_one_thread_does() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                LANES.with(|l| l.set(None));
-                VERIFY.with(|v| v.set(false));
-            }
-        }
-        let _reset = Reset;
-        let mut game = separated_herds_game();
-        let (mobs, random, died) = (
-            game.mobs.clone(),
-            game.world.random.clone(),
-            game.died.clone(),
-        );
-        let mut runs = Vec::new();
-        let mut seeds = None;
-        for lanes in [1, 3] {
-            (game.mobs, game.world.random, game.died) =
-                (mobs.clone(), random.clone(), died.clone());
-            LANES.with(|l| l.set(Some(lanes)));
-            RAN.with(|r| r.set(0));
-            let tick = || {
-                for _ in 0..20 {
-                    game.tick_creature_entities().unwrap();
-                }
-            };
-            if lanes == 1 {
-                seeds = Some(horizon_client::random_source::record_seeds(tick).1);
-            } else {
-                let seeds = seeds.as_ref().unwrap();
-                horizon_client::random_source::replay_seeds(Arc::clone(seeds), tick);
-                assert!(seeds.complete(), "the same new RNGs were created");
-            }
-            // `section_seq`'s counter runs on across the runs (see `difference`).
-            let left: Vec<String> = game
-                .mobs
-                .iter()
-                .map(|m| {
-                    let mut m = m.clone();
-                    m.extra.section_seq = 0;
-                    format!("{m:?}")
-                })
-                .collect();
-            let mut died: Vec<u32> = game.died.iter().copied().collect();
-            died.sort_unstable();
-            runs.push((
-                left,
-                format!("{:?}", game.world.random),
-                died,
-                RAN.with(Cell::get),
-            ));
-        }
-        assert_eq!(runs[0].3, 0, "one lane runs serially");
-        let available = lanes_here(3);
-        let grouped = if available > 1 { available } else { 0 };
-        assert_eq!(
-            runs[1].3, grouped,
-            "the islands ran on available hardware, or fell back to serial"
-        );
-        assert_eq!(runs[0].0.len(), 330);
-        assert!(
-            runs[0]
-                .0
-                .iter()
-                .zip(&mobs)
-                .any(|(a, b)| *a != format!("{b:?}"))
-        );
-        for (a, b) in runs[0].0.iter().zip(&runs[1].0) {
-            assert_eq!(a, b);
-        }
-        assert_eq!(runs[0].1, runs[1].1, "the level random");
-        assert_eq!(runs[0].2, runs[1].2, "the death marks");
-        (game.mobs, game.world.random, game.died) = (mobs, random, died);
-        VERIFY.with(|v| v.set(true));
-        CHECK.with(|c| c.set((0, 0)));
-        for _ in 0..20 {
-            game.tick_creature_entities().unwrap();
-        }
-        assert_eq!(
-            CHECK.with(Cell::get),
-            (if grouped > 1 { 20 } else { 0 }, 0),
-            "verify checked every grouped tick, or the hardware cap kept it serial"
-        );
-    }
-
-    /// The lanes `requested` lanes run on, on this machine.
-    fn lanes_here(requested: usize) -> usize {
-        on_helpers(capped_lanes(requested, hardware()))
-    }
-
-    /// The groups a plan of `islands` islands runs in on three requested lanes, on this machine.
-    fn groups_for(islands: usize) -> usize {
-        let lanes = lanes_here(3);
-        if lanes > 1 { islands.min(lanes) } else { 0 }
-    }
-
-    /// Ticks `game`'s mobs through the borrowed loop and on three lanes from the same start.
-    /// Compare the output of each pass before callbacks consume it, once plain and once under
-    /// verify. Replay the borrowed loop's RNG seeds in the grouped run. `each` runs before
-    /// every tick, as a goal would. Return the first grouped tick's lane count.
-    fn grouped_as_serial(
-        game: &mut Game<'static>,
-        ticks: usize,
-        what: &str,
-        each: fn(&mut Game<'static>),
-    ) -> usize {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                LANES.with(|l| l.set(None));
-                VERIFY.with(|v| v.set(false));
-            }
-        }
-        let _reset = Reset;
-        let (mobs, random, died) = (
-            game.mobs.clone(),
-            game.world.random.clone(),
-            game.died.clone(),
-        );
-        let path_writes = game.world.path_writes.clone();
-        let mut first = None;
-        for verify in [false, true] {
-            let mut expected = None;
-            let mut seeds = None;
-            for requested in [1, 3] {
-                // Cloned rows are detached. Restore them through the live owner
-                // so the residency journal sees the removals and installations.
-                game.mobs.clear();
-                game.mobs
-                    .restore(mobs.clone(), horizon_client::join_seq::RestoreOrder::SpawnsFirst);
-                game.world.random = random.clone();
-                game.died = died.clone();
-                game.world.path_writes = path_writes.clone();
-                LANES.with(|l| l.set(Some(requested)));
-                VERIFY.with(|v| v.set(verify && requested > 1));
-                CHECK.with(|c| c.set((0, 0)));
-                let mut ran = Vec::new();
-                let capture = CapturePasses::begin();
-                let tick = || {
-                    for _ in 0..ticks {
-                        each(game);
-                        RAN.with(|r| r.set(0));
-                        game.tick_creature_entities().unwrap();
-                        ran.push(RAN.with(Cell::get));
-                    }
-                };
-                if requested == 1 {
-                    seeds = Some(horizon_client::random_source::record_seeds(tick).1);
-                    assert!(
-                        ran.iter().all(|&g| g == 0),
-                        "{what}: one lane runs serially"
-                    );
-                } else {
-                    let seeds = seeds.take().unwrap();
-                    horizon_client::random_source::replay_seeds(Arc::clone(&seeds), tick);
-                    assert!(seeds.complete(), "{what}: the same new RNGs were created");
-                    first.get_or_insert(ran[0]);
-                    let grouped = ran.iter().filter(|&&g| g > 1).count();
-                    let checked = if verify { grouped } else { 0 };
-                    assert_eq!(CHECK.with(Cell::get), (checked, 0), "{what}: verify");
-                }
-                let left: Vec<String> = game
-                    .mobs
-                    .iter()
-                    .map(|m| format!("{:?}", without_counters(m)))
-                    .collect();
-                let mut died: Vec<u32> = game.died.iter().copied().collect();
-                died.sort_unstable();
-                let result = (left, format!("{:?}", game.world.random), died, capture.finish());
-                match &expected {
-                    Some(expected) => assert_eq!(&result, expected, "{what}: grouped as serial"),
-                    None => expected = Some(result),
-                }
-            }
-        }
-        first.unwrap()
-    }
-
-    #[test]
-    #[ignore = "needs prepared resources and multiple helpers to exercise grouping"]
-    fn walk_to_matches_borrowed_turns_and_clear_stops_navigation() {
-        let mut game = separated_herds_game();
-        let quiet = mod_api::ModEntry::new(
-            "walk-to-probe",
-            Box::new(TurnSubscriptions(&[Some(mod_api::HookId::ServerTick)])),
-        );
-        mod_platform::testing::with_mods(vec![quiet].into(), || {
-            let mut walkers = Vec::new();
-            for x in [2, 98, 194] {
-                let start = Vec3::new(f64::from(x) + 0.5, 65.0, 16.5);
-                let destination = [x + 15, 65, 16];
-                assert!(game.run_command(&format!("summon cow {x}.5 65 16.5")));
-                assert!(game.entity_ticking_area()(x, 16), "walker at {x} cannot tick");
-                let m = game.mobs.last_mut().unwrap();
-                assert_eq!(m.position, start);
-                m.on_ground = true;
-                // Start grounded with a downward delta for the first floor collision.
-                m.velocity = Vec3::new(0.0, -0.08, 0.0);
-                // Recently hurt mobs run AI on every turn even when DAB is enabled.
-                // Set only the animation timer, with no attacker or damage impulse.
-                m.hurt_time = 32;
-                m.ai.goals.clear();
-                m.ai.targets.clear();
-                assert!(!m.no_ai && !m.ai.ai_paused);
-                let id = m.id;
-                // Exercise the normal pathfinder on a clone before installing the
-                // goal. The live cow must acquire its own route on a real turn.
-                let mut probe = m.clone();
-                let w = game.mob_world_base(&[]);
-                let path = probe
-                    .create_path_to(&w, destination, 1)
-                    .unwrap_or_else(|| panic!("walker {id}: fixture has no ground path"));
-                assert!(
-                    path.target == destination && path.reached && path.nodes.len() > 1,
-                    "walker {id}: fixture route is unusable: {path:?}",
-                );
-
-                let host: &dyn mod_api::Host = &game;
-                let mob = host.mob(host.entity(id).unwrap()).unwrap();
-                assert!(mob.add_goal(
-                    &mut game,
-                    4,
-                    &mod_api::GoalSpec::WalkTo {
-                        speed: 1.0,
-                        stop: 2.0,
-                    },
-                ));
-                assert!(mob.set_walk_destination(&mut game, Some(destination)));
-                walkers.push((id, mob, start, destination));
-            }
-            assert_eq!(
-                grouped_as_serial(&mut game, 12, "walk_to", |_| {}),
-                groups_for(3),
-            );
-            for &(id, _, start, destination) in &walkers {
-                let m = game.mobs.iter().find(|m| m.id == id).unwrap();
-                assert_eq!(m.age, 12, "walker {id}: creature turns");
-                assert!(
-                    m.ai.goals.is_running("walk_to"),
-                    "walker {id}: goal did not start (paused={}, target={:?})",
-                    m.ai.ai_paused,
-                    m.ai.target,
-                );
-                assert!(
-                    !m.ai.nav.is_done(),
-                    "walker {id}: goal has no active route: {:?}",
-                    m.ai.nav,
-                );
-                assert_eq!(m.ai.nav.target_pos, Some(destination));
-                let remaining = (m.position.x - (f64::from(destination[0]) + 0.5))
-                    .hypot(m.position.z - (f64::from(destination[2]) + 0.5));
-                assert!(
-                    m.position.x > start.x && remaining < 15.0,
-                    "walker {id}: active route did not move it toward its destination                      (position={:?}, control={:?}, velocity={:?})",
-                    m.position,
-                    m.ai.mov,
-                    m.velocity,
-                );
-                assert!(remaining > 2.0, "walker {id} arrived before clear");
-            }
-            for &(_, mob, _, _) in &walkers {
-                assert!(mob.set_walk_destination(&mut game, None));
-            }
-            assert_eq!(
-                grouped_as_serial(&mut game, 4, "walk_to clear", |_| {}),
-                groups_for(3),
-            );
-            for (id, _, _, _) in walkers {
-                let m = game.mobs.iter().find(|m| m.id == id).unwrap();
-                assert_eq!(m.age, 16, "walker {id}: creature turns after clear");
-                assert!(!m.ai.goals.is_running("walk_to"), "walker {id}: goal still running");
-                assert!(m.ai.nav.is_done(), "walker {id}: route still active");
-                assert_eq!(m.ai.nav.target_pos, None, "walker {id}: route can reappear");
-                assert_eq!(m.ai.zza, 0.0, "walker {id}: still driving forward");
-            }
-        });
-    }
-
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn static_mannequin_turns_match_the_borrowed_loop() {
-        for (x, stale) in [(15.5_f64, false), (15.5, true), (110.5, false)] {
-            let mut game = separated_herds_game();
-            assert!(game.run_command(&format!("summon mannequin {x} 65 15.5")));
-            let revision = game.world.revision;
-            let m = game.mobs.last_mut().unwrap();
-            m.first_tick = false;
-            m.invulnerable_flag = true;
-            m.extra.immovable = true;
-            m.effects_dirty = false;
-            m.velocity = Vec3::ZERO;
-            m.previous = m.position;
-            m.on_ground = true;
-            assert!(m.is_static_mannequin());
-            let stamp = (
-                revision,
-                m.position.components().map(f64::to_bits),
-                [m.width().to_bits(), m.height().to_bits()],
-            );
-            m.extra.static_env_stamp = Some((
-                if stale { revision.wrapping_sub(1) } else { revision },
-                stamp.1,
-                stamp.2,
-            ));
-            let (id, age) = (m.id, m.age);
-            let groups = grouped_as_serial(&mut game, 1, "static mannequin", |_| {});
-            assert_eq!(groups, groups_for(3));
-            let m = game.mobs.iter().find(|m| m.id == id).unwrap();
-            assert_eq!(m.age, age + 1);
-            assert_eq!(m.extra.static_env_stamp, Some(stamp));
-        }
-    }
-
-    /// A pet teleports to its owner (`FollowOwnerGoal`) from one herd into another: the plan joins
-    /// it with the herd around its owner, and the herd far from both still ticks in a group of its
-    /// own.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn a_pet_teleports_to_its_owner_while_a_far_herd_ticks_apart() {
-        let mut game = separated_herds_game();
-        // Keep the neighbors in place while pets cross the 96-block gap.
-        for m in &mut game.mobs {
-            m.no_ai = true;
-        }
-        let herds = game.mobs.clone();
-        for species in ["wolf", "cat", "parrot"] {
-            game.mobs = herds.clone();
-            game.spawn_mob(
-                &format!("minecraft:{species}"),
-                [2.5, 65.0, 2.5],
-                true,
-                SpawnSite::Plain,
-            )
-            .unwrap();
-            let mut pet = game.mobs.pop().unwrap();
-            horizon_client::mobs::tame::set_tame(&mut pet, true);
-            pet.extra.owner = Some(game.level.player_uuid.unwrap_or_default());
-            pet.random =
-                horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(7));
-            // Its destination neighbors come later, so they must see its moved snapshot.
-            game.mobs.insert(0, pet);
-            // The pet's herd and its owner's herd, and the third one.
-            let groups = grouped_as_serial(&mut game, 20, species, |_| {});
-            assert_eq!(groups, groups_for(2), "{species}");
-            let pet = &game.mobs[0];
-            assert!(
-                pet.position.x > 96.0 && pet.position.x < 112.0,
-                "{species} really teleported from the origin herd: {:?}",
-                pet.position
-            );
-        }
-    }
-
-    /// With the villagers on their own random (`parallel::villagers_own_random`), villagers in one
-    /// herd tick in groups beside the other herds and leave the mobs and the level random as the
-    /// serial loop does, since the serial loop draws the same way while the switch is on.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn villagers_on_their_own_random_tick_in_groups_as_serial() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                horizon_client::parallel::OWN_RANDOM_TEST
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let _reset = Reset;
-        horizon_client::parallel::OWN_RANDOM_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
-        let mut game = separated_herds_game();
-        for k in 0..12 {
-            let x = 4.0 + f64::from(k % 6) * 2.0;
-            let z = 14.0 + f64::from(k / 6) * 2.0;
-            assert!(game.run_command(&format!("summon villager {x:.1} 66 {z:.1}")));
-        }
-        let groups = grouped_as_serial(&mut game, 30, "villagers", |_| {});
-        assert_eq!(groups, groups_for(3));
-    }
-
-    /// The plan follows `reads_villages` in a ticking game: by day, zombies and husks within a
-    /// village reader's reach of the villagers' claims tick in a group of their own beside them; by
-    /// night, zombies join them; drowned and zombified piglins don't, by night either. Each way the
-    /// groups leave the mobs and the level random as the serial loop does. The villagers hold no
-    /// point of interest here, so no zombie reads a village either way: this checks the groups that
-    /// ran (on three lanes or more). Each species' reach by day and by night is checked in
-    /// `actual_reaches_cover_links_villages_and_bounded_moves`; that a zombie reads nothing by day
-    /// rests on the audit in `docs/mob-islands.md`.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn zombies_read_the_villages_by_night_only() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                horizon_client::parallel::OWN_RANDOM_TEST
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let _reset = Reset;
-        horizon_client::parallel::OWN_RANDOM_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
-        let groups = |kind: &str, time: &str| {
-            let mut game = separated_herds_game();
-            // Peaceful refuses to summon monsters.
-            assert!(game.run_command("difficulty normal"));
-            for k in 0..12 {
-                let x = 4.0 + f64::from(k % 6) * 2.0;
-                let z = 14.0 + f64::from(k / 6) * 2.0;
-                assert!(game.run_command(&format!("summon villager {x:.1} 66 {z:.1}")));
-            }
-            // In the third herd, some 190 blocks from the villagers: a village reader's reach
-            // (`VILLAGE_SENSE`) meets their claims, and the player in the second herd is out of a
-            // zombie's follow range.
-            for k in 0..6 {
-                let x = 196.0 + f64::from(k) * 2.0;
-                assert!(game.run_command(&format!("summon {kind} {x:.1} 66 14.0")));
-            }
-            assert!(game.run_command(&format!("time set {time}")));
-            grouped_as_serial(&mut game, 30, &format!("{kind} at {time}"), |_| {})
-        };
-        assert_eq!(groups("zombie", "noon"), groups_for(3), "zombies by day");
-        assert_eq!(groups("husk", "noon"), groups_for(3), "husks by day");
-        assert_eq!(groups("zombie", "midnight"), groups_for(2), "zombies by night");
-        assert_eq!(groups("drowned", "midnight"), groups_for(3), "drowned");
-        assert_eq!(
-            groups("zombified_piglin", "midnight"),
-            groups_for(3),
-            "zombified piglins"
-        );
-    }
-
-    /// The level random after three ticks of the herds with four cod among them, each leading a
-    /// school of `followers` (a leader rolls one in 200 on the level's stream every tick,
-    /// `aquatic::school_tick`).
-    fn level_random_after_ticks(own: bool, followers: i32) -> String {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                super::super::mob_group::OWN_RANDOM.with(|o| o.set(false));
-            }
-        }
-        let _reset = Reset;
-        super::super::mob_group::OWN_RANDOM.with(|o| o.set(own));
-        let mut game = separated_herds_game();
-        for k in 0..4 {
-            let x = 100.0 + f64::from(k) * 2.0;
-            assert!(game.run_command(&format!("summon cod {x:.1} 66 14.0")));
-            let cod = game.mobs.last_mut().unwrap();
-            assert_eq!(cod.kind.id, "minecraft:cod");
-            cod.extra.followers = followers;
-            cod.persistent = true;
-        }
-        // A mob's first tick does not run its step.
-        for _ in 0..3 {
-            game.tick_creature_entities().unwrap();
-        }
-        format!("{:?}", game.world.random)
-    }
-
-    /// With the mobs on their own random (`parallel::mobs_own_random`), a turn takes nothing from
-    /// the level's stream, so no lane waits for it: the school leaders' rolls, which move the
-    /// level random otherwise, leave it where a tick without them does.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn mobs_on_their_own_random_leave_the_level_stream_alone() {
-        assert_ne!(
-            level_random_after_ticks(false, 3),
-            level_random_after_ticks(false, 0),
-            "a school leader draws from the level random"
-        );
-        assert_eq!(
-            level_random_after_ticks(true, 3),
-            level_random_after_ticks(true, 0)
-        );
-    }
-
-    /// The raiders of one raid order their hurts across it (`raids.rs`): one in each of two herds
-    /// joins them, and the herd between ticks in a group of its own.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn a_raid_shares_one_group_beside_a_herd() {
-        let mut game = separated_herds_game();
-        for x in [2.5, 194.5] {
-            game.spawn_mob("minecraft:pillager", [x, 66.0, 2.5], true, SpawnSite::Plain)
-                .unwrap();
-            let raider = game.mobs.len() - 1;
-            let state = horizon_client::mobs::raider::state_mut(&mut game.mobs[raider]);
-            state.raid_id = Some(42);
-            state.active_raid = true;
-        }
-        let groups = grouped_as_serial(&mut game, 20, "raid", |_| {});
-        assert_eq!(groups, groups_for(2));
-    }
-
-    /// A fox about to finish its meal keeps the tick serial: the meal pauses its turn for the game
-    /// to serve it (`TickProgress::Consumption`). Fed, the same fox ticks in the island of the
-    /// herd 85 blocks below, where its chorus fruit could take it.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn a_fox_about_to_eat_keeps_the_tick_serial() {
-        let mut game = separated_herds_game();
-        for m in &mut game.mobs {
-            m.no_ai = true;
-        }
-        // The fox waits 85 blocks above the second herd, far outside every read of it, and
-        // finishes its fruit this tick (`TICKS_SINCE_EATEN` is 600; the tick makes it 601).
-        game.spawn_mob("minecraft:fox", [2.5, 65.0, 2.5], true, SpawnSite::Plain)
-            .unwrap();
-        let mut fox = game.mobs.pop().unwrap();
-        // It stands on a one-block pillar, so `travel` keeps it on the ground until it eats.
-        let pillar = game.pack.assets.registry.default_state("minecraft:stone");
-        game.world.set(106, 149, 10, pillar.unwrap()).unwrap();
-        fox.position = Vec3::new(106.5, 150.0, 10.5);
-        fox.previous = fox.position;
-        fox.velocity = Vec3::ZERO;
-        fox.on_ground = true;
-        fox.ai.goals = Default::default();
-        fox.ai.targets = Default::default();
-        fox.extra
-            .set_main_hand(Some("minecraft:chorus_fruit".into()));
-        fox.random =
-            horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(7));
-        // The herd's mobs come later, so the serial loop shows them the landed fox.
-        game.mobs.insert(0, fox);
-        // One tick settles it on the pillar (the first tick of a mob does not run its step);
-        // it has just started eating, so it does not finish yet.
-        game.tick_creature_entities().unwrap();
-        assert_eq!(game.mobs[0].position, Vec3::new(106.5, 150.0, 10.5));
-        game.mobs[0].extra.ints[1] = 600;
-        // Awake, unhurried and on the ground, as a fox eats: it sleeps by day.
-        game.mobs[0].extra.ints[0] &= !horizon_client::mobs::fox::SLEEPING;
-        game.mobs[0].ai.target = None;
-        // On its pillar: the first tick, which runs no step, left it unsettled.
-        game.mobs[0].on_ground = true;
-        let hungry = {
-            let w = game.mob_world_base(&[]);
-            horizon_client::mobs::fox::may_eat_next_tick(&game.mobs[0], &w)
-        };
-        assert!(
-            hungry,
-            "the fox holds what it eats and has not eaten for 600 ticks"
-        );
-        // A creative player target can drop in the fox's turn before the meal check.
-        assert!(game.run_command("gamemode creative @s"));
-        let hungry_fox = game.mobs[0].clone();
-        game.mobs[0].ai.target = Some(Who::Player);
-        assert!(!horizon_client::mobs::fox::may_eat_next_tick(
-            &game.mobs[0],
-            &game.mob_world_base(&[]),
-        ));
-        let groups = grouped_as_serial(&mut game, 1, "fox with a target", |_| {});
-        assert_eq!(groups, 0, "a fox that may reach its meal keeps the tick serial");
-
-        game.mobs[0] = hungry_fox.clone();
-        let groups = grouped_as_serial(&mut game, 1, "hungry fox", |_| {});
-        assert_eq!(groups, 0, "a fox that may eat keeps the tick serial");
-
-        game.mobs[0] = hungry_fox.clone();
-        game.mobs[0].extra.ints[0] |= horizon_client::mobs::fox::SLEEPING;
-        let groups = grouped_as_serial(&mut game, 1, "sleeping fox holding food", |_| {});
-        assert_eq!(groups > 0, lanes_here(3) > 1);
-
-        for (item, label) in [
-            (None, "hungry fox with an empty mouth"),
-            (Some("minecraft:feather".into()), "hungry fox holding a feather"),
-        ] {
-            game.mobs[0] = hungry_fox.clone();
-            game.mobs[0].extra.set_main_hand(item);
-            let groups = grouped_as_serial(&mut game, 1, label, |_| {});
-            assert_eq!(groups > 0, lanes_here(3) > 1, "{label}: use available helpers");
-        }
-        game.mobs[0] = hungry_fox;
-        // Fed, the same fox ticks in the island of the herd its fruit could take it to.
-        game.mobs[0].extra.ints[1] = 0;
-        let groups = grouped_as_serial(&mut game, 1, "fed fox", |_| {});
-        assert_eq!(groups, groups_for(3));
-    }
-
-    /// `MoveControl` accelerates a stationary mob with a movement speed of 8 into the next herd,
-    /// 96 blocks on: its locomotion bound joins that herd, not the one past it, and the pushes
-    /// at the destination come out as serially.
-    #[test]
-    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
-    fn a_fast_mob_joins_only_the_herds_its_bound_reaches() {
-        let mut game = separated_herds_game();
-        for m in &mut game.mobs {
-            m.no_ai = true;
-            m.position.y = 65.0;
-            m.on_ground = true;
-            m.velocity = Vec3::ZERO;
-        }
-        game.spawn_mob("minecraft:cow", [2.5, 65.0, 2.5], true, SpawnSite::Plain)
-            .unwrap();
-        let mut fast = game.mobs.pop().unwrap();
-        // A road from its herd's floor to the next herd's, so it runs rather than falls.
-        let stone = game.pack.assets.registry.default_state("minecraft:stone");
-        for x in 20..212 {
-            for z in 0..5 {
-                game.world.set(x, 64, z, stone.unwrap()).unwrap();
-            }
-        }
-        fast.on_ground = true;
-        fast.velocity = Vec3::ZERO;
-        fast.yaw = -90.0;
-        fast.ai.goals = Default::default();
-        fast.ai.targets = Default::default();
-        horizon_client::mobs::finalize::set_base(
-            &mut fast,
-            horizon_client::mobs::finalize::Attr::MovementSpeed,
-            8.0,
-        );
-        // Destination mobs come later, so the serial loop applies these pushes at their turn.
-        game.mobs.insert(0, fast);
-        // A goal sets the move control again every tick; `MoveControl.tick` lets it go after one.
-        let groups = grouped_as_serial(&mut game, 20, "fast cow", |game| {
-            game.mobs[0].ai.mov.set_wanted(110.0, 65.0, 2.5, 1.0);
-        });
-        assert_eq!(groups, groups_for(2));
-        let fast = &game.mobs[0];
-        assert!(
-            fast.position.x > 96.0,
-            "it really ran into the destination herd: {:?}",
-            fast.position
-        );
-    }
-
-    /// Islands are packed heaviest first, each into the lightest group.
-    #[test]
-    fn islands_are_packed_into_the_lightest_group() {
-        let mut list = herd(0, 200, 0.0, 0.0);
-        list.extend(herd(1000, 100, 1000.0, 0.0));
-        list.extend(herd(2000, 100, 2000.0, 0.0));
-        let plan = islands(&list, 2).expect("two groups");
-        let of = group_of(&plan, list.len());
-        assert_ne!(of[0], of[200]);
-        assert_eq!(of[200], of[300], "both small herds fill the lighter group");
-    }
-
-    /// A village read meets the same claims whether it tests each claiming column (a wide read
-    /// beside few villagers) or looks them up cell by cell (a narrow one).
-    #[test]
-    fn village_reads_meet_the_same_claims_however_found() {
-        let mut list = herd(0, 150, 0.0, 0.0);
-        list.extend(herd(1000, 150, 1000.0, 0.0));
-        list.extend(herd(2000, 150, 2000.0, 0.0));
-        // A villager of the first herd claims a bed at x 600; one of the second herd a bed at
-        // x 900, which neither read below meets.
-        let bed = |x| point_box([x, 64, 0]);
-        list[3].claims = Some(union_box(grow(list[3].body, POI_CLAIM), bed(600)));
-        list[153].claims = Some(union_box(grow(list[153].body, POI_CLAIM), bed(900)));
-        // One cell, fewer than the two claiming columns; then the hundreds a village read covers.
-        for reads in [bed(600), grow(bed(600), VILLAGE_SENSE)] {
-            let mut list = list.clone();
-            list[300].village_reads = Some(reads);
-            let plan = islands(&list, 3).expect("two islands");
-            let of = group_of(&plan, list.len());
-            assert_eq!(of[0], of[300], "{reads:?}");
-            assert_ne!(of[150], of[300], "{reads:?}");
-            assert_ne!(of[0], of[150], "{reads:?}");
-        }
-    }
-
-    /// A plan of more groups than threads runs in fewer, every mob in one group and each group in
-    /// list order; a plan that fits stays as it is.
-    #[test]
-    fn a_plan_fits_the_threads_it_has() {
-        let groups = vec![vec![0, 5], vec![1, 6], vec![2], vec![3, 4]];
-        let fitted = Plan { groups }.fit(2);
-        assert_eq!(fitted.groups.len(), 2);
-        group_of(&fitted, 7);
-        assert!(fitted.groups.iter().all(|g| g.is_sorted()));
-        let fits = Plan {
-            groups: vec![vec![0, 2], vec![1]],
-        }
-        .fit(3);
-        assert_eq!(fits.groups, vec![vec![0, 2], vec![1]]);
-    }
-}
+#[path = "mob_islands/tests.rs"]
+mod tests;

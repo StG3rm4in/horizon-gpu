@@ -15,7 +15,7 @@
 //! so `texCoord` reads the texel it would in vanilla.
 use horizon_assets::resource_source::ResourceSource;
 use naga::ShaderStage;
-use naga::front::glsl::{Frontend, Options};
+use naga::front::glsl::Options;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 /// One program, ready for wgpu.
@@ -225,16 +225,20 @@ fn wrap_main(src: &str) -> Result<String, String> {
     Err("no main".into())
 }
 
+/// Parses and validates one stage. Both recurse per level of its nesting: on the stack sized for
+/// it.
 fn parse(stage: ShaderStage, text: &str) -> Result<naga::Module, String> {
-    let module = Frontend::default()
-        .parse(&Options::from(stage), text)
-        .map_err(|e| {
-            e.errors
-                .iter()
-                .map(|e| e.kind.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        })?;
+    horizon_shaders::on_glsl_stack(|| parse_here(stage, text))?
+}
+
+fn parse_here(stage: ShaderStage, text: &str) -> Result<naga::Module, String> {
+    let module = horizon_shaders::parse_glsl(&Options::from(stage), text).map_err(|e| {
+        e.errors
+            .iter()
+            .map(|e| e.kind.to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
     Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module)
         .map_err(|e| format!("{:?}", e.into_inner()))?;
@@ -284,7 +288,8 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)?
-            .join(".local/horizon-client/26.3");
+            .join(".local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
         dir.join("assets/minecraft/shaders/post/blit.fsh")
             .exists()
             .then_some(dir)
@@ -332,7 +337,7 @@ mod tests {
     #[test]
     fn vanilla_post_shaders_translate() {
         let Some(root) = root() else { return };
-        let vs = ["minecraft:core/screenquad", "minecraft:post/rotscale"];
+        let vs = ["minecraft:core/screentriangle", "minecraft:post/rotscale"];
         let fs = [
             "bits",
             "blit",

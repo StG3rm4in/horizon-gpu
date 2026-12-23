@@ -4,24 +4,28 @@
 //! merged drops and TNT chain priming, and optional fire.
 use super::{
     Game,
-    entity::{Blast, Entity, EntityHandle, with_entity, with_entity_mut},
+    entity::{Blast, Entity, EntityHandle, finite_velocity_add, with_entity, with_entity_mut},
+    explosion_settings::SourceCalculator,
 };
 use horizon_client::health::DamageLevel;
 use horizon_client::{
     Result, blocks::Fluid, collisions::SceneCollisions, items::ItemStack, mobs::Who, text::Text,
+    world::World,
 };
 use horizon_core::{
     geometry::{Vec3, VoxelShape},
+    jmath::{floor_i32, floor_i32_in_range},
     position::BlockPos,
     random::{LegacyRandom, RandomSource},
 };
 use mod_api::ExplosionStart;
 #[cfg(test)]
 use mod_api::ItemDrop;
-use std::{cmp::Ordering, collections::HashSet, io};
+use std::{cmp::Ordering, collections::HashSet, io, sync::LazyLock};
 use {
-    horizon_core::java_hash_map::{JavaHashMap, JavaKey},
+    horizon_core::java_hash_map::{self, JavaKey},
     horizon_world::{
+        block_collision::BlockCollisionRegistry,
         collision_context::{CollisionContext, CollisionEntity, CollisionItem},
         entity_obstruction::EntityIdentity,
         registry::BlockStateId,
@@ -34,6 +38,7 @@ use {
 struct ExplosionDrops {
     stacks: Vec<([i32; 3], ItemStack)>,
     blocks: Vec<ExplosionBlockDrops>,
+    departures: Vec<horizon_core::provenance::Held>,
 }
 
 struct ExplosionBlockDrops {
@@ -109,6 +114,33 @@ impl RayWorld for ColliderRays<'_, '_> {
                 );
                 return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
             }
+            if mode == RayBlockMode::Visual {
+                match horizon_client::mobs::visual_shape(data.facts, state) {
+                    horizon_client::mobs::VisualShape::Empty => return Ok(VoxelShape::empty()),
+                    horizon_client::mobs::VisualShape::Block => return Ok(VoxelShape::block()),
+                    horizon_client::mobs::VisualShape::Outline(boxes) => {
+                        let facts = data.facts.get(state);
+                        let shape = super::perspective::ray_shape_from_boxes(boxes)?;
+                        let offset = super::perspective::outline_offset(
+                            data.tables,
+                            state,
+                            p.x,
+                            p.z,
+                            facts.outline_offset,
+                        );
+                        return Ok(shape.moved(Vec3::new(offset[0], offset[1], offset[2])));
+                    }
+                    horizon_client::mobs::VisualShape::Collision => {}
+                }
+            }
+        }
+        // Ordinary air has no collision shape in any context: the registry lookup and the shape copy are
+        // spared. A mod's contextual shape for air (`collision_context_shapes`) still goes to the registry.
+        if self.clip_data.is_none()
+            && state == self.scene.world.air
+            && !self.scene.binding.has_context_rule(state)
+        {
+            return Ok(VoxelShape::empty());
         }
         let binding = self.scene.binding;
         binding
@@ -154,9 +186,63 @@ impl JavaKey for Key {
     }
 }
 
-/// The rays `ServerExplosion.calculateExplodedPositions` casts, one through each cell on the
-/// faces of a cube 16 cells a side: 16³ - 14³.
-const BLAST_RAYS: usize = 1352;
+/// The steps of `calculateExplodedPositions`' 1,352 rays, in its loop order: the same for
+/// every blast.
+static RAY_STEPS: LazyLock<Vec<[f64; 3]>> = LazyLock::new(|| {
+    let mut steps = Vec::with_capacity(1352);
+    for xx in 0..16 {
+        for yy in 0..16 {
+            for zz in 0..16 {
+                if !(xx == 0 || xx == 15 || yy == 0 || yy == 15 || zz == 0 || zz == 15) {
+                    continue;
+                }
+                let d = [xx, yy, zz].map(|i: i32| f64::from(i as f32 / 15.0 * 2.0 - 1.0));
+                let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                steps.push(d.map(|v| v / length * f64::from(0.3f32)));
+            }
+        }
+    }
+    steps
+});
+
+/// What a blast's rays learnt of the cells around its centre, which thousands of their steps
+/// share. A cell outside the grid (a blast far larger than TNT's) is asked and put each time.
+struct RayGrid {
+    lo: [i32; 3],
+    side: usize,
+    cells: Vec<RayCell>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct RayCell {
+    /// What a step takes here, when `KNOWN`.
+    taken: f32,
+    flags: u8,
+}
+
+impl RayCell {
+    const KNOWN: u8 = 1;
+    const SPARED: u8 = 2;
+    const IN_SET: u8 = 4;
+}
+
+impl RayGrid {
+    fn new(center: [f64; 3], radius: f32) -> Self {
+        // A ray starts with at most 1.3 * radius and loses 0.225 or more per 0.3 it travels.
+        let half = ((radius * 1.74) as i32).saturating_add(2).clamp(0, 24);
+        let side = 2 * half as usize + 1;
+        Self {
+            lo: center.map(|c| floor_i32(c).wrapping_sub(half)),
+            side,
+            cells: vec![RayCell::default(); side * side * side],
+        }
+    }
+    fn index(&self, pos: [i32; 3]) -> Option<usize> {
+        let [x, y, z] = std::array::from_fn(|k| pos[k].wrapping_sub(self.lo[k]) as u32 as usize);
+        (x < self.side && y < self.side && z < self.side)
+            .then(|| (y * self.side + z) * self.side + x)
+    }
+}
 
 /// `Explosion.BlockInteraction` for the explosions Horizon produces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,11 +264,19 @@ impl BlockInteraction {
 #[derive(Clone, Copy, Default)]
 pub(super) struct ExplosionSource {
     silent: bool,
+    tnt_owner: Option<u128>,
     pub(super) portal_proof: bool,
     /// The entity that exploded and its kind (`Explosion.getDirectSourceEntity`), when known.
     entity: Option<(u32, &'static str)>,
+    /// What the blast's `minecraft:explode` names as its source.
+    event: crate::game::sculk::BlastEventSource,
 }
 impl ExplosionSource {
+    /// Keep attribution on this blast so nested explosions cannot inherit it.
+    pub(super) fn with_tnt_owner(mut self, owner: Option<u128>) -> Self {
+        self.tnt_owner = owner;
+        self
+    }
     pub(super) fn with_silence(mut self, silent: bool) -> Self {
         self.silent = silent;
         self
@@ -191,8 +285,22 @@ impl ExplosionSource {
         self.portal_proof = portal_proof;
         self
     }
+    /// `kind` is the exploding entity's type: a creeper's and a wither's
+    /// blast is heard from that mob, the others' from the entity.
     pub(super) fn with_entity(mut self, id: u32, kind: &'static str) -> Self {
         self.entity = Some((id, kind));
+        self.event.source = Some(match kind {
+            "minecraft:creeper" | "minecraft:wither" => {
+                horizon_client_core::who::EventSource::Mob(id)
+            }
+            _ => horizon_client_core::who::EventSource::Entity(id),
+        });
+        self
+    }
+    /// The source and projectile owner the blast's `minecraft:explode` names,
+    /// when `with_entity` does not tell them.
+    pub(super) fn with_event(mut self, event: crate::game::sculk::BlastEventSource) -> Self {
+        self.event = event;
         self
     }
 }
@@ -233,9 +341,93 @@ pub(super) fn blast_spares_decorations(
     source_in_water || mob_refused || (!mob_griefing && !interaction.affects_blocklike())
 }
 
+/// More than a ray reaches past its ends (`traverse_blocks` stretches it by 1e-7 of its length, at most 48 a
+/// side), so the floors of the ends moved out by this bound the cells it visits.
+const RAY_SLACK: f64 = 1.0e-3;
+/// The first and last cell of an axis that rays with ends from `a` to `b` can visit.
+fn ray_cells(a: f64, b: f64) -> (i32, i32) {
+    (
+        floor_i32(a.min(b) - RAY_SLACK),
+        floor_i32(a.max(b) + RAY_SLACK),
+    )
+}
+
+/// Whether the block box `lo..=hi` holds no block that may collide, by the blast's collider table
+/// ([`Game::collider_memo`]), reading the columns not read yet; None when the box is not inside the table.
+fn collider_memo_clear(
+    memo: &mut super::combat::AirMemo,
+    world: &World,
+    collision: &BlockCollisionRegistry,
+    lo: [i32; 3],
+    hi: [i32; 3],
+) -> Option<bool> {
+    if (0..3).any(|k| lo[k] < memo.lo[k] || lo[k] > hi[k]) {
+        return None;
+    }
+    let a: [usize; 3] = std::array::from_fn(|k| (lo[k] - memo.lo[k]) as usize);
+    let b: [usize; 3] = std::array::from_fn(|k| (hi[k] - memo.lo[k]) as usize + 1);
+    let (at, height) = (memo.lo, memo.table.dims()[1] as i32);
+    let held = memo.table.any(a, b, |x, z| {
+        collider_column(world, collision, at, height, x, z)
+    })?;
+    Some(!held)
+}
+
+/// The marks of column `x`, `z` of the blast's collider table whose box starts at `lo`: bit y for a block that
+/// may collide at height y.
+fn collider_column(
+    world: &World,
+    collision: &BlockCollisionRegistry,
+    lo: [i32; 3],
+    height: i32,
+    x: usize,
+    z: usize,
+) -> u32 {
+    let (wx, wz) = (lo[0] + x as i32, lo[2] + z as i32);
+    let chunk = world.chunks.get_chunk(wx >> 4, wz >> 4);
+    (0..height).fold(0, |marks, y| {
+        let block = chunk.map_or(world.air, |chunk| chunk.block(wx & 15, lo[1] + y, wz & 15));
+        marks | u32::from(collision.may_collide(block)) << y
+    })
+}
+
+/// Whether the block at `p` may collide, by the blast's collider table; None when `p` is outside it.
+fn collider_memo_marked(
+    memo: &mut super::combat::AirMemo,
+    world: &World,
+    collision: &BlockCollisionRegistry,
+    p: BlockPos,
+) -> Option<bool> {
+    let lo = memo.lo;
+    // A cell below the table wraps to a huge index, which the table refuses.
+    let cell = [
+        p.x.wrapping_sub(lo[0]) as u32 as usize,
+        p.y.wrapping_sub(lo[1]) as u32 as usize,
+        p.z.wrapping_sub(lo[2]) as u32 as usize,
+    ];
+    let height = memo.table.dims()[1] as i32;
+    memo.table.marked(cell, || {
+        collider_column(world, collision, lo, height, cell[0], cell[2])
+    })
+}
+/// The largest squared distance from a blast's centre that is still within `diameter`: for `d2` above it, and
+/// for no other, `d2.sqrt() / diameter > 1.0`, so a walk over thousands of entities spares the root and the
+/// division.
+fn squared_reach(diameter: f64) -> f64 {
+    let mut reach = diameter * diameter;
+    while reach < f64::INFINITY && reach.next_up().sqrt() <= diameter {
+        reach = reach.next_up();
+    }
+    reach
+}
+
 /// How far the blast's `center` is from `p`.
 fn blast_distance(center: [f64; 3], p: [f64; 3]) -> f64 {
-    ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt()
+    squared_distance(center, p).sqrt()
+}
+
+fn squared_distance(center: [f64; 3], p: [f64; 3]) -> f64 {
+    (p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)
 }
 
 /// The unit vector from `center` to `origin`, 0 when they coincide.
@@ -575,7 +767,117 @@ impl Game<'_> {
         // it directly, even after its own tick marked it removed.
         self.combat.explosion_source.map(Who::Mob)
     }
-    /// `ServerExplosion.getSeenPercent` for an entity box.
+    /// `damageSource.getEntity()` for a redirectable projectile in this
+    /// blast (`ServerExplosion.hurtEntities`): `DamageSource.getEntity()`
+    /// is the *causing* entity, which the walk already resolves as the
+    /// blast's kill credit (`explosion_kill_credit`): an explicit
+    /// crystal/cart cause, a primed TNT's owner, a projectile's living
+    /// owner, the exploding mob itself, or none. Resolved here to a
+    /// projectile's owner fields (who, UUID, guest); the causing entity
+    /// is living, a projectile, or null, never a vehicle. A causing mob that is
+    /// not (or no longer) in the level — the creeper its own blast
+    /// removed, a dragon or stand a native blast names — keeps only its
+    /// UUID, as an unresolved `EntityReference` does. No causing entity
+    /// (an unowned TNT, an ownerless crystal/cart source, a bed's blast)
+    /// clears the owner, as `EntityReference.of(null)` does.
+    fn blast_damage_owner(
+        &mut self,
+        credit: Option<super::commands::Target>,
+    ) -> (Option<Who>, Option<[i32; 4]>, Option<u32>) {
+        use super::commands::Target;
+        match credit {
+            None => (None, None, None),
+            Some(Target::Player) => (Some(Who::Player), self.player_uuid_of(None), None),
+            Some(Target::Guest(conn)) => (
+                Some(Who::Player),
+                self.player_uuid_of(Some(conn)),
+                Some(conn),
+            ),
+            Some(Target::Mob(id)) => {
+                if self.mobs.iter().any(|m| m.id == id && !m.removed) {
+                    (Some(Who::Mob(id)), Some(self.uuid_for(id)), None)
+                } else {
+                    let uuid = self
+                        .persist
+                        .uuids
+                        .get(&id)
+                        .copied()
+                        .or_else(|| Some(self.uuid_for(id)));
+                    (None, uuid, None)
+                }
+            }
+            Some(Target::Projectile(id)) => {
+                // An ownerless arrow as the causing entity is no living
+                // owner, but its reference resolves by UUID as a gone
+                // mob's does.
+                let uuid = self
+                    .persist
+                    .uuids
+                    .get(&id)
+                    .copied()
+                    .or_else(|| Some(self.uuid_for(id)));
+                (None, uuid, None)
+            }
+            Some(_) => (None, None, None),
+        }
+    }
+
+    /// `Projectile.setOwner(damageSource.getEntity())` for the projectile
+    /// at `i` when its type is in `#minecraft:redirectable_projectile` (a
+    /// ghast's fireball and both wind charges): it is the blast's causing
+    /// entity's now, for the damage credit and the deflection checks that
+    /// read `owner` from here on. Anything else keeps its owner.
+    fn blast_set_projectile_owner(
+        &mut self,
+        i: usize,
+        fields: &(Option<Who>, Option<[i32; 4]>, Option<u32>),
+    ) {
+        let redirectable = self.is_redirectable_type(self.creatures.projectiles[i].entity_type());
+        self.creatures.projectiles.update(i, |p| {
+            if redirectable {
+                (p.owner, p.owner_uuid, p.guest) = *fields;
+                p.owner_vehicle = None;
+            }
+        });
+    }
+
+    /// The `setOwner` half of `hurtEntities` for a projectile the blast
+    /// does not push: a wind charge's `push` is empty in vanilla, yet the
+    /// owner still changes when the blast does not ignore it and it stands
+    /// within the diameter. Its motion stays as it was.
+    fn blast_redirect_projectile(
+        &mut self,
+        handle: EntityHandle,
+        center: [f64; 3],
+        diameter: f64,
+        blast: &Blast,
+        fields: &(Option<Who>, Option<[i32; 4]>, Option<u32>),
+    ) {
+        let EntityHandle::Projectile(i) = handle else {
+            return;
+        };
+        if with_entity!(self, handle, e => e.ignores_explosion(blast)) {
+            return;
+        }
+        let redirectable = self.is_redirectable_type(self.creatures.projectiles[i].entity_type());
+        self.creatures.projectiles.update(i, |p| {
+            if !redirectable {
+                return;
+            }
+            let feet = p.position;
+            if blast_distance(center, [feet.x, feet.y, feet.z]) / diameter > 1.0 {
+                return;
+            }
+            (p.owner, p.owner_uuid, p.guest) = *fields;
+            p.owner_vehicle = None;
+        });
+    }
+
+    /// `ServerExplosion.getSeenPercent` for an entity box. A ray can only stop
+    /// at a block with a collision shape: when the hull of the box and the blast centre holds none, the answer is
+    /// 1.0 without casting a ray, and from the third box asked about the same centre each ray whose own cells
+    /// hold none is a miss without being cast (the blast's collider table, [`Self::collider_memo`]). The rest are
+    /// cast as before.
     pub(in crate::game) fn seen_percent(
         &self,
         center: [f64; 3],
@@ -588,8 +890,130 @@ impl Game<'_> {
         }
         self.seen_percent_cpu(center, min, max)
     }
-    /// `seen_percent` on the CPU: a ray from each sample point of the box to the centre.
+    /// `seen_percent` on the CPU.
     pub(super) fn seen_percent_cpu(&self, center: [f64; 3], min: [f64; 3], max: [f64; 3]) -> f32 {
+        let mut memo = self.collider_memo(center);
+        let mut memo = memo.as_deref_mut();
+        if self.rays_clear(center, min, max, memo.as_deref_mut()) {
+            return 1.0;
+        }
+        self.seen_percent_rays(center, min, max, memo, true)
+    }
+    /// Whether every ray of `seen_percent` is certain to miss: the box is finite and not flat-negative, the centre
+    /// is outside it (no ray of length zero), the rays are short, and no block the rays can reach ([`ray_cells`]
+    /// of the box and the centre; x and z start up to half a ray step beyond the box) can collide
+    /// (`BlockCollisionRegistry::may_collide`: false only for a shape that is empty in every context). The block
+    /// read is the one the rays make (`ColliderRays::block_state`).
+    fn rays_clear(
+        &self,
+        center: [f64; 3],
+        min: [f64; 3],
+        max: [f64; 3],
+        memo: Option<&mut super::combat::AirMemo>,
+    ) -> bool {
+        const MAX_CELLS: i64 = 1024;
+        for k in 0..3 {
+            if !(center[k].is_finite() && min[k].is_finite() && max[k].is_finite())
+                || max[k] < min[k]
+                || (center[k] - min[k]).abs() > 48.0
+                || (center[k] - max[k]).abs() > 48.0
+            {
+                return false;
+            }
+        }
+        // The centre inside the box grown by half a block: a ray could be of length zero.
+        if (0..3).all(|k| center[k] >= min[k] - 0.5 && center[k] <= max[k] + 0.5) {
+            return false;
+        }
+        let cells: [(i32, i32); 3] = std::array::from_fn(|k| {
+            let reach = if k == 1 { max[k] } else { max[k] + 0.5 };
+            ray_cells(min[k].min(center[k]), reach.max(center[k]))
+        });
+        let (lo, hi) = (cells.map(|c| c.0), cells.map(|c| c.1));
+        if let Some(clear) =
+            memo.and_then(|m| collider_memo_clear(m, &self.world, self.collision, lo, hi))
+        {
+            return clear;
+        }
+        let cells: i64 = (0..3).map(|k| i64::from(hi[k] - lo[k] + 1)).product();
+        if cells > MAX_CELLS {
+            return false;
+        }
+        for y in lo[1]..=hi[1] {
+            for z in lo[2]..=hi[2] {
+                for x in lo[0]..=hi[0] {
+                    if self.collision.may_collide(self.world.block(x, y, z)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+    /// The blast's collider table for `center`: which blocks within `AIR_MEMO_REACH` of the centre may collide
+    /// (`BlockCollisionRegistry::may_collide`), a word per column, each read when first asked about
+    /// ([`collider_memo_clear`]). None for the first two boxes asked about a centre (a blast that meets one or two
+    /// entities does not pay for the table). Its columns are forgotten when the box moves or a section it covers
+    /// was written since (`World::section_stamps`, compared in place): a hurt entity may change blocks.
+    fn collider_memo(
+        &self,
+        center: [f64; 3],
+    ) -> Option<std::cell::RefMut<'_, super::combat::AirMemo>> {
+        const AIR_MEMO_REACH: i32 = 12;
+        if !center.iter().all(|v| v.is_finite() && v.abs() < 3.0e7) {
+            return None;
+        }
+        let mut memo = self.combat.air_memo.try_borrow_mut().ok()?;
+        if memo.center != center {
+            memo.center = center;
+            memo.asked = 0;
+        }
+        memo.asked = memo.asked.saturating_add(1);
+        if memo.asked < 3 {
+            return None;
+        }
+        let side = 2 * AIR_MEMO_REACH + 1;
+        let lo = center.map(|v| floor_i32(v) - AIR_MEMO_REACH);
+        let hi = lo.map(|v| v + side - 1);
+        let (stamps, mut at) = (&memo.stamps, 0);
+        let same = memo.lo == lo
+            && self.world.section_stamps(lo, hi, |stamp| {
+                at += 1;
+                stamps.get(at - 1) == Some(&stamp)
+            });
+        if !same || at != stamps.len() {
+            let mut stamps = std::mem::take(&mut memo.stamps);
+            stamps.clear();
+            self.world.section_stamps(lo, hi, |stamp| {
+                stamps.push(stamp);
+                true
+            });
+            memo.stamps = stamps;
+            memo.lo = lo;
+            memo.table.reset([side as usize; 3]);
+        }
+        Some(memo)
+    }
+    /// `ServerExplosion.getSeenPercent` for an entity box, by its rays.
+    /// With the blast's collider table (`memo`), a ray whose cells hold no block that may collide is a miss
+    /// without being cast: `traverse_blocks` visits only the cells [`ray_cells`] gives for its two ends, and a
+    /// block with an empty shape never stops it.
+    ///
+    /// With `fast`, a ray that is cast walks its cells here instead of through `clip_world`: the same cells in
+    /// the same order (`traverse_blocks`), a block that cannot collide passed over (by the table without reading
+    /// it, where the table reaches), and a block without a
+    /// contextual rule clipped against its cached shape where it lies (`clip_world` copies the shape for every
+    /// cell). Any other block, and every error, goes the way `clip_world` takes it. Without it every ray goes
+    /// through `clip_world`, the reference the tests compare against.
+    fn seen_percent_rays(
+        &self,
+        center: [f64; 3],
+        min: [f64; 3],
+        max: [f64; 3],
+        mut memo: Option<&mut super::combat::AirMemo>,
+        fast: bool,
+    ) -> f32 {
+        // ClipContext(..., entity): the entity standing at the box's bottom.
         let mut rays = ColliderRays {
             clip_data: None,
             scene: SceneCollisions {
@@ -599,18 +1023,72 @@ impl Game<'_> {
             },
             context: exposure_context(min[1]),
         };
+        let (world, binding) = (&self.world, self.collision);
+        // The chunk column of the last cell read: a ray stays in one column for most of its cells.
+        let mut column: Option<(i32, i32, Option<&horizon_client::chunk::Chunk>)> = None;
+        let mut walk = |rays: &mut ColliderRays<'_, '_>,
+                        mut memo: Option<&mut super::combat::AirMemo>,
+                        from: Vec3,
+                        to: Vec3| {
+            let stopped = horizon_core::geometry::traverse_blocks(from, to, 4096, |p| {
+                if memo
+                    .as_deref_mut()
+                    .is_some_and(|m| collider_memo_marked(m, world, binding, p) == Some(false))
+                {
+                    return None;
+                }
+                let chunk = match column {
+                    Some((cx, cz, chunk)) if (cx, cz) == (p.x >> 4, p.z >> 4) => chunk,
+                    _ => {
+                        let chunk = world.chunks.get_chunk(p.x >> 4, p.z >> 4);
+                        column = Some((p.x >> 4, p.z >> 4, chunk));
+                        chunk
+                    }
+                };
+                let state = chunk.map_or(world.air, |chunk| chunk.block(p.x & 15, p.y, p.z & 15));
+                if !binding.may_collide(state) {
+                    return None;
+                }
+                let hit = if !binding.has_context_rule(state)
+                    && let Ok(Some(shape)) = binding.cached_shapes().cached_shape(state)
+                {
+                    shape.clip(from, to, p).is_some()
+                } else {
+                    // A contextual or dynamic shape, or bad data: `clip_world`'s own lookup, an error stopping the ray.
+                    rays.block_shape(state, p, RayBlockMode::Collider)
+                        .map_or(true, |shape| shape.clip(from, to, p).is_some())
+                };
+                hit.then_some(())
+            });
+            matches!(stopped, Ok(None))
+        };
         let to = Vec3::new(center[0], center[1], center[2]);
         let (mut hits, mut count) = (0, 0);
         let sampled = exposure_starts(min, max, |from| {
-            let missed = clip_world(
-                &mut rays,
-                from,
-                to,
-                RayBlockMode::Collider,
-                RayFluidMode::None,
-                4096,
-            )
-            .is_ok_and(|r| r.miss);
+            let clear = memo.as_deref_mut().is_some_and(|m| {
+                let ends = [[from.x, from.y, from.z], center];
+                if !ends.iter().flatten().all(|v| v.is_finite()) {
+                    return false;
+                }
+                let cells: [(i32, i32); 3] =
+                    std::array::from_fn(|k| ray_cells(ends[0][k], ends[1][k]));
+                let (lo, hi) = (cells.map(|c| c.0), cells.map(|c| c.1));
+                collider_memo_clear(m, world, binding, lo, hi) == Some(true)
+            });
+            let missed = clear
+                || if fast {
+                    walk(&mut rays, memo.as_deref_mut(), from, to)
+                } else {
+                    clip_world(
+                        &mut rays,
+                        from,
+                        to,
+                        RayBlockMode::Collider,
+                        RayFluidMode::None,
+                        4096,
+                    )
+                    .is_ok_and(|r| r.miss)
+                };
             if missed {
                 hits += 1;
             }
@@ -636,19 +1114,6 @@ impl Game<'_> {
         answers: Option<&mut PartAnswers>,
     ) -> (Option<f32>, bool) {
         let state = self.world.block(pos[0], pos[1], pos[2]);
-        self.state_explosion_resistance(pos, state, rules, explosion, answers)
-    }
-    /// `cell_explosion_resistance` for the cell at `pos`, which holds `state`. The rays keep
-    /// its answer for the rest of a blast (`RayCells`): a hook asked here, or a read of the
-    /// level that may change during the rays, must be one `ray_cell_kept` knows.
-    fn state_explosion_resistance(
-        &mut self,
-        pos: [i32; 3],
-        state: BlockStateId,
-        rules: &BlastRules,
-        explosion: &ExplosionStart<'_>,
-        answers: Option<&mut PartAnswers>,
-    ) -> (Option<f32>, bool) {
         let f = self.res.facts().get(state);
         if let Some(step) = self.blast_calculator_step(&f.name) {
             return step;
@@ -669,7 +1134,10 @@ impl Game<'_> {
                 || self.rail(None, pos[0], pos[1] + 1, pos[2]).is_some());
         let resistance = match rules.resists {
             Some((at, resistance)) if at == pos => Some(resistance),
-            _ if !self.res.facts().is_air(state) || f.fluid != Fluid::None => {
+            // Air, most of what a blast reads, is told by its id before any name compare.
+            _ if f.fluid != Fluid::None
+                || (state != self.res.facts().air && !self.res.facts().is_air(state)) =>
+            {
                 let immune = rules
                     .wither_immune
                     .as_ref()
@@ -705,6 +1173,13 @@ impl Game<'_> {
         };
         (resistance, spared)
     }
+    /// Whether the block at `pos` has no `explosion_resistance` part, or only pure ones.
+    fn resistance_repeats(&self, pos: [i32; 3]) -> bool {
+        use crate::game::api_values::block_state;
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        !block_state::block_listens(mod_api::HookId::ExplosionResistance, state)
+            || block_state::explosion_resistance_pure(state)
+    }
     /// The rules of the blast going off now, `resists` overriding one block's
     /// resistance and `portal_proof` as its source has it.
     pub(super) fn blast_rules(
@@ -730,8 +1205,6 @@ impl Game<'_> {
     }
     /// `ServerExplosion.calculateExplodedPositions`; `resists` overrides one
     /// block's resistance (`ExplosionDamageCalculator.getBlockExplosionResistance`).
-    /// What a cell answers the rays is kept for the rest of the blast where no
-    /// hook would be asked again (`RayCells`).
     fn exploded_positions(
         &mut self,
         center: [f64; 3],
@@ -740,86 +1213,118 @@ impl Game<'_> {
         portal_proof: bool,
         explosion: &ExplosionStart<'_>,
     ) -> Vec<[i32; 3]> {
-        let cells = RayCells::around(center, radius);
-        self.exploded_positions_with(center, radius, resists, portal_proof, explosion, cells)
-    }
-    /// `exploded_positions` keeping what the rays' cells answer in `cells`:
-    /// with `RayCells::none()`, every ray's step into a cell asks it, as before.
-    fn exploded_positions_with(
-        &mut self,
-        center: [f64; 3],
-        radius: f32,
-        resists: Option<([i32; 3], f32)>,
-        portal_proof: bool,
-        explosion: &ExplosionStart<'_>,
-        mut cells: RayCells,
-    ) -> Vec<[i32; 3]> {
         let (min_y, max_y) = self.with_level(|_, level, _| {
             use horizon_world::level::LevelAccess;
             (level.min_y(), level.max_y())
         });
+        // A listener may supply the positions instead of the rays below
+        // (Carpet-style optimized explosions). It starts empty and, when the
+        // listener takes over, keeps only positions a ray could have found, once.
+        let mut given = Vec::new();
+        let mut handled = false;
+        self.native_explosion_positions(explosion, &mut given, &mut handled);
+        if handled {
+            let mut seen = HashSet::new();
+            given.retain(|pos| {
+                pos[1] >= min_y
+                    && pos[1] < max_y
+                    && (-30_000_000..30_000_000).contains(&pos[0])
+                    && (-30_000_000..30_000_000).contains(&pos[2])
+                    && seen.insert(*pos)
+            });
+            return given;
+        }
         let rules = self.blast_rules(resists, portal_proof);
         // A blast in water: every ray stops in the centre's cell having put nothing in the
         // set, and only draws its power.
         if self.rays_stop_in_their_first_cell(center, radius, (min_y, max_y), &rules, explosion) {
-            for _ in 0..BLAST_RAYS {
+            for _ in RAY_STEPS.iter() {
                 self.world.random.next_float();
             }
             return Vec::new();
         }
-        let mut set: JavaHashMap<Key, ()> = JavaHashMap::default();
-        for xx in 0..16 {
-            for yy in 0..16 {
-                for zz in 0..16 {
-                    if !(xx == 0 || xx == 15 || yy == 0 || yy == 15 || zz == 0 || zz == 15) {
-                        continue;
+        // A cell's answer may serve later rays only if asking it again would run no mod
+        // code and no calculator: a rail or `can_entity_destroy` part, or a resistance
+        // part that does not declare its answer pure, is asked as often as rays enter.
+        let settings = &self.combat.blast_settings;
+        let repeats = !rules.rail_proof
+            && (rules.cap.is_none() || rules.direct.is_none())
+            && settings.calculator.is_none()
+            && matches!(settings.source_calculator, SourceCalculator::Default);
+        let hooked = mod_api::__private::has_scoped_hook(mod_api::HookId::ExplosionResistance);
+        let mut grid = RayGrid::new(center, radius);
+        // A ray stops at its first position outside the level, so each one it floors is the
+        // centre or a step from inside the level: in `floor_i32_in_range`'s range if the
+        // centre is. Any other centre (a `NaN` one too) takes the general floor.
+        let near = center.iter().all(|c| c.abs() < 1.0e9);
+        // `toBlow` in the order the rays add to it, each position once: the grid marks the
+        // cells that are in, `outside` holds those it does not keep.
+        let mut added: Vec<Key> = Vec::with_capacity(512);
+        let mut outside = HashSet::new();
+        for step in RAY_STEPS.iter() {
+            let mut power = radius * (0.7 + self.world.random.next_float() * 0.6);
+            let mut at = center;
+            // The last block this ray asked about, for the cells the grid does not keep.
+            // A ray's steps are 0.3 long, about three to a block: a step in the block
+            // the last one was in takes what that one took (the level does not change
+            // while rays cast), and that block is in `set` already if it is to be.
+            // A ray never returns to a block it left.
+            let mut last: Option<([i32; 3], f32)> = None;
+            while power > 0.0 {
+                let pos = if near {
+                    at.map(floor_i32_in_range)
+                } else {
+                    at.map(floor_i32)
+                };
+                let i = grid.index(pos);
+                let cell = i.map_or_else(RayCell::default, |i| grid.cells[i]);
+                // Most steps are in a kept cell, which was inside the level's bounds.
+                let (taken, flags) = if cell.flags & RayCell::KNOWN != 0 {
+                    (cell.taken, cell.flags)
+                } else {
+                    if pos[1] < min_y
+                        || pos[1] >= max_y
+                        || !(-30_000_000..30_000_000).contains(&pos[0])
+                        || !(-30_000_000..30_000_000).contains(&pos[2])
+                    {
+                        break;
                     }
-                    let mut xd = f64::from(xx as f32 / 15.0 * 2.0 - 1.0);
-                    let mut yd = f64::from(yy as f32 / 15.0 * 2.0 - 1.0);
-                    let mut zd = f64::from(zz as f32 / 15.0 * 2.0 - 1.0);
-                    let d = (xd * xd + yd * yd + zd * zd).sqrt();
-                    xd /= d;
-                    yd /= d;
-                    zd /= d;
-                    let mut power = radius * (0.7 + self.world.random.next_float() * 0.6);
-                    let (mut xp, mut yp, mut zp) = (center[0], center[1], center[2]);
-                    // A ray's steps are 0.3 long, about three to a block: a
-                    // step in the block the last one was in takes what that
-                    // one took (the level does not change while rays cast),
-                    // and that block is in `set` already if it is to be.
-                    let mut last: Option<([i32; 3], f32, bool)> = None;
-                    while power > 0.0 {
-                        let pos = [xp.floor() as i32, yp.floor() as i32, zp.floor() as i32];
-                        if pos[1] < min_y
-                            || pos[1] >= max_y
-                            || !(-30_000_000..30_000_000).contains(&pos[0])
-                            || !(-30_000_000..30_000_000).contains(&pos[2])
-                        {
-                            break;
-                        }
-                        let (taken, spared, again) = match last {
-                            Some((at, taken, spared)) if at == pos => (taken, spared, true),
-                            _ => {
-                                let (taken, spared) =
-                                    self.ray_step_cost(&mut cells, pos, &rules, explosion);
-                                last = Some((pos, taken, spared));
-                                (taken, spared, false)
+                    match last {
+                        Some((seen, taken)) if seen == pos => (taken, RayCell::IN_SET),
+                        _ => {
+                            let (resistance, spared) =
+                                self.cell_explosion_resistance(pos, &rules, explosion, None);
+                            let taken = resistance.map_or(0.0, |r| (r + 0.3) * 0.3);
+                            let spared = if spared { RayCell::SPARED } else { 0 };
+                            last = Some((pos, taken));
+                            if let Some(i) = i
+                                && repeats
+                                && (!hooked || self.resistance_repeats(pos))
+                            {
+                                let cell = &mut grid.cells[i];
+                                cell.taken = taken;
+                                cell.flags |= RayCell::KNOWN | spared;
                             }
-                        };
-                        power -= taken;
-                        // A block another ray put in `set` is there already.
-                        if power > 0.0 && !spared && !again && cells.first_in_set(pos) {
-                            set.put(Key(pos), ());
+                            (taken, cell.flags | spared)
                         }
-                        xp += xd * f64::from(0.3f32);
-                        yp += yd * f64::from(0.3f32);
-                        zp += zd * f64::from(0.3f32);
-                        power -= 0.225_000_01;
+                    }
+                };
+                power -= taken;
+                if power > 0.0 && flags & (RayCell::SPARED | RayCell::IN_SET) == 0 {
+                    if let Some(i) = i {
+                        grid.cells[i].flags |= RayCell::IN_SET;
+                        added.push(Key(pos));
+                    } else if outside.insert(pos) {
+                        added.push(Key(pos));
                     }
                 }
+                at = [at[0] + step[0], at[1] + step[1], at[2] + step[2]];
+                power -= 0.225_000_01;
             }
         }
-        set.entries().map(|(k, _)| k.0).collect()
+        // Java iterates its `HashSet`, whose order the shuffle then starts from.
+        let order = java_hash_map::put_order(added);
+        order.into_iter().map(|k| k.0).collect()
     }
     /// Whether every ray of the blast stops in the cell its centre is in, having put nothing in
     /// the set: the step there takes at least what the strongest ray can draw (water and lava
@@ -1027,19 +1532,32 @@ impl Game<'_> {
                 }
             }
         }
+        // The blast's `hurtServer` attempt reached `removeEntitiesOnShoulder`
+        // (offset 48) before any refusal, peaceful scaling included.
+        if outcome.shoulders_to_remove {
+            self.remove_entities_on_shoulder();
+            // Already respawned inside the hit: clear the body's record of
+            // the same step (see `hurt_player_equipment`).
+            if let Some(p) = self.player.as_mut() {
+                p.shoulder_removal_pending = false;
+            }
+        }
         if !spectator {
             let mut push = [dir[0] * power, dir[1] * power, dir[2] * power];
             self.native_explosion_knockback(self.dim.id(), center, blocks, None, &mut push);
             if let Some(p) = self.player.as_mut() {
-                p.velocity = Vec3::new(
-                    p.velocity.x + push[0],
-                    p.velocity.y + push[1],
-                    p.velocity.z + push[2],
-                );
-                if !(creative && flying) {
-                    // ServerExplosion.hitPlayers: the packet carries the push even when the hurt
-                    // also marks the velocity (its motion packet follows).
-                    pushed = Some(push);
+                // A rejected (non-finite) push leaves the velocity standing
+                // and is not reported: no packet knockback for a push that
+                // never applied. The hurt above still stands.
+                if let Some(summed) =
+                    finite_velocity_add(p.velocity, Vec3::new(push[0], push[1], push[2]))
+                {
+                    p.velocity = summed;
+                    if !(creative && flying) {
+                        // ServerExplosion.hitPlayers: the packet carries the push even when the hurt
+                        // also marks the velocity (its motion packet follows).
+                        pushed = Some(push);
+                    }
                 }
             }
         }
@@ -1087,7 +1605,14 @@ impl Game<'_> {
             center,
             [feet.x, feet.y + entity.explosion_eye_height(), feet.z],
         );
-        let power = (1.0 - dist) * f64::from(exposure);
+        // `(1.0 - knockbackResistance)`: a living entity's
+        // `EXPLOSION_KNOCKBACK_RESISTANCE` (Blast Protection) takes its share
+        // off the push; the calculator's multiplier comes on top in the walk.
+        // Read where the walk reaches it, as the gear was before its hurt.
+        let mut power = (1.0 - dist) * f64::from(exposure);
+        if power != 0.0 {
+            power *= 1.0 - entity.explosion_knockback_resistance(&self.attribute_reads());
+        }
         Some(Hit {
             dist,
             exposure,
@@ -1104,6 +1629,7 @@ impl Game<'_> {
         damage_type: &str,
         interaction: BlockInteraction,
         blocks: &[[i32; 3]],
+        entity: Option<(u32, &'static str)>,
     ) -> Vec<(u32, [f64; 3])> {
         if radius < 1.0e-5 {
             return Vec::new();
@@ -1170,6 +1696,10 @@ impl Game<'_> {
             knockback,
             flying_knockback,
         };
+        // Captured before the player hurts: a parrot released from a
+        // shoulder inside a hurt is a new entity and must not be hit by
+        // this same blast (vanilla gathers the affected list first).
+        let mut cursor = self.entity_id_cursor();
         let own = if self
             .lan_acting_entity
             .is_some_and(|id| !self.combat.visits(id))
@@ -1245,7 +1775,38 @@ impl Game<'_> {
         // `VehicleEntity.hurtServer` credits its ENTITY_DAMAGE to
         // `DamageSource.getEntity`, which for a blast is its indirect source.
         let blast_by = self.explosion_kill_credit();
+        // `ServerExplosion.hurtEntities`: a redirectable projectile the
+        // blast pushes becomes `damageSource.getEntity()`'s (the causing
+        // entity `blast_by` names), read once for the walk as the
+        // DamageSource was made.
+        let damage_owner = self.blast_damage_owner(blast_by);
+        // DamageSources.explosion(direct, causing): a fresh source for the
+        // whole walk, never the outer attack that happened to start it.
+        let direct = entity
+            .map(|(id, _)| id)
+            .or(self.combat.explosion_direct)
+            .or(exploding);
+        let mut attack =
+            self.entity_attack(blast_by, direct.and_then(|id| self.level_entity(id as i32)));
+        // The guest may be in the acting player's slot, where looking up
+        // the owner of the world by entity id does not identify the guest.
+        attack.player_uuid = match damage_owner.0 {
+            Some(Who::Player) => damage_owner.1,
+            _ => None,
+        };
+        // A ticking projectile or a just-removed exploder may no longer
+        // be in the resident list. Its source still names that entity.
+        if let Some(id) = direct {
+            attack.direct = Some(id as i32);
+            if self.combat.attack().projectile == attack.direct {
+                attack.projectile = attack.direct;
+                attack.projectile_is_large_fireball =
+                    self.combat.attack().projectile_is_large_fireball;
+            }
+        }
         let mut destroyed_contents = Vec::new();
+        let provenance = self.lan.as_ref().is_some_and(|lan| lan.hub.provenance_on());
+        let mut gone = Vec::new();
         macro_rules! blocked_damage {
             ($id:expr, $kind:expr) => {{
                 let source = horizon_client::health::HurtSource {
@@ -1270,8 +1831,8 @@ impl Game<'_> {
         // and their own passes read the list for them.
         // The walk's exposures, by box: a TNT stack's boxes are traced once.
         let _exposures = ExposureMemoScope::enter(self, center);
-        let mut cursor = self.entity_id_cursor();
         let mut listed_at = 0;
+        let reach = squared_reach(diameter);
         loop {
             let next = if let Some(list) = self.combat.blast_hit_list.as_ref() {
                 let Some(&id) = list.get(listed_at) else {
@@ -1280,7 +1841,11 @@ impl Game<'_> {
                 listed_at += 1;
                 self.blast_handle(id).map(|handle| (id, handle))
             } else {
-                let Some(next) = self.next_entity_id(&mut cursor) else {
+                // Out of reach, `blast_hit` answers `None` and only a
+                // projectile is looked at again.
+                let Some(next) = self.next_entity_id(&mut cursor, |p| {
+                    squared_distance(center, [p.x, p.y, p.z]) > reach
+                }) else {
                     break;
                 };
                 Some(next)
@@ -1300,7 +1865,8 @@ impl Game<'_> {
             }
             // An entity the blast's list does not name is neither hurt nor
             // pushed; without a listener the storages are the walk.
-            let hit = if with_entity!(self, handle, e => self.combat.visits(e.id())) {
+            let visited = with_entity!(self, handle, e => self.combat.visits(e.id()));
+            let hit = if visited {
                 let seen = hurts || knockback != 0.0;
                 with_entity!(self, handle, e => self.blast_hit(e, center, diameter, &blast, seen))
             } else {
@@ -1324,59 +1890,42 @@ impl Game<'_> {
                         // (`Creeper.killedEntity`).
                         let source = horizon_client::mobs::Damage {
                             kind,
-                            // A projectile's owner (`getIndirectSourceEntity`),
-                            // else the exploding mob itself.
-                            attacker: self
-                                .combat
-                                .explicit_explosion_cause
-                                .as_ref()
-                                .and_then(|c| c.as_ref())
-                                .filter(|c| c.player)
-                                .map(|_| Who::Player)
-                                .or_else(|| {
-                                    let player = self.combat.blast_owner_player
-                                        && self.combat.explicit_explosion_cause.is_none();
-                                    player.then_some(Who::Player)
-                                })
-                                .or_else(|| {
-                                    attacker
-                                        .as_ref()
-                                        .map(|&(id, _)| id)
-                                        .filter(|&o| o != m.id)
-                                        .filter(|_| {
-                                            self.combat
-                                                .explicit_explosion_cause
-                                                .as_ref()
-                                                .is_none_or(|c| {
-                                                    c.as_ref().is_some_and(|c| c.species.is_some())
-                                                })
-                                        })
-                                        .map(horizon_client::mobs::Who::Mob)
-                                }),
+                            attacker: attack.living_cause.filter(|&who| who != Who::Mob(m.id)),
                             from: Some(center),
                             attacker_species: cause,
+                            // `DamageSources.explosion(direct, causing)`: the
+                            // exploding entity is the direct entity even when
+                            // nothing caused it (an ownerless primed TNT,
+                            // cart or crystal); a bed's blast has neither.
+                            direct: direct.is_some(),
+                            direct_on_fire: false,
                         };
-                        // `EXPLOSION_KNOCKBACK_RESISTANCE`, not `KNOCKBACK_RESISTANCE`:
-                        // its base is 0 for every mob type, so iron golems and
-                        // ravagers are pushed.
+                        // The push resists `EXPLOSION_KNOCKBACK_RESISTANCE`
+                        // (`blast_hit`), not `KNOCKBACK_RESISTANCE`: its base is
+                        // 0 for every mob type, so iron golems and ravagers are pushed.
                         let victim = m.id;
                         let hurt = hurt_mob(
-                            crate::game::entity::damage_level_of!(self, scoped),
+                            crate::game::entity::damage_level_of!(self, &attack),
                             m,
                             hurtable,
                             cause,
                             (amount, source),
                         );
+                        self.settle_creaking_hurt(victim);
                         if hurt {
                             if source.attacker == Some(Who::Player) {
-                                let guest = self.combat.blast_guest;
-                                if let Some(uuid) = self.player_uuid_of(guest) {
+                                let guest = damage_owner.2;
+                                if let Some(uuid) = attack.player_uuid {
                                     self.last_hurt_by_player.insert(
                                         victim,
                                         crate::game::combat::PlayerCredit(
                                             horizon_client::lan::playerdata::ints_uuid(uuid),
                                         ),
                                     );
+                                    // The exact acting player stands in the
+                                    // mob's own reference too, as
+                                    // `remember_mob_player_credit` leaves it.
+                                    self.mobs[i].ai.last_hurt_by_player_ref = Some(uuid);
                                 }
                                 if let Some(host) = self.lan.as_mut() {
                                     match guest {
@@ -1422,6 +1971,14 @@ impl Game<'_> {
                             let at = item.position;
                             self.item_damage_event(at, self.explosion_kill_credit());
                             if destroyed {
+                                let item = &self.dropped[i];
+                                if provenance && !(item.age == 5999 && item.pickup_delay == 32767) {
+                                    gone.push((
+                                        horizon_core::provenance::Destroy::Explosion,
+                                        item.id,
+                                        item.stack.clone(),
+                                    ));
+                                }
                                 // Health was already reduced above. Run the shared
                                 // onDestroyed path without applying damage twice.
                                 destroyed_contents.extend(
@@ -1466,6 +2023,7 @@ impl Game<'_> {
                         }
                     }
                     // `VehicleEntity.hurtServer`: damage * 10, broken past 40.
+                    // The damage event's source is the blast's cause.
                     EntityHandle::Boat(i) => {
                         let kind = self.boats[i].entity_type();
                         if !blocked_damage!(entity as i32, &kind) {
@@ -1514,12 +2072,21 @@ impl Game<'_> {
                     }
                     other => with_entity_mut!(self, other, e => e.push_from_explosion(push)),
                 }
+                // After the push, as vanilla: a redirectable projectile
+                // becomes the blast's causing entity's.
+                if let EntityHandle::Projectile(i) = handle {
+                    self.blast_set_projectile_owner(i, &damage_owner);
+                }
+            } else if visited {
+                // No push reached it (a wind charge's motion stays), but a
+                // redirectable projectile in reach still changes hands.
+                self.blast_redirect_projectile(handle, center, diameter, &blast, &damage_owner);
             }
         }
         // The original target walk is finished: released contents cannot be
         // hurt or pushed by the explosion that destroyed their container.
-        self.spawn_destroyed_contents(destroyed_contents);
-        self.native_leaves_flush();
+        self.spawn_destroyed_contents_observed(destroyed_contents, gone);
+        self.native_leaves_flush_after_blast();
         // Frames, paintings, cushions and armour stands last: vanilla lists
         // the entities in reach before hurting any, so the items they drop
         // here are neither destroyed nor pushed by the same blast.
@@ -1541,8 +2108,14 @@ impl Game<'_> {
             return cause.as_ref().map(|cause| {
                 if cause.player {
                     cause.guest.map_or(Target::Player, Target::Guest)
-                } else {
+                } else if cause.species.is_some() {
                     Target::Mob(cause.entity.0)
+                } else {
+                    // A species-less cause is a projectile (an ownerless
+                    // arrow is its own causing entity): keep it one, not a
+                    // mob id no mob has, so a cart this blast primes
+                    // records the arrow as its ignition.
+                    Target::Projectile(cause.entity.0)
                 }
             });
         }
@@ -1601,7 +2174,9 @@ impl Game<'_> {
     }
     /// `Entity.isInWater` for an entity box: `updateFluidInteraction` over the box.
     pub(super) fn bounds_in_water(&self, bounds: horizon_core::geometry::Aabb) -> bool {
-        self.mob_world_base(&[])
+        // The water question reads blocks and fluids, never teams: the teams pass of `mob_world_base` is an
+        // O(entities) walk, made for every blast, and its answer would not be read.
+        self.mob_world_base_without_teams(&[])
             .fluids(bounds, bounds.max_position().y)
             .in_water
     }
@@ -1678,7 +2253,11 @@ impl Game<'_> {
         self.native_explosion_start(start, &mut cancel);
         cancel
     }
-    /// Paintings and cushions in reach (`BlockAttachedEntity.hurtServer`).
+    /// Paintings and cushions in reach. No `isInvulnerableToBase` refusal:
+    /// vanilla's blast kills blocklike entities without going through
+    /// `hurtServer`, so a saved-`Invulnerable` painting breaks to an
+    /// ownerless blast too (the frame-projectile parity harness's blast
+    /// lanes); cushions take the same loop.
     fn explosion_breaks_hanging(&mut self, center: [f64; 3], diameter: f64) {
         let mut i = 0;
         while i < self.paintings.len() {
@@ -1770,6 +2349,35 @@ impl Game<'_> {
         source: ExplosionSource,
         cause: Option<Option<ExplosionCause>>,
     ) -> Result<()> {
+        // What the blast breaks is the explosion's, by the entity that went off (`block_changed_by`).
+        if horizon_world::level::change_cause::active() {
+            let (kind, uuid) = match source.entity {
+                Some((id, kind)) => {
+                    let words = self.uuid_for(id);
+                    let uuid = words
+                        .iter()
+                        .fold(0u128, |uuid, w| (uuid << 32) | u128::from(*w as u32));
+                    (Some(kind.to_owned()), Some(uuid))
+                }
+                None => (None, None),
+            };
+            return horizon_world::level::change_cause::scope(
+                || horizon_world::level::change_cause::ChangeCause::Explosion { kind, uuid },
+                || self.server_explode_caused(center, radius, interaction, fire, source, cause),
+            );
+        }
+        self.server_explode_caused(center, radius, interaction, fire, source, cause)
+    }
+
+    fn server_explode_caused(
+        &mut self,
+        center: [f64; 3],
+        radius: f32,
+        interaction: BlockInteraction,
+        fire: bool,
+        source: ExplosionSource,
+        cause: Option<Option<ExplosionCause>>,
+    ) -> Result<()> {
         let blast = |g: &mut Self| {
             let damage_type = g.blast_damage_type();
             g.server_explode_as_source(center, radius, interaction, fire, damage_type, None, source)
@@ -1830,14 +2438,23 @@ impl Game<'_> {
         damage_type: &str,
         resists: Option<([i32; 3], f32)>,
     ) -> Result<()> {
-        self.server_explode_as_source(
-            center,
-            radius,
-            interaction,
-            fire,
-            damage_type,
-            resists,
-            ExplosionSource::default(),
+        // A bed's or a respawn anchor's blast: an explosion with no entity behind it.
+        horizon_world::level::change_cause::scope(
+            || horizon_world::level::change_cause::ChangeCause::Explosion {
+                kind: None,
+                uuid: None,
+            },
+            || {
+                self.server_explode_as_source(
+                    center,
+                    radius,
+                    interaction,
+                    fire,
+                    damage_type,
+                    resists,
+                    ExplosionSource::default(),
+                )
+            },
         )
     }
     fn server_explode_as_source(
@@ -1857,9 +2474,8 @@ impl Game<'_> {
             }
             self.native_explosion_prime(center, radius);
         }
-        // Explosion.explode: the blast is heard.
-        let ctx = horizon_client::sculk::Context::default();
-        self.post_game_event("minecraft:explode", center, ctx);
+        // ServerExplosion.explode: the blast is heard from its source.
+        self.explode_event(center, source.event);
         let mut targets =
             self.exploded_positions(center, radius, resists, source.portal_proof, &start);
         // `shouldBlockExplode`: a calculator that explodes no blocks keeps none.
@@ -1871,9 +2487,15 @@ impl Game<'_> {
         // (its own detonate, a nested `level_explode`) keeps its own list.
         let outer = std::mem::take(&mut self.combat.blast_hit_list);
         let outer_ids = std::mem::take(&mut self.combat.blast_hit_ids);
-        self.explosion_detonate(center, radius, &mut targets);
-        let pushed =
-            self.explosion_hurt_entities(center, radius, damage_type, interaction, &targets);
+        self.explosion_detonate(center, radius, source.tnt_owner, &mut targets);
+        let pushed = self.explosion_hurt_entities(
+            center,
+            radius,
+            damage_type,
+            interaction,
+            &targets,
+            source.entity,
+        );
         self.combat.blast_hit_list = outer;
         self.combat.blast_hit_ids = outer_ids;
         self.explosion_block_step(&mut targets, radius, interaction, fire, &start)?;
@@ -1887,13 +2509,17 @@ impl Game<'_> {
         let block_count = targets.len();
         let small = radius < 2.0 || interaction == BlockInteraction::Keep;
         let emitter = effects.emitter(small);
-        self.particles.explosion(
-            center,
-            emitter,
-            block_count,
-            radius,
-            &effects.block_particles,
-        );
+        // A server with no window never draws these (each client makes its own
+        // from the packet), and ticking the debris costs a chain reaction.
+        if self.serving.is_none() && self.options.dedicated.is_none() {
+            self.particles.explosion(
+                center,
+                emitter,
+                block_count,
+                radius,
+                &effects.block_particles,
+            );
+        }
         self.lan_explode(center, small, radius, block_count, pushed, effects);
         Ok(())
     }
@@ -1953,7 +2579,12 @@ impl Game<'_> {
                     hit += 1;
                 }
             }
+            let before = std::mem::take(&mut drops.departures);
+            let existing_dropped = (!before.is_empty()).then(|| self.provenance_dropped_snapshot());
             self.spawn_explosion_drops(drops);
+            if let Some(existing_dropped) = existing_dropped {
+                self.record_provenance_block_departure(&existing_dropped, &before);
+            }
         }
         if fire {
             for &pos in targets.iter() {
@@ -2026,9 +2657,7 @@ impl Game<'_> {
             );
         }
         if let Some(entity) = self.world.block_entities.get(&key).cloned() {
-            let custom = self.world.block_names.get(&key).cloned();
-            self.pending
-                .record(pos, &entity, &name, custom, self.world.block_lock(key));
+            self.pending.record_from(&self.world, pos, &entity, &name);
         } else if let Some(tag) = super::spill::saved_entity(&self.world, pos) {
             self.pending.record_saved(pos, &tag);
         }
@@ -2045,8 +2674,11 @@ impl Game<'_> {
         // player (a primed TNT's owner, not a mob's): ores, sculk and spawners
         // sample their experience then, and pop it while blocks drop.
         if drops && self.combat.blast_owner_player {
-            let xp = horizon_world::level::removal::break_experience(&mut self.world.random, &name)
-                .unwrap_or(0);
+            let xp = horizon_world::level::removal::break_experience(
+                &mut self.world.random,
+                self.res.core.facts.experience(&name),
+            )
+            .unwrap_or(0);
             if xp > 0
                 && self
                     .ui
@@ -2056,16 +2688,27 @@ impl Game<'_> {
                 self.spawn_orbs(pos.map(|v| f64::from(v) + 0.5), xp);
             }
         }
+        let before = (drops && super::storage::is_shulker_box(&name))
+            .then(|| self.provenance_block_departure(pos))
+            .flatten();
         if drops {
-            let dynamic = self.pending.dynamic(pos);
+            let dynamic = self.pending.dynamic(pos, &self.items().component_defaults);
             // LootContextParams.EXPLOSION_RADIUS under DESTROY_WITH_DECAY: the
             // tables' survives_explosion and explosion_decay draw from their
             // random sequence.
             let decay = (interaction == BlockInteraction::DestroyWithDecay).then_some(radius);
-            let place = self.loot_place_with_block(
+            let block_entity = self.loot_block_entity(pos, &name);
+            let implicit = block_entity
+                .as_ref()
+                .and_then(|_| self.mod_entity_components(pos));
+            let mut place = self.loot_place_with_block(
                 pos.map(|v| f64::from(v) + 0.5),
-                self.loot_block_entity(pos, &name),
+                block_entity,
                 Some(state),
+            );
+            crate::game::api_values::add_implicit_components(
+                &mut place.block_entity_components,
+                implicit,
             );
             // `Explosion.getDirectSourceEntity`.
             let entity = self
@@ -2113,6 +2756,11 @@ impl Game<'_> {
         self.pending.clear(pos);
         self.notify_block_exploded(pos, state, explosion);
         self.level_set(pos, self.world.air)?;
+        if let Some(before) = before
+            && self.world.block(pos[0], pos[1], pos[2]) == self.world.air
+        {
+            dropped.departures.extend(before);
+        }
         // BeehiveBlock.onExplosionHit: the bees about turn on the player.
         if is_hive {
             self.anger_nearby_bees(pos);
@@ -2208,7 +2856,7 @@ impl Game<'_> {
         for item in merged.into_iter().flatten().chain(edited) {
             // A fresh constructor random, as `spawn_item` draws, with the state a hook set.
             let random = None;
-            self.add_item_drop(super::spill::BlockItemDrop { random, ..item });
+            self.add_item_drop(super::spill::BlockItemDrop { random, ..item }, None);
         }
     }
 
@@ -2298,6 +2946,7 @@ impl Game<'_> {
                     "minecraft:explosion",
                     BlockInteraction::Destroy,
                     &[],
+                    None,
                 );
                 let mut remaining: Vec<_> = self
                     .dropped
@@ -2390,158 +3039,10 @@ fn blast_resistance(base: f32, cap: Option<f32>, kept: bool) -> f32 {
     }
 }
 
-/// What the cells one blast's rays step into answer them (`cell_explosion_resistance`, as the
-/// power a step there takes and whether the block is spared), kept for the rest of the blast's
-/// rays: the centre's cell is asked by each of the 1,352 rays and the cells around it by dozens,
-/// and each answers the same every time where no hook would be asked again (`ray_cell_kept`);
-/// a cell a hook answers for is asked at every ray's step, as before. Also which cells are in
-/// the blast's set already: putting a key a Java `HashSet` holds changes nothing, neither its
-/// order nor its size, so a ray puts a cell only the first time. The cells are kept in a cube
-/// around the centre's cell that every ray of the blast stays in (`around`); a cell outside it
-/// is asked and put at every step. It lives for one blast's ray pass, which writes nothing to
-/// the level: the hooks the pass asks read the level only.
-struct RayCells {
-    /// The cube's lowest cell.
-    origin: [i32; 3],
-    /// The cube's side in cells, 0 for no cube.
-    side: usize,
-    /// By cell, y then z then x: the bits of what a step there takes (an f32) in the low half,
-    /// the flags above. Empty until the first cell is kept.
-    cells: Vec<u64>,
-}
-impl RayCells {
-    /// What a step into the cell takes is known, the same for every ray: the low half's bits.
-    const KNOWN: u64 = 1 << 32;
-    /// The known cell's block is spared (`shouldBlockExplode` is false).
-    const SPARED: u64 = 1 << 33;
-    /// A hook answers for the cell, which every ray's step asks again.
-    const ASKED: u64 = 1 << 34;
-    /// The cell is in the blast's set.
-    const IN_SET: u64 = 1 << 35;
-    /// The widest cube kept, 41 cells a side (551 KB): blasts up to radius 10.8 (a TNT's 4
-    /// keeps 17 a side, 39 KB). A wider blast keeps none.
-    const MOST_HALF: i32 = 20;
-
-    /// No cube: every step is asked, and every step that may put its cell in the set puts it.
-    fn none() -> Self {
-        Self {
-            origin: [0; 3],
-            side: 0,
-            cells: Vec::new(),
-        }
-    }
-    /// The cube around the cell of `center` that every ray of a blast of `radius` stays in: a
-    /// ray's power starts below 1.3 radius and loses at least 0.225 a step of 0.3, so its last
-    /// step is less than 1.3 / 0.225 * 0.3 < 1.75 radius from the centre, and that step's cell
-    /// at most `ceil(1.75 radius)` from the centre's along each axis; one more for rounding.
-    fn around(center: [f64; 3], radius: f32) -> Self {
-        let half = ((f64::from(radius) * 1.75).ceil() as i32).saturating_add(1);
-        if !(0..=Self::MOST_HALF).contains(&half) {
-            return Self::none();
-        }
-        Self {
-            origin: center.map(|c| (c.floor() as i32).saturating_sub(half)),
-            side: (2 * half + 1) as usize,
-            cells: Vec::new(),
-        }
-    }
-    /// Where the cube keeps the cell at `pos`; None outside it.
-    fn slot(&self, pos: [i32; 3]) -> Option<usize> {
-        let side = self.side;
-        let at = |i: usize| pos[i].wrapping_sub(self.origin[i]) as u32 as usize;
-        let (x, y, z) = (at(0), at(1), at(2));
-        if x < side && y < side && z < side {
-            Some((y * side + z) * side + x)
-        } else {
-            None
-        }
-    }
-    /// The bits of the cell at `slot`: none before the cube is made.
-    fn bits(&self, slot: usize) -> u64 {
-        self.cells.get(slot).copied().unwrap_or(0)
-    }
-    /// Adds `bits` to the cell at `slot`, making the cube first if it is not yet.
-    fn mark(&mut self, slot: usize, bits: u64) {
-        if self.cells.is_empty() {
-            self.cells = vec![0; self.side * self.side * self.side];
-        }
-        self.cells[slot] |= bits;
-    }
-    /// Whether a step that may put the cell at `pos` in the blast's set puts it: the first such
-    /// step of the blast into a cell of the cube, every one into a cell outside it.
-    fn first_in_set(&mut self, pos: [i32; 3]) -> bool {
-        let Some(slot) = self.slot(pos) else {
-            return true;
-        };
-        let first = self.bits(slot) & Self::IN_SET == 0;
-        if first {
-            self.mark(slot, Self::IN_SET);
-        }
-        first
-    }
-}
-
-impl Game<'_> {
-    /// What a ray's step into the cell at `pos` takes from its power, `(resistance + 0.3) * 0.3`
-    /// of `cell_explosion_resistance`, and whether the cell's block is spared: asked at the first
-    /// step into the cell and kept in `cells` for the other rays where `ray_cell_kept` allows,
-    /// asked at every ray's step into it otherwise.
-    fn ray_step_cost(
-        &mut self,
-        cells: &mut RayCells,
-        pos: [i32; 3],
-        rules: &BlastRules,
-        explosion: &ExplosionStart<'_>,
-    ) -> (f32, bool) {
-        let slot = cells.slot(pos);
-        let bits = slot.map_or(0, |slot| cells.bits(slot));
-        if bits & RayCells::KNOWN != 0 {
-            return (f32::from_bits(bits as u32), bits & RayCells::SPARED != 0);
-        }
-        let state = self.world.block(pos[0], pos[1], pos[2]);
-        let (resistance, spared) =
-            self.state_explosion_resistance(pos, state, rules, explosion, None);
-        let taken = resistance.map_or(0.0, |r| (r + 0.3) * 0.3);
-        if let Some(slot) = slot
-            && bits & RayCells::ASKED == 0
-        {
-            let kept = if self.ray_cell_kept(pos, state, rules) {
-                let spared = if spared { RayCells::SPARED } else { 0 };
-                RayCells::KNOWN | spared | u64::from(taken.to_bits())
-            } else {
-                RayCells::ASKED
-            };
-            cells.mark(slot, kept);
-        }
-        (taken, spared)
-    }
-    /// Whether what `cell_explosion_resistance` answers for the cell at `pos`, which holds
-    /// `state`, may be kept for the rest of the blast's rays: no hook there would be asked again.
-    /// The level does not change during the rays, nor do the blast, its calculator and its rules.
-    /// Asked at every ray's step instead, as before, so that a mod sees the same asks: a cell
-    /// whose block has a part answering `explosion_resistance`, even one that declares its answer
-    /// pure (that contract covers batched reads, not one read a cell and blast); under a dangerous
-    /// skull's cap, one whose block has a part answering `can_entity_destroy` (for the skull); in
-    /// a TNT minecart's blast, one whose block or the block above has a part answering
-    /// `rail_direction`.
-    fn ray_cell_kept(&self, pos: [i32; 3], state: BlockStateId, rules: &BlastRules) -> bool {
-        use crate::game::api_values::block_state::block_listens;
-        use mod_api::HookId;
-        let impure = block_listens(HookId::ExplosionResistance, state);
-        let skull = rules.cap.is_some()
-            && rules.direct.is_some()
-            && block_listens(HookId::CanEntityDestroy, state);
-        let above = || self.world.block(pos[0], pos[1] + 1, pos[2]);
-        let rails = rules.rail_proof
-            && (block_listens(HookId::RailDirection, state)
-                || block_listens(HookId::RailDirection, above()));
-        !(impure || skull || rails)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use horizon_core::java_hash_map::JavaHashMap;
 
     /// The sample points of `getSeenPercent`: 27 on a primed TNT's box, 45 on a player's, 8 on
     /// an item's, none on a box of negative extent.
@@ -2845,13 +3346,14 @@ mod tests {
         });
     }
 
-    /// `exploded_positions` before rays reused their last block's lookup:
-    /// every step looked its block up.
+    /// `exploded_positions` before rays reused what they looked up: every step
+    /// looked its block up and put it in the set.
     fn exploded_positions_stepwise(
         game: &mut Game<'_>,
         center: [f64; 3],
         radius: f32,
         resists: Option<([i32; 3], f32)>,
+        portal_proof: bool,
     ) -> Vec<[i32; 3]> {
         let (min_y, max_y) = game.with_level(|_, level, _| {
             use horizon_world::level::LevelAccess;
@@ -2873,7 +3375,11 @@ mod tests {
                     let (mut xp, mut yp, mut zp) = (center[0], center[1], center[2]);
                     while power > 0.0 {
                         let pos = [xp.floor() as i32, yp.floor() as i32, zp.floor() as i32];
-                        if pos[1] < min_y || pos[1] >= max_y {
+                        if pos[1] < min_y
+                            || pos[1] >= max_y
+                            || !(-30_000_000..30_000_000).contains(&pos[0])
+                            || !(-30_000_000..30_000_000).contains(&pos[2])
+                        {
                             break;
                         }
                         let state = game.world.block(pos[0], pos[1], pos[2]);
@@ -2883,7 +3389,9 @@ mod tests {
                         } else {
                             0.0
                         };
+                        let spared = portal_proof && &*f.name == "minecraft:nether_portal";
                         match resists {
+                            _ if spared => {}
                             Some((at, resistance)) if at == pos => {
                                 power -= (resistance + 0.3) * 0.3;
                             }
@@ -2893,7 +3401,7 @@ mod tests {
                             }
                             _ => {}
                         }
-                        if power > 0.0 {
+                        if power > 0.0 && !spared {
                             set.put(Key(pos), ());
                         }
                         xp += xd * f64::from(0.3f32);
@@ -2919,7 +3427,7 @@ mod tests {
             "minecraft:water",
             "minecraft:dirt",
             "minecraft:obsidian",
-            "minecraft:air",
+            "minecraft:nether_portal",
             "minecraft:oak_planks",
             "minecraft:glass",
         ]
@@ -2936,10 +3444,26 @@ mod tests {
                 }
             }
         }
-        let center = [8.3, 64.6, 7.9];
-        for (radius, resists) in [(4.0, None), (6.0, None), (4.0, Some(([8, 64, 8], 1200.0)))] {
+        // The fourth centre's rays reach negative cells, the fifth radius passes the ray grid,
+        // and the rest start on cell borders, at the level's height and at the world's edge.
+        let middle = [8.3, 64.6, 7.9];
+        for (center, radius, resists, portal_proof) in [
+            (middle, 4.0, None, false),
+            (middle, 6.0, None, true),
+            (middle, 4.0, Some(([8, 64, 8], 1200.0)), false),
+            ([0.5, 64.0, 0.2], 4.0, None, false),
+            (middle, 40.0, None, false),
+            ([-3.0, 64.0, -2.0], 4.0, None, false),
+            ([8.3, -63.0, 7.9], 4.0, None, false),
+            ([8.0, 319.5, 8.0], 4.0, None, false),
+            ([29_999_999.0, 64.0, -30_000_000.0], 4.0, None, false),
+            ([f64::NAN, 64.0, 8.0], 4.0, None, false),
+            // 2^32 + 8.3: its low 32 bits are a cell inside the level.
+            ([4_294_967_304.3, 64.0, 8.0], 4.0, None, false),
+        ] {
             game.world.random.set_seed(7);
-            let expected = exploded_positions_stepwise(&mut game, center, radius, resists);
+            let expected =
+                exploded_positions_stepwise(&mut game, center, radius, resists, portal_proof);
             game.world.random.set_seed(7);
             let start = ExplosionStart::from(mod_api::__private::built::ExplosionStart {
                 dimension: "minecraft:overworld",
@@ -2951,244 +3475,12 @@ mod tests {
                 source: None,
                 owner: None,
             });
-            let got = game.exploded_positions(center, radius, resists, false, &start);
-            assert!(expected.len() > 20, "{radius}: {}", expected.len());
+            let got = game.exploded_positions(center, radius, resists, portal_proof, &start);
+            // Not the centres with no x or far past the level, which find next to nothing.
+            if center[0].abs() < 1.0e9 {
+                assert!(expected.len() > 20, "{center:?}: {}", expected.len());
+            }
             assert_eq!(got, expected, "radius {radius}, {resists:?}");
-        }
-    }
-
-    /// A TNT's blast at `center` as the hooks hear it.
-    fn ray_cells_blast(center: [f64; 3], radius: f32) -> ExplosionStart<'static> {
-        ExplosionStart::from(mod_api::__private::built::ExplosionStart {
-            dimension: "minecraft:overworld",
-            center,
-            radius,
-            fire: false,
-            interaction: mod_api::BlockInteraction::Destroy,
-            damage_type: "minecraft:explosion",
-            source: None,
-            owner: None,
-        })
-    }
-
-    /// Stone, water, a jumble of blocks and air in the loaded chunk at the origin, one above the
-    /// other, and where a primed TNT's blast goes off in each: 0.06125 above its cell's floor
-    /// (`PrimedTnt.explode`: `getY(0.0625)` of a box 0.98 high), its own cell air.
-    fn ray_cell_scenes(game: &mut Game<'_>) -> [(&'static str, [f64; 3]); 4] {
-        let air = game.world.air;
-        let [stone, water, dirt, obsidian, planks, glass, tnt, rail, portal] = [
-            "minecraft:stone",
-            "minecraft:water",
-            "minecraft:dirt",
-            "minecraft:obsidian",
-            "minecraft:oak_planks",
-            "minecraft:glass",
-            "minecraft:tnt",
-            "minecraft:rail",
-            "minecraft:nether_portal",
-        ]
-        .map(|name| game.pack.assets.registry.default_state(name).unwrap());
-        let jumble = [stone, air, water, dirt, obsidian, air, planks, glass, tnt, rail, portal];
-        for x in 0..16 {
-            for z in 0..16 {
-                for y in 20..=82 {
-                    let state = match y {
-                        20..=40 => stone,
-                        44..=60 => water,
-                        64..=82 => jumble[((x * 7 + y * 3 + z * 5) as usize) % jumble.len()],
-                        _ => air,
-                    };
-                    game.world.set(x, y, z, state).unwrap();
-                }
-            }
-        }
-        game.world.set(8, 30, 8, air).unwrap();
-        [
-            ("stone", [8.5, 30.06125, 8.5]),
-            ("water", [8.5, 52.06125, 8.5]),
-            ("a jumble", [8.3, 72.6, 7.9]),
-            ("air", [8.5, 120.06125, 8.5]),
-        ]
-    }
-
-    /// Every cell a ray steps into lies in the cube `RayCells::around` keeps for its blast: at
-    /// the strongest power a ray can draw, through air, from centres anywhere in their cells,
-    /// for radii up to the widest cube kept. A wider blast keeps none, and a cell of the cube
-    /// goes into the set once.
-    #[test]
-    fn a_rays_cells_stay_in_its_cube() {
-        // The largest `nextFloat`, (2^24 - 1) / 2^24: the strongest ray.
-        let draw = 1.0 - f32::EPSILON / 2.0;
-        let rays: Vec<[f64; 3]> = (0..16)
-            .flat_map(|x| (0..16).flat_map(move |y| (0..16).map(move |z| [x, y, z])))
-            .filter(|cell: &[i32; 3]| cell.iter().any(|&i| i == 0 || i == 15))
-            .map(|cell| {
-                let d = cell.map(|i| f64::from(i as f32 / 15.0 * 2.0 - 1.0));
-                let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                d.map(|v| v / length)
-            })
-            .collect();
-        assert_eq!(rays.len(), 1352);
-        for radius in [0.5f32, 1.0, 3.0, 4.0, 6.0, 7.0, 10.0, 10.85] {
-            for center in [[0.5, 64.06125, 0.5], [-7.999, 0.0, 15.75], [1.0e6 + 0.3, -60.2, -3.7]] {
-                let cells = RayCells::around(center, radius);
-                for &[xd, yd, zd] in &rays {
-                    let mut power = radius * (0.7 + draw * 0.6);
-                    let [mut xp, mut yp, mut zp] = center;
-                    while power > 0.0 {
-                        let pos = [xp.floor() as i32, yp.floor() as i32, zp.floor() as i32];
-                        assert!(cells.slot(pos).is_some(), "radius {radius}, {center:?}: {pos:?}");
-                        xp += xd * f64::from(0.3f32);
-                        yp += yd * f64::from(0.3f32);
-                        zp += zd * f64::from(0.3f32);
-                        power -= 0.225_000_01;
-                    }
-                }
-            }
-        }
-        // Too wide for a cube, and no cube at all: every step is asked, and puts its cell.
-        assert!(RayCells::around([0.5; 3], 11.0).slot([0; 3]).is_none());
-        let mut none = RayCells::none();
-        assert!(none.slot([0; 3]).is_none());
-        assert!(none.first_in_set([0; 3]) && none.first_in_set([0; 3]));
-        // Nothing is made before a cell is kept; then a cell goes into the set once.
-        let mut cells = RayCells::around([0.5, 64.06125, 0.5], 4.0);
-        assert_eq!(cells.side, 17);
-        assert!(cells.cells.is_empty());
-        assert!(cells.first_in_set([0, 64, 0]) && !cells.first_in_set([0, 64, 0]));
-        assert!(cells.first_in_set([1, 64, 0]));
-        assert!(cells.first_in_set([0, 64 + 9, 0]) && cells.first_in_set([0, 64 + 9, 0]));
-    }
-
-    /// The rays of a blast that keeps what its cells answer (`RayCells`) explode the same
-    /// positions in the same order, and leave the level random as, rays asking at every step:
-    /// in stone, water, a jumble of blocks and air, at radii from 1 to past the widest cube,
-    /// with a block resisting in place of its own, and under each rule of the calculators (a
-    /// dangerous skull's cap, a TNT minecart's rails, a portal-proof TNT, a mod's immune blocks,
-    /// a wind charge's).
-    #[test]
-    #[ignore = "daily"]
-    fn ray_cells_explode_what_each_ray_asked() {
-        use crate::game::explosion_settings::{BlastCalculator, SourceCalculator};
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum Rule {
-            Plain,
-            Skull,
-            Rails,
-            PortalProof,
-            Immune,
-            WindCharge,
-        }
-        let mut resources = None;
-        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-        let [stone, water, jumble, air] = ray_cell_scenes(&mut game).map(|(_, center)| center);
-        let immune: HashSet<String> = ["minecraft:stone", "minecraft:obsidian"]
-            .map(String::from)
-            .into();
-        let cases = [
-            (stone, 4.0, None, Rule::Plain),
-            (stone, 6.0, None, Rule::Plain),
-            (water, 4.0, None, Rule::Plain),
-            (jumble, 4.0, None, Rule::Plain),
-            (jumble, 6.0, None, Rule::Plain),
-            (jumble, 4.0, Some(([8, 72, 8], 1200.0)), Rule::Plain),
-            (jumble, 4.0, None, Rule::Skull),
-            (jumble, 4.0, None, Rule::Rails),
-            (jumble, 4.0, None, Rule::PortalProof),
-            (jumble, 4.0, None, Rule::Immune),
-            (jumble, 4.0, None, Rule::WindCharge),
-            (air, 1.0, None, Rule::Plain),
-            (air, 4.0, None, Rule::Plain),
-            (air, 7.0, None, Rule::Plain),
-            (air, 12.0, None, Rule::Plain),
-        ];
-        let mut exploded = Vec::new();
-        for (center, radius, resists, rule) in cases {
-            game.combat.blast_resistance_cap = (rule == Rule::Skull).then_some(0.8);
-            game.combat.rail_proof_blast = rule == Rule::Rails;
-            game.combat.blast_settings.calculator = (rule == Rule::Immune).then(|| BlastCalculator {
-                explodes_blocks: true,
-                damages_entities: true,
-                knockback: 1.0,
-                immune: Some(immune.clone()),
-            });
-            game.combat.blast_settings.source_calculator = match rule {
-                Rule::WindCharge => SourceCalculator::WindCharge(immune.clone()),
-                _ => SourceCalculator::Default,
-            };
-            let portal_proof = rule == Rule::PortalProof;
-            let start = ray_cells_blast(center, radius);
-            let what = format!("{center:?}, radius {radius}, {resists:?}, {rule:?}");
-            game.world.random.set_seed(7);
-            let every = RayCells::none();
-            let asked =
-                game.exploded_positions_with(center, radius, resists, portal_proof, &start, every);
-            let drawn = game.world.random.next_int();
-            game.world.random.set_seed(7);
-            let kept = game.exploded_positions(center, radius, resists, portal_proof, &start);
-            assert_eq!(kept, asked, "{what}");
-            assert_eq!(game.world.random.next_int(), drawn, "{what}: the level random");
-            if rule == Rule::Plain {
-                game.world.random.set_seed(7);
-                let stepwise = exploded_positions_stepwise(&mut game, center, radius, resists);
-                assert_eq!(stepwise, asked, "{what}: every step looked up");
-            }
-            exploded.push(asked.len());
-        }
-        game.combat.blast_resistance_cap = None;
-        game.combat.rail_proof_blast = false;
-        game.combat.blast_settings.calculator = None;
-        game.combat.blast_settings.source_calculator = SourceCalculator::Default;
-        // Stone holds a TNT's blast to the cells around its own, water stops every ray at its
-        // first step, and in air each ray runs out.
-        assert!((1..100).contains(&exploded[0]), "{exploded:?}");
-        assert_eq!(exploded[2], 0, "{exploded:?}");
-        assert!(exploded[3] > 20 && exploded[12] > 500, "{exploded:?}");
-    }
-
-    /// Times a TNT's rays in each of `ray_cell_scenes`, asking at every step and keeping their
-    /// cells (`RayCells`), and checks both explode as many positions. Run by hand in release:
-    /// `HORIZON_TEST_RESOURCES=... cargo test -p horizon-client --release --lib -- --ignored
-    /// --exact --nocapture game::explosion::tests::ray_cells_timing`; `RAY_BLASTS` sets the
-    /// blasts a scene (300).
-    #[test]
-    #[ignore = "a timing, needs prepared resources in HORIZON_TEST_RESOURCES"]
-    fn ray_cells_timing() {
-        let blasts: u32 = std::env::var("RAY_BLASTS")
-            .ok()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(300);
-        let mut resources = None;
-        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-        for (name, center) in ray_cell_scenes(&mut game) {
-            let start = ray_cells_blast(center, 4.0);
-            let mut spent = [std::time::Duration::ZERO; 2];
-            let mut exploded = [0; 2];
-            for i in 0..blasts {
-                // Each way first in turn, so that neither always finds the caches warm.
-                for kept in [i % 2 == 0, i % 2 == 1] {
-                    let cells = if kept {
-                        RayCells::around(center, 4.0)
-                    } else {
-                        RayCells::none()
-                    };
-                    game.world.random.set_seed(7);
-                    let started = std::time::Instant::now();
-                    let positions =
-                        game.exploded_positions_with(center, 4.0, None, false, &start, cells);
-                    spent[usize::from(kept)] += started.elapsed();
-                    exploded[usize::from(kept)] = positions.len();
-                }
-            }
-            assert_eq!(exploded[0], exploded[1], "{name}");
-            let micros = |spent: std::time::Duration| spent.as_secs_f64() * 1e6 / f64::from(blasts);
-            eprintln!(
-                "ray cells, {name}: {:.1} us a blast asking at every step, {:.1} us keeping the \
-                 cells; {} positions",
-                micros(spent[0]),
-                micros(spent[1]),
-                exploded[1]
-            );
         }
     }
 
@@ -3219,7 +3511,7 @@ mod tests {
         assert_eq!(blast_resistance(4.0, None, false), 4.0, "another blast");
     }
 
-    /// `BLAST_RAYS` counts the rays `exploded_positions` casts: the cells on the faces of a cube
+    /// `RAY_STEPS` holds the rays `exploded_positions` casts: the cells on the faces of a cube
     /// 16 cells a side.
     #[test]
     fn a_blast_casts_its_rays() {
@@ -3227,7 +3519,7 @@ mod tests {
             .flat_map(|x| (0..16).flat_map(move |y| (0..16).map(move |z| [x, y, z])))
             .filter(|cell: &[i32; 3]| cell.iter().any(|&i| i == 0 || i == 15))
             .count();
-        assert_eq!(faces, BLAST_RAYS);
+        assert_eq!(faces, RAY_STEPS.len());
     }
 
     /// A blast whose centre's cell stops every ray at its first step (water, lava, a cell
@@ -3294,7 +3586,8 @@ mod tests {
                 "{what}"
             );
             game.world.random.set_seed(7);
-            let expected = exploded_positions_stepwise(&mut game, center, radius, resists);
+            let expected =
+                exploded_positions_stepwise(&mut game, center, radius, resists, false);
             let drawn = game.world.random.next_int();
             game.world.random.set_seed(7);
             let got = game.exploded_positions(center, radius, resists, false, &start);
@@ -3317,6 +3610,33 @@ mod tests {
             BlockInteraction::DestroyWithDecay
         ));
         assert!(!items_ignore_explosion(true, BlockInteraction::Keep));
+    }
+
+    #[test]
+    fn the_squared_reach_passes_over_what_the_root_and_division_do() {
+        for diameter in [
+            8.0,
+            2.0e-5,
+            6.0,
+            0.3,
+            12.000000476837158,
+            1.0e3,
+            f64::INFINITY,
+        ] {
+            let reach = super::squared_reach(diameter);
+            let mut d2 = diameter * diameter;
+            for _ in 0..4 {
+                d2 = d2.next_down();
+            }
+            for _ in 0..12 {
+                assert_eq!(d2 > reach, d2.sqrt() / diameter > 1.0, "{diameter} {d2}");
+                d2 = d2.next_up();
+            }
+        }
+        for d2 in [0.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(d2 > super::squared_reach(8.0), d2.sqrt() / 8.0 > 1.0);
+        }
+        assert!(super::squared_reach(f64::NAN).is_nan());
     }
 
     #[test]
@@ -3350,6 +3670,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),
@@ -3386,7 +3707,13 @@ mod tests {
     #[test]
     fn a_mob_that_refuses_the_hit_is_still_pushed() {
         let mut test_level = horizon_client::health::TestLevel::new(0);
-        let level = &mut test_level.level();
+        // Vanilla's `#wither_friends` (`#undead`), for the wither below.
+        let mut items = horizon_client::items::Items::for_tests(Default::default());
+        std::sync::Arc::make_mut(&mut items.entity_type_tags).insert(
+            "minecraft:wither_friends".into(),
+            ["minecraft:skeleton".to_owned()].into(),
+        );
+        let level = &mut test_level.level_with(&items);
         use horizon_client::mobs::{Damage, DamageKind, Mob, Species};
         let hit = (10.0, Damage::of(DamageKind::Explosion));
         let push = Vec3::new(0.5, 0.25, -0.5);
@@ -3428,6 +3755,103 @@ mod tests {
         m.push_from_explosion(push);
         assert_eq!(m.health, health);
         pushed(&m);
+    }
+
+    #[test]
+    fn a_non_finite_explosion_push_is_rejected_whole_but_damage_still_lands() {
+        let start = Vec3::new(1.0, 2.0, 3.0);
+        let good = Vec3::new(0.5, 0.25, -0.5);
+        // The gate the local player's velocity and packet knockback share:
+        // only an accepted push is applied and reported.
+        assert_eq!(
+            finite_velocity_add(start, good),
+            Some(Vec3::new(1.5, 2.25, 2.5))
+        );
+        for push in [
+            Vec3::new(f64::NAN, 0.25, -0.5),
+            Vec3::new(0.5, f64::INFINITY, -0.5),
+            Vec3::new(0.5, 0.25, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(finite_velocity_add(start, push), None, "push {push:?}");
+        }
+        // Finite + finite overflowing to infinity is rejected whole too.
+        assert_eq!(
+            finite_velocity_add(
+                Vec3::new(f64::MAX, 2.0, 3.0),
+                Vec3::new(f64::MAX, 0.25, -0.5)
+            ),
+            None
+        );
+        // An already non-finite current velocity stays as it is: no finite
+        // push sums back to a finite velocity.
+        for current in [
+            Vec3::new(f64::NAN, 2.0, 3.0),
+            Vec3::new(1.0, f64::INFINITY, 3.0),
+            Vec3::new(1.0, 2.0, f64::NEG_INFINITY),
+        ] {
+            assert_eq!(
+                finite_velocity_add(current, good),
+                None,
+                "current {current:?}"
+            );
+        }
+
+        let mut test_level = horizon_client::health::TestLevel::new(0);
+        let items = horizon_client::items::Items::for_tests(Default::default());
+        let level = &mut test_level.level_with(&items);
+        use horizon_client::mobs::{Damage, DamageKind, Mob};
+        let hit = (10.0, Damage::of(DamageKind::Explosion));
+        let mob = |velocity| {
+            let kind = (*zombie_type()).clone();
+            let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+            m.velocity = velocity;
+            m
+        };
+        // A rejected push: velocity and sync flag stand, damage lands.
+        for (velocity, push) in [
+            (start, Vec3::new(f64::NAN, 0.25, -0.5)),
+            (start, Vec3::new(0.5, f64::INFINITY, -0.5)),
+            (start, Vec3::new(0.5, 0.25, f64::NEG_INFINITY)),
+            (
+                Vec3::new(f64::MAX, 2.0, 3.0),
+                Vec3::new(f64::MAX, 0.25, -0.5),
+            ),
+            // Already non-finite: the push changes nothing.
+            (Vec3::new(f64::NAN, 2.0, 3.0), good),
+            (Vec3::new(1.0, f64::INFINITY, 3.0), good),
+        ] {
+            let mut m = mob(velocity);
+            let health = m.health;
+            hurt_mob(level, &mut m, true, None, hit);
+            assert!(m.health < health, "push {push:?}: blast damage still lands");
+            let sync = m.needs_sync;
+            m.push_from_explosion(push);
+            assert_eq!(m.velocity, velocity, "push {push:?} rejected whole");
+            assert_eq!(m.needs_sync, sync, "push {push:?} marks no sync");
+        }
+        // A normal finite push still applies.
+        let mut m = mob(start);
+        let health = m.health;
+        hurt_mob(level, &mut m, true, None, hit);
+        assert!(m.health < health);
+        m.push_from_explosion(good);
+        assert_eq!(m.velocity, Vec3::new(1.5, 2.25, 2.5));
+        assert!(m.needs_sync);
+
+        // A projectile's own override rejects the same pushes whole, and
+        // applies a finite one.
+        use horizon_client::projectiles::{Projectile, ProjectileKind};
+        let mut p = Projectile::new(ProjectileKind::Snowball, Vec3::ZERO, None);
+        p.velocity = start;
+        p.push_from_explosion(Vec3::new(0.5, f64::INFINITY, -0.5));
+        assert_eq!(p.velocity, start, "projectile push rejected whole");
+        assert!(!p.needs_sync);
+        p.push_from_explosion(Vec3::new(f64::NAN, 0.25, -0.5));
+        assert_eq!(p.velocity, start, "projectile push rejected whole");
+        assert!(!p.needs_sync);
+        p.push_from_explosion(good);
+        assert_eq!(p.velocity, Vec3::new(1.5, 2.25, 2.5));
+        assert!(p.needs_sync);
     }
 
     #[test]
@@ -3542,12 +3966,7 @@ mod tests {
 
     #[test]
     fn drops_merge_up_to_sixteen() {
-        let stack = |item: &str| ItemStack {
-            item: item.into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let stack = |item: &str| ItemStack::new(item, 1);
         let max = |s: &ItemStack| {
             if &*s.item == "minecraft:diamond_sword" {
                 1
@@ -3612,12 +4031,7 @@ mod tests {
 
     #[test]
     fn unstackable_drops_stay_separate() {
-        let sword = ItemStack {
-            item: "minecraft:diamond_sword".into(),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let sword = ItemStack::new("minecraft:diamond_sword", 1);
         let max = |_: &ItemStack| 1;
         let mut stacks = Vec::new();
         add_or_append_stack(&mut stacks, sword.clone(), [0, 0, 0], &max, |_, _| {});
@@ -3629,6 +4043,7 @@ mod tests {
     #[test]
     fn drops_with_different_damage_stay_separate() {
         let pick = |damage| ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:iron_pickaxe".into(),
             count: 1,
             damage,
@@ -3674,11 +4089,180 @@ mod tests {
             );
         }
     }
+
+    /// A listener supplies the blast's block positions: the ray walk is skipped
+    /// and only the given positions are hit.
+    #[test]
+    #[ignore = "daily"]
+    fn a_listener_supplies_the_explosion_positions() {
+        use crate::game::native_entity_refs::tests::with_game;
+        struct Positions {
+            seen: std::sync::Arc<std::sync::Mutex<Option<(String, [f64; 3], f32)>>>,
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for Positions {
+            fn explosion_positions(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                event: &mut mod_api::ExplosionPositionsEvent<'_>,
+            ) -> mod_api::Flow {
+                *self.seen.lock().unwrap() = Some((
+                    event.explosion.dimension.to_string(),
+                    event.explosion.center,
+                    event.explosion.radius,
+                ));
+                event.blocks.clear();
+                // [2, 64, 1] is out of reach of the rays: only the listener can hit it.
+                event.blocks.push([2, 64, 1]);
+                mod_api::Flow::Cancel
+            }
+        }
+        let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "positions",
+            Box::new(Positions {
+                seen: std::sync::Arc::clone(&seen),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods, || {
+            with_game(|game| {
+                game.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+                );
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                for pos in [[1, 64, 1], [2, 64, 1]] {
+                    game.world.set(pos[0], pos[1], pos[2], stone).unwrap();
+                }
+                game.explode(None, [1.5, 64.5, 1.5], 3.0, ExplosionSource::default())
+                    .unwrap();
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    Some(("minecraft:overworld".to_string(), [1.5, 64.5, 1.5], 3.0)),
+                    "the listener receives the ExplosionStart context"
+                );
+                assert_eq!(
+                    game.world.block(2, 64, 1),
+                    game.world.air,
+                    "the listener's position is hit"
+                );
+                assert_eq!(
+                    game.world.block(1, 64, 1),
+                    stone,
+                    "only the given position is hit"
+                );
+            });
+        });
+    }
 }
 
 #[cfg(test)]
 #[path = "explosion/explosion_part_tests.rs"]
 mod explosion_part_tests;
+
+#[cfg(test)]
+mod exposure_shortcut_tests {
+    use super::super::game_tests::tests::server_game;
+
+    /// A box's exposure by the blast's collider table and the cell walk is, bit for bit, the exposure by
+    /// `clip_world`'s rays: among full blocks, partial shapes (slabs, fences, panes), blocks without a collision
+    /// shape (grass, water), contextual shapes (scaffolding, powder snow) and open air, for boxes of an item's,
+    /// a primed TNT's and a mob's size, near and far, past the table's reach, resting on the floor and on cell
+    /// borders, and with a block written between two centres of one cell (which keep the table's columns).
+    #[test]
+    #[ignore = "daily"]
+    fn exposure_by_the_table_and_the_cell_walk_is_the_rays_exposure() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        // The four chunks the setup fills into: in the world, as an opened one has them, and in the block ticks.
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            game.world.chunks.insert(
+                (x, z),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(x, z)),
+            );
+            let _ = game
+                .block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(x, z));
+        }
+        for command in [
+            "fill 4 200 4 27 200 27 stone",
+            "fill 10 201 10 12 203 12 tnt",
+            "fill 14 201 8 14 202 20 oak_fence",
+            "fill 8 201 16 20 201 16 stone_slab",
+            "fill 18 201 18 22 201 22 short_grass",
+            "fill 20 201 10 22 203 10 glass_pane",
+            "fill 6 201 6 6 204 6 oak_leaves",
+            "setblock 16 201 12 scaffolding",
+            "setblock 12 201 20 powder_snow",
+            "setblock 16 201 22 water",
+        ] {
+            assert!(game.run_command(command), "{command}");
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut partial, mut open, mut hidden) = (0, 0, 0);
+        for (center, write) in [
+            ([16.5, 201.06, 14.5], ""),
+            ([16.7, 201.3, 14.2], ""),
+            ([16.6, 201.2, 14.4], "setblock 15 202 14 stone"),
+            ([11.0, 204.5, 11.0], ""),
+            ([19.3, 202.2, 19.7], ""),
+            ([13.5, 201.5, 9.5], ""),
+            ([16.5, 230.0, 16.5], ""),
+        ] {
+            assert!(write.is_empty() || game.run_command(write), "{write}");
+            for k in 0..500 {
+                let reach = if k % 5 == 0 { 30.0 } else { 14.0 };
+                let half = [0.125, 0.49, 0.3][k % 3];
+                let mut feet: [f64; 3] =
+                    std::array::from_fn(|i| center[i] + (next() - 0.5) * reach);
+                if k % 4 == 0 {
+                    feet[1] = 201.0;
+                }
+                if k % 7 == 0 {
+                    feet = [feet[0].round() + half, feet[1], feet[2].round()];
+                }
+                let min = [feet[0] - half, feet[1], feet[2] - half];
+                let max = [
+                    feet[0] + half,
+                    feet[1] + 2.0 * half * (1.0 + next()),
+                    feet[2] + half,
+                ];
+                let rays = game.seen_percent_rays(center, min, max, None, false);
+                let fast = game.seen_percent(center, min, max);
+                assert_eq!(
+                    fast.to_bits(),
+                    rays.to_bits(),
+                    "box {min:?}..{max:?}, centre {center:?}: {fast} against the rays' {rays}"
+                );
+                if rays == 0.0 {
+                    hidden += 1;
+                } else if rays == 1.0 {
+                    open += 1;
+                } else {
+                    partial += 1;
+                }
+            }
+        }
+        assert!(
+            partial > 50 && open > 50 && hidden > 50,
+            "the case must have open, hidden and half-hidden boxes: {open} {hidden} {partial}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod shulker_lock_drop_tests {
@@ -3759,10 +4343,7 @@ mod shulker_lock_drop_tests {
                 };
                 assert_eq!(slots[0].as_ref().unwrap().count, 3);
                 assert_eq!(slots[26].as_ref().unwrap().count, 5);
-                assert_eq!(
-                    game.world.block_names.get(&key),
-                    Some(&Tag::String("Box".into()))
-                );
+                assert_eq!(game.world.block_name(key), Some(&Tag::String("Box".into())));
             }
             let start = game.dropped.len();
             match route {
@@ -3961,3 +4542,7 @@ mod explicit_source_tests {
 #[cfg(test)]
 #[path = "tests/explosion_mob_source_tests.rs"]
 mod explosion_mob_source_tests;
+
+#[cfg(test)]
+#[path = "tests/explosion_knockback_resistance_tests.rs"]
+mod explosion_knockback_resistance_tests;

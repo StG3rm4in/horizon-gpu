@@ -7,6 +7,8 @@
 //! connection stays on one thread, so its bytes keep their order. The
 //! integrated server's own player, over an in-memory pipe, is served the same
 //! way: the pipe tells the thread when bytes arrive.
+#[cfg(feature = "wire-fixture")]
+mod fixture;
 use super::Body;
 use horizon_protocol::connection::{ConnReader, ConnWriter, Pipe, Socket};
 use mio::{Events, Interest, Poll, Registry, Token, Waker};
@@ -31,10 +33,20 @@ const SWEEP: Duration = Duration::from_millis(100);
 const AHEAD: usize = 256 << 10;
 /// How long a disconnect's last bytes are given before the socket closes.
 const LINGER: Duration = Duration::from_millis(50);
+/// Maximum packets a single [`Conn::read`] turn handles before yielding back to
+/// the worker loop so peer connections and scheduled sweeps cannot be starved.
+const MAX_PACKETS_PER_TURN: usize = 64;
+/// Maximum non-blocking socket reads per [`Conn::read`] turn before yielding,
+/// bounding turns that receive large partial frames or empty frames.
+const MAX_READS_PER_TURN: usize = 16;
 const WAKER: Token = Token(usize::MAX);
 
 /// The play state's side of a connection (conn.rs's `PlayConn`).
 pub(super) trait Session: Send {
+    #[cfg(feature = "wire-fixture")]
+    fn fixture_ordinal(&self) -> Option<u64> {
+        None
+    }
     /// A packet arrived.
     fn packet(&mut self, id: i32, payload: Vec<u8>) -> Verdict;
     /// Retry an already-decoded packet deferred by ingress backpressure.
@@ -240,7 +252,7 @@ impl Outbox {
         self.queue()
             .bodies
             .iter()
-            .map(|b| b.body.to_vec())
+            .flat_map(|b| b.body.packets().into_iter().map(<[u8]>::to_vec))
             .collect()
     }
     pub(super) fn alive(&self) -> bool {
@@ -259,6 +271,35 @@ impl Outbox {
             return false;
         }
         q.bodies.push(packet);
+        let At::Slot(slot) = q.at else {
+            return true;
+        };
+        if std::mem::replace(&mut q.listed, true) {
+            return true;
+        }
+        drop(q);
+        if self.worker.post(|i| i.serve.push(slot)) {
+            self.worker.wake();
+        }
+        true
+    }
+    /// Publish every packet of a prepared bundle under one queue lock so no concurrent send can
+    /// interleave inside `[BundleDelimiter, entries..., BundleDelimiter]`.
+    pub(super) fn publish_many(&self, packets: Vec<(Vec<u8>, usize)>) -> bool {
+        let queued: Vec<Queued> = packets
+            .into_iter()
+            .map(|(body, cost)| Queued {
+                body: body.into(),
+                cost,
+                prepared: true,
+                pending: self.pending.clone(),
+            })
+            .collect();
+        let mut q = self.queue();
+        if matches!(q.at, At::Closed) || q.end.is_some() {
+            return false;
+        }
+        q.bodies.extend(queued);
         let At::Slot(slot) = q.at else {
             return true;
         };
@@ -403,91 +444,158 @@ pub(super) fn adopt(
     }
 }
 
-fn run(mut poll: Poll, worker: &Arc<Worker>) {
-    let mut events = Events::with_capacity(1024);
-    let mut conns: Vec<Option<Conn>> = Vec::new();
-    let mut free: Vec<usize> = Vec::new();
-    let mut touched: Vec<usize> = Vec::new();
-    let mut sweep_at = Instant::now() + SWEEP;
-    let mut release_seen = horizon_threads::release_seen();
-    loop {
-        let wait = sweep_at.saturating_duration_since(Instant::now());
-        if let Err(e) = poll.poll(&mut events, Some(wait))
+struct WorkerLoop {
+    events: Events,
+    conns: Vec<Option<Conn>>,
+    free: Vec<usize>,
+    touched: Vec<usize>,
+    /// Connections whose previous [`Conn::read`] hit its per-turn budget and must
+    /// be polled again without waiting for a new edge-triggered readiness event.
+    pending_reads: Vec<usize>,
+    read_scratch: Vec<usize>,
+    sweep_at: Instant,
+    release_seen: u64,
+}
+impl WorkerLoop {
+    fn new(now: Instant) -> Self {
+        Self {
+            events: Events::with_capacity(1024),
+            conns: Vec::new(),
+            free: Vec::new(),
+            touched: Vec::new(),
+            pending_reads: Vec::new(),
+            read_scratch: Vec::new(),
+            sweep_at: now + SWEEP,
+            release_seen: horizon_threads::release_seen(),
+        }
+    }
+
+    fn step(&mut self, poll: &mut Poll, worker: &Arc<Worker>) {
+        let wait = if self.pending_reads.is_empty() {
+            self.sweep_at.saturating_duration_since(Instant::now())
+        } else {
+            Duration::ZERO
+        };
+        if let Err(e) = poll.poll(&mut self.events, Some(wait))
             && e.kind() != ErrorKind::Interrupted
         {
             log::warn!("[lan] network poll: {e}");
             std::thread::sleep(SWEEP);
         }
         let now = Instant::now();
-        for event in &events {
+        self.read_scratch.clear();
+        std::mem::swap(&mut self.pending_reads, &mut self.read_scratch);
+        for &i in &self.read_scratch {
+            if let Some(Some(c)) = self.conns.get_mut(i) {
+                c.read_queued = false;
+            }
+        }
+        for event in &self.events {
             let i = event.token().0;
-            let Some(Some(c)) = conns.get_mut(i) else {
+            let Some(Some(c)) = self.conns.get_mut(i) else {
                 continue;
             };
-            if event.is_readable() || event.is_read_closed() || event.is_error() {
-                c.read(now);
+            if (event.is_readable() || event.is_read_closed() || event.is_error())
+                && !c.read_queued
+                && c.read(now)
+            {
+                c.read_queued = true;
+                self.pending_reads.push(i);
             }
             if event.is_writable() || event.is_write_closed() || event.is_error() {
                 c.serve(now);
             }
-            touched.push(i);
+            self.touched.push(i);
+        }
+        for i in self.read_scratch.drain(..) {
+            let Some(Some(c)) = self.conns.get_mut(i) else {
+                continue;
+            };
+            if !c.read_queued && c.read(now) {
+                c.read_queued = true;
+                self.pending_reads.push(i);
+            }
+            self.touched.push(i);
         }
         let inbox =
             std::mem::take(&mut *worker.inbox.lock().unwrap_or_else(PoisonError::into_inner));
         for adopted in inbox.adopt {
-            let i = free.pop().unwrap_or(conns.len());
-            if i == conns.len() {
-                conns.push(None);
+            let i = self.free.pop().unwrap_or(self.conns.len());
+            if i == self.conns.len() {
+                self.conns.push(None);
             }
             match Conn::register(adopted, poll.registry(), worker, i, now) {
                 Ok(mut c) => {
                     c.outbox.attach(i);
-                    c.read(now);
+                    if c.read(now) {
+                        c.read_queued = true;
+                        self.pending_reads.push(i);
+                    }
                     c.serve(now);
-                    conns[i] = Some(c);
-                    touched.push(i);
+                    self.conns[i] = Some(c);
+                    self.touched.push(i);
                 }
-                Err(()) => free.push(i),
+                Err(()) => self.free.push(i),
             }
         }
         for i in inbox.read {
-            if let Some(Some(c)) = conns.get_mut(i) {
-                c.memory_ready(now);
-                touched.push(i);
+            if let Some(Some(c)) = self.conns.get_mut(i) {
+                if c.read_queued {
+                    c.serve(now);
+                } else if c.memory_ready(now) {
+                    c.read_queued = true;
+                    self.pending_reads.push(i);
+                }
+                self.touched.push(i);
             }
         }
         for i in inbox.serve {
-            if let Some(Some(c)) = conns.get_mut(i) {
+            if let Some(Some(c)) = self.conns.get_mut(i) {
                 c.serve(now);
-                touched.push(i);
+                self.touched.push(i);
             }
         }
-        if now >= sweep_at {
-            sweep_at = now + SWEEP;
+        if now >= self.sweep_at {
+            self.sweep_at = now + SWEEP;
             // Give back what was freed into this thread's heap (the packets it
             // read, the buffers of connections gone) when the server asks.
-            if horizon_threads::release_asked(&mut release_seen) {
-                if conns.iter().all(Option::is_none) {
-                    conns = Vec::new();
-                    free = Vec::new();
+            if horizon_threads::release_asked(&mut self.release_seen) {
+                if self.conns.iter().all(Option::is_none) {
+                    self.conns = Vec::new();
+                    self.free = Vec::new();
+                    self.pending_reads = Vec::new();
+                    self.read_scratch = Vec::new();
                 }
                 horizon_threads::release_free_memory();
             }
-            touched.clear();
-            for (i, slot) in conns.iter_mut().enumerate() {
+            self.touched.clear();
+            for (i, slot) in self.conns.iter_mut().enumerate() {
                 if let Some(c) = slot {
-                    c.sweep(now);
-                    touched.push(i);
+                    if c.sweep(now) && !c.read_queued {
+                        c.read_queued = true;
+                        self.pending_reads.push(i);
+                    }
+                    self.touched.push(i);
                 }
             }
         }
-        for i in touched.drain(..) {
-            if conns[i].as_ref().is_some_and(|c| c.done(now)) {
-                let c = conns[i].take().expect("checked");
+        for i in self.touched.drain(..) {
+            if self.conns[i].as_ref().is_some_and(|c| c.done(now)) {
+                let c = self.conns[i].take().expect("checked");
+                if c.read_queued {
+                    self.pending_reads.retain(|&s| s != i);
+                }
                 c.close(poll.registry(), worker);
-                free.push(i);
+                self.free.push(i);
             }
         }
+    }
+}
+
+fn run(mut poll: Poll, worker: &Arc<Worker>) {
+    let mut state = WorkerLoop::new(Instant::now());
+    loop {
+        state.step(&mut poll, worker);
     }
 }
 
@@ -527,6 +635,8 @@ fn read_error(e: std::io::Error) -> String {
 
 /// A connection on its thread.
 struct Conn {
+    #[cfg(feature = "wire-fixture")]
+    recorder: Option<fixture::Recorder>,
     io: Io,
     reader: ConnReader,
     writer: ConnWriter,
@@ -543,6 +653,8 @@ struct Conn {
     left: bool,
     /// Session holds an already-decoded packet deferred by ingress backpressure.
     deferred: bool,
+    /// Queued in the worker's `pending_reads` list after hitting the per-turn read budget.
+    read_queued: bool,
     /// A disconnect is in `out`: nothing more is taken from the outbox.
     draining: bool,
     close_at: Option<Instant>,
@@ -551,9 +663,10 @@ struct Conn {
 }
 impl Conn {
     /// Pipe readiness covers incoming data and capacity returned by peer reads.
-    fn memory_ready(&mut self, now: Instant) {
-        self.read(now);
+    fn memory_ready(&mut self, now: Instant) -> bool {
+        let more = self.read(now);
         self.serve(now);
+        more && self.close_at.is_none()
     }
 
     fn register(
@@ -595,6 +708,8 @@ impl Conn {
             }
         };
         Ok(Self {
+            #[cfg(feature = "wire-fixture")]
+            recorder: fixture::Recorder::start(&io, &a.writer, a.session.as_ref()),
             io,
             reader: a.reader,
             writer: a.writer,
@@ -607,6 +722,7 @@ impl Conn {
             stalled: None,
             left: false,
             deferred: false,
+            read_queued: false,
             draining: false,
             close_at: None,
             serve_buf: Vec::new(),
@@ -627,56 +743,104 @@ impl Conn {
         self.close_at.is_some_and(|at| now >= at)
     }
 
-    /// Read and hand over every packet that arrived.
-    fn read(&mut self, now: Instant) {
+    /// Read and hand over up to [`MAX_PACKETS_PER_TURN`] packets that arrived.
+    /// Returns `true` when the per-turn budget was reached and unread data may
+    /// remain, so the worker schedules another read pass without waiting for a
+    /// new edge-triggered readiness event.
+    fn read(&mut self, now: Instant) -> bool {
+        let mut packets = 0usize;
+        let mut reads = 0usize;
         loop {
             if self.deferred {
                 if !self.left {
                     match self.session.flush_deferred() {
-                        Verdict::Go => self.deferred = false,
+                        Verdict::Go => {
+                            self.deferred = false;
+                            packets += 1;
+                        }
                         Verdict::Defer => {
                             self.last_read = now;
-                            return;
+                            return false;
                         }
-                        Verdict::Close(reason) => return self.end(now, reason),
+                        Verdict::Close(reason) => {
+                            self.end(now, reason);
+                            return false;
+                        }
                         Verdict::Kick(reason, body) => {
                             self.deferred = false;
                             self.kick(now, reason, &body);
+                            packets += 1;
                         }
                     }
                 } else {
                     self.deferred = false;
                 }
+                if packets >= MAX_PACKETS_PER_TURN {
+                    return self.close_at.is_none();
+                }
                 continue;
+            }
+            if packets >= MAX_PACKETS_PER_TURN {
+                return self.close_at.is_none();
             }
             match self.reader.buffered() {
                 Ok(Some((id, payload))) => {
+                    self.last_read = now;
+                    packets += 1;
                     if !self.left {
+                        #[cfg(feature = "wire-fixture")]
+                        if id == horizon_protocol::ids::play::serverbound::CLIENT_TICK_END
+                            && let Some(log) = &mut self.recorder
+                        {
+                            log.tick += 1;
+                        }
                         match self.session.packet(id, payload) {
                             Verdict::Go => {}
                             Verdict::Defer => {
                                 self.deferred = true;
                                 self.last_read = now;
-                                return;
+                                return false;
                             }
-                            Verdict::Close(reason) => return self.end(now, reason),
+                            Verdict::Close(reason) => {
+                                self.end(now, reason);
+                                return false;
+                            }
                             Verdict::Kick(reason, body) => self.kick(now, reason, &body),
                         }
                     }
                     continue;
                 }
                 Ok(None) => {}
-                Err(e) => return self.end(now, e.to_string()),
+                Err(e) => {
+                    self.end(now, e.to_string());
+                    return false;
+                }
             }
             if self.close_at.is_some() {
-                return;
+                return false;
+            }
+            if reads >= MAX_READS_PER_TURN {
+                return true;
             }
             match self.reader.read_from(&mut self.io) {
-                Ok(0) => return self.end(now, "Disconnected"),
-                Ok(_) => self.last_read = now,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Ok(0) => {
+                    #[cfg(feature = "wire-fixture")]
+                    if let Some(log) = &mut self.recorder {
+                        log.eof = self.reader.at_frame_boundary();
+                    }
+                    self.end(now, "Disconnected");
+                    return false;
+                }
+                Ok(_) => {
+                    self.last_read = now;
+                    reads += 1;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return false,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return self.end(now, read_error(e)),
+                Err(e) => {
+                    self.end(now, read_error(e));
+                    return false;
+                }
             }
         }
     }
@@ -688,24 +852,66 @@ impl Conn {
     }
 
     fn frame_drain(&mut self, now: Instant, bodies: &mut Vec<Queued>) -> bool {
+        #[cfg(feature = "wire-fixture")]
+        let start = self.out.len();
+        let mut tally = (0, 0);
         // Drain by value so each body is freed once it is framed (#18313), while keeping buffer capacity.
         for body in bodies.drain(..) {
-            let result = if body.prepared {
-                self.writer.frame_into(&body.body, &mut self.out);
-                Ok(())
+            // A run's packets are framed one by one, each as a body of its own was: the
+            // same frames in the same order, shared as a shared body was.
+            let (result, _framed) = if body.prepared {
+                // A mod's rewriter sees published payloads too (`ConnWriter::rewritten_contents`).
+                let result = self.writer.rewritten_contents(&body.body).map(|contents| {
+                    for contents in contents {
+                        self.writer.frame_into(&contents, &mut self.out);
+                    }
+                });
+                (result, 1)
+            } else if let super::Body::Run(run) = &body.body {
+                let mut result = Ok(());
+                let mut framed = 0;
+                for packet in run.packets() {
+                    result = super::conn::frame_body_tallied(
+                        &mut self.writer,
+                        packet,
+                        &mut self.out,
+                        &mut tally,
+                        true,
+                    );
+                    if result.is_err() {
+                        break;
+                    }
+                    framed += 1;
+                }
+                (result, framed)
             } else {
-                super::conn::frame_body(&mut self.writer, &body.body, &mut self.out)
+                (
+                    super::conn::frame_body_tallied(
+                        &mut self.writer,
+                        &body.body,
+                        &mut self.out,
+                        &mut tally,
+                        matches!(body.body, super::Body::Shared(_)),
+                    ),
+                    1,
+                )
             };
             if let Err(e) = result {
+                self.writer.count_frames(tally.0, tally.1);
                 self.end(now, e.to_string());
                 return false;
             }
             #[cfg(any(test, feature = "test-payload-probe"))]
             {
-                self.outbox.probe[6].fetch_add(1, Ordering::Relaxed);
-                self.outbox.probe[7].fetch_add(1, Ordering::Relaxed);
+                self.outbox.probe[6].fetch_add(_framed, Ordering::Relaxed);
+                self.outbox.probe[7].fetch_add(_framed, Ordering::Relaxed);
                 self.outbox.probe[5].store(self.out.len() - self.written, Ordering::Relaxed);
             }
+        }
+        self.writer.count_frames(tally.0, tally.1);
+        #[cfg(feature = "wire-fixture")]
+        if let Some(log) = &mut self.recorder {
+            log.frames(&self.out[start..]);
         }
         true
     }
@@ -833,25 +1039,29 @@ impl Conn {
     }
 
     /// The connection's clocks: a keep-alive due, a client that sent nothing
-    /// or took nothing for too long.
-    fn sweep(&mut self, now: Instant) {
+    /// or took nothing for too long. Returns `true` if un-deferring hit the
+    /// per-turn read budget and needs another read pass.
+    fn sweep(&mut self, now: Instant) -> bool {
         if self.close_at.is_some() {
-            return;
+            return false;
         }
+        let mut more_to_read = false;
         if !self.left && self.deferred {
-            self.read(now);
+            more_to_read = self.read(now);
             if self.close_at.is_some() {
-                return;
+                return false;
             }
         }
         if self
             .stalled
             .is_some_and(|t| now.duration_since(t) > self.timeout)
         {
-            return self.end(now, "Disconnected");
+            self.end(now, "Disconnected");
+            return false;
         }
         if !self.left && now.duration_since(self.last_read) > self.timeout {
-            return self.end(now, horizon_protocol::Error::timed_out().to_string());
+            self.end(now, horizon_protocol::Error::timed_out().to_string());
+            return false;
         }
         if !self.draining
             && let Some(body) = self.session.tick(now)
@@ -868,6 +1078,7 @@ impl Conn {
         {
             self.serve(now);
         }
+        more_to_read && self.close_at.is_none()
     }
 
     fn close(mut self, registry: &Registry, worker: &Worker) {
@@ -881,6 +1092,11 @@ impl Conn {
                 pipe.shutdown();
             }
         }
+        #[cfg(feature = "wire-fixture")]
+        if let Some(log) = self.recorder.take() {
+            let ended = self.draining || log.eof;
+            log.stop(ended && self.written == self.out.len() && self.outbox.queued() == 0);
+        }
         self.outbox.closed();
         self.left("Disconnected".to_owned());
         self.session.closed();
@@ -889,281 +1105,7 @@ impl Conn {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_protocol::connection::Connection;
-    use std::sync::mpsc::{Receiver, Sender, channel};
-
-    #[derive(Debug, PartialEq)]
-    enum Seen {
-        Packet(i32, Vec<u8>),
-        Left(String),
-        Closed,
-    }
-    struct Probe {
-        seen: Sender<Seen>,
-        /// The packet id answered with a kick.
-        kick_on: Option<i32>,
-        /// Sent at the first sweep.
-        unprompted: Option<Vec<u8>>,
-    }
-    impl Session for Probe {
-        fn packet(&mut self, id: i32, payload: Vec<u8>) -> Verdict {
-            let _ = self.seen.send(Seen::Packet(id, payload));
-            if self.kick_on == Some(id) {
-                Verdict::Kick("kicked".into(), body(0x7f, 3))
-            } else {
-                Verdict::Go
-            }
-        }
-        fn tick(&mut self, _: Instant) -> Option<Vec<u8>> {
-            self.unprompted.take()
-        }
-        fn left(&mut self, reason: String) {
-            let _ = self.seen.send(Seen::Left(reason));
-        }
-        fn closed(&mut self) {
-            let _ = self.seen.send(Seen::Closed);
-        }
-    }
-
-    /// A packet body: a one-byte id, then `len` bytes.
-    fn body(id: u8, len: usize) -> Vec<u8> {
-        std::iter::once(id)
-            .chain((0..len).map(|j| (j * 31 + usize::from(id)) as u8))
-            .collect()
-    }
-    fn packet(body: &[u8]) -> (i32, Vec<u8>) {
-        (i32::from(body[0]), body[1..].to_vec())
-    }
-
-    struct Served {
-        outbox: Arc<Outbox>,
-        pending: Arc<AtomicUsize>,
-        seen: Receiver<Seen>,
-    }
-    impl Served {
-        fn send(&self, bodies: Vec<Vec<u8>>, end: Option<End>) {
-            let bodies: Vec<Body> = bodies.into_iter().map(Body::from).collect();
-            let len: usize = bodies.iter().map(|b| charge(b.retained())).sum();
-            self.pending.fetch_add(len, Ordering::Relaxed);
-            self.outbox.send(bodies, end);
-        }
-        fn next(&self) -> Seen {
-            self.seen.recv_timeout(Duration::from_secs(10)).unwrap()
-        }
-    }
-    fn serve(
-        server: Connection,
-        probe: impl FnOnce(Sender<Seen>) -> Probe,
-        timeout: Duration,
-    ) -> Served {
-        serve_with(server, probe, timeout, true)
-    }
-    fn serve_with(
-        server: Connection,
-        probe: impl FnOnce(Sender<Seen>) -> Probe,
-        timeout: Duration,
-        capped: bool,
-    ) -> Served {
-        let pending = Arc::new(AtomicUsize::new(0));
-        let outbox = Outbox::new(pending.clone(), capped).unwrap();
-        let (tx, seen) = channel();
-        let (socket, reader, writer) = server.detach();
-        adopt(
-            socket,
-            (reader, writer),
-            outbox.clone(),
-            Box::new(probe(tx)),
-            timeout,
-        );
-        Served {
-            outbox,
-            pending,
-            seen,
-        }
-    }
-    fn quiet(seen: Sender<Seen>) -> Probe {
-        Probe {
-            seen,
-            kick_on: None,
-            unprompted: None,
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn a_socket_carries_packets_both_ways_in_order_then_disconnects() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut client = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
-        let mut server = Connection::from_stream(listener.accept().unwrap().0).unwrap();
-        for c in [&mut client, &mut server] {
-            c.set_compression(64);
-            c.enable_encryption(&[5; 16]);
-        }
-        // The second arrives with the first, before the pool has the connection.
-        client.send(&body(1, 10)).unwrap();
-        client.send(&body(2, 10)).unwrap();
-        assert_eq!(server.recv().unwrap(), packet(&body(1, 10)));
-        let served = serve(server, quiet, Duration::from_secs(30));
-        assert_eq!(served.next(), Seen::Packet(2, body(2, 10)[1..].to_vec()));
-        // Small, compressed and shared (past 8 KiB) frames.
-        let bodies: Vec<Vec<u8>> = (0..60)
-            .map(|i| body(i as u8 + 3, [0, 63, 64, 300, 9000, 70_000][i % 6]))
-            .collect();
-        served.send(bodies.clone(), None);
-        for b in &bodies {
-            assert_eq!(client.recv().unwrap(), packet(b));
-        }
-        for i in 0..20u8 {
-            client.send(&body(i + 3, 50)).unwrap();
-        }
-        for i in 0..20u8 {
-            assert_eq!(
-                served.next(),
-                Seen::Packet(i32::from(i + 3), body(i + 3, 50)[1..].to_vec())
-            );
-        }
-        assert_eq!(served.pending.load(Ordering::Relaxed), 0);
-        served.send(vec![body(0x1d, 5)], Some(End::Disconnect));
-        assert_eq!(client.recv().unwrap(), packet(&body(0x1d, 5)));
-        assert!(client.recv().unwrap_err().is_end_of_stream());
-        assert_eq!(served.next(), Seen::Left("Disconnected".into()));
-        assert_eq!(served.next(), Seen::Closed);
-    }
-
-    #[test]
-    fn a_kick_goes_after_what_was_queued_and_ends_the_packets() {
-        let (a, b) = Pipe::pair();
-        let mut client = Connection::local(a);
-        let probe = |seen| Probe {
-            seen,
-            kick_on: Some(9),
-            unprompted: Some(body(0x21, 2)),
-        };
-        let served = serve(Connection::local(b), probe, Duration::from_secs(30));
-        // The queued packet and the one the session sends of its own accord
-        // are framed by different paths (`Outbox::take` and `Session::tick`
-        // in `sweep`), so which of the two goes out first is the sweep's
-        // timing, not an order the pool promises: take both, then tell them
-        // apart. The kick still has to come after the queued one.
-        served.send(vec![body(3, 10)], None);
-        // The first worker sweep may send the session's unsolicited packet
-        // before the test queues its packet. Both must arrive before the kick,
-        // but these independent producers have no ordering between them.
-        let mut received = [client.recv().unwrap(), client.recv().unwrap()];
-        received.sort();
-        assert_eq!(received, [packet(&body(3, 10)), packet(&body(0x21, 2))]);
-        client.send(&body(9, 1)).unwrap();
-        client.send(&body(10, 1)).unwrap();
-        assert_eq!(client.recv().unwrap(), packet(&body(0x7f, 3)));
-        assert!(client.recv().is_err());
-        assert_eq!(served.next(), Seen::Packet(9, body(9, 1)[1..].to_vec()));
-        assert_eq!(served.next(), Seen::Left("kicked".into()));
-        assert_eq!(served.next(), Seen::Closed);
-        // Nothing after the kick, and nothing queued once closed.
-        assert!(served.seen.try_recv().is_err());
-        assert!(served.outbox.push(vec![body(4, 1).into()], None).is_none());
-    }
-
-    #[test]
-    fn a_silent_client_times_out() {
-        let (a, b) = Pipe::pair();
-        let mut client = Connection::local(a);
-        let served = serve(Connection::local(b), quiet, Duration::from_millis(300));
-        assert_eq!(served.next(), Seen::Left("Timed out".into()));
-        assert_eq!(served.next(), Seen::Closed);
-        assert!(client.recv().is_err());
-    }
-
-    /// A client that reads nothing holds its disconnect unwritten; a close
-    /// then ends the connection at once.
-    #[test]
-    #[ignore = "daily"]
-    fn a_close_ends_a_disconnect_the_client_does_not_take() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let client = Connection::connect("127.0.0.1", port, Duration::from_secs(5)).unwrap();
-        let mut socket = listener.accept().unwrap().0;
-        socket.set_nonblocking(true).unwrap();
-        // Windows may buffer an entire large first write. Establish actual backpressure with
-        // small framed writes before adoption, rather than assuming the batch below fills it.
-        let fill = horizon_protocol::frame::encode(&body(0, 65535), None).unwrap();
-        let mut filled = 0;
-        let mut offset = 0;
-        let fill_until = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(Instant::now() < fill_until, "socket prefill timed out");
-            match socket.write(&fill[offset..]) {
-                Ok(n) => {
-                    assert!(n > 0, "socket closed during prefill");
-                    filled += n;
-                    assert!(filled < MAX_PENDING, "socket did not apply backpressure");
-                    offset = (offset + n) % fill.len();
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => panic!("socket prefill: {e}"),
-            }
-        }
-        socket.set_nonblocking(false).unwrap();
-        let server = Connection::from_stream(socket).unwrap();
-        let served = serve(server, quiet, Duration::from_secs(30));
-        // Fill the socket until the outbox waits. A fixed amount may all go
-        // through: Windows takes a write of any size whole while its buffer
-        // has room.
-        let full = || {
-            std::thread::sleep(Duration::from_millis(50));
-            served.pending.load(Ordering::Relaxed) > 0
-        };
-        for i in 0..=u8::MAX {
-            if full() && full() && full() {
-                break;
-            }
-            assert!(i < u8::MAX, "the socket took everything");
-            served.send(vec![body(i, 1 << 20)], None);
-        }
-        served.send(Vec::new(), Some(End::Disconnect));
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(served.seen.try_recv().is_err(), "still writing");
-        served.send(Vec::new(), Some(End::Close));
-        assert_eq!(served.next(), Seen::Left("Disconnected".into()));
-        assert_eq!(served.next(), Seen::Closed);
-        drop(client);
-    }
-
-    #[test]
-    fn a_close_or_too_much_queued_drops_what_waits() {
-        for overflow in [false, true] {
-            let (a, b) = Pipe::pair();
-            let mut client = Connection::local(a);
-            let served = serve(Connection::local(b), quiet, Duration::from_secs(30));
-            if overflow {
-                served.pending.store(MAX_PENDING, Ordering::Relaxed);
-                served.send(vec![body(3, 10)], None);
-            } else {
-                served.send(Vec::new(), Some(End::Close));
-            }
-            assert!(client.recv().is_err());
-            assert_eq!(served.next(), Seen::Left("Disconnected".into()));
-            assert_eq!(served.next(), Seen::Closed);
-        }
-    }
-
-    /// A client in this process takes a join's whole first view at once: queued past the
-    /// limit, it is served and stays connected.
-    #[test]
-    fn an_uncapped_connection_outlasts_too_much_queued() {
-        let (a, b) = Pipe::pair();
-        let mut client = Connection::local(a);
-        let served = serve_with(Connection::local(b), quiet, Duration::from_secs(30), false);
-        served.pending.store(MAX_PENDING, Ordering::Relaxed);
-        served.send(vec![body(3, 10)], None);
-        assert_eq!(client.recv().unwrap().0, 3);
-        assert!(served.seen.try_recv().is_err());
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod memory_progress_tests;

@@ -13,12 +13,15 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-/// The argument kinds a native usage may name, each with a [`parser`]; `resource:<registry>`
-/// and `mod_id` come on top.
-pub const KINDS: [&str; 19] = [
+/// The argument kinds a native usage may name, each with a [`parser`]; `resource:<registry>`,
+/// `resource_or_tag:<registry>`, bounded `integer(min,max)` / `long(min,max)` and `mod_id` come
+/// on top.
+pub const KINDS: [&str; 23] = [
     "word",
+    "string",
     "text",
     "integer",
+    "long",
     "number",
     "boolean",
     "player",
@@ -30,6 +33,8 @@ pub const KINDS: [&str; 19] = [
     "block_pos",
     "vec3",
     "vec3_uncentered",
+    "vec2",
+    "vec2_uncentered",
     "column_pos",
     "rotation",
     "dimension",
@@ -37,9 +42,14 @@ pub const KINDS: [&str; 19] = [
     "id",
 ];
 
-/// The tree property marking `vec3_uncentered`: vanilla's `vec3(false)` has the same parser id
-/// and properties as `vec3()`, so the report format cannot tell them apart.
-pub(super) const UNCENTERED: &str = "uncentered";
+/// The tree property marking `vec3_uncentered` and `vec2_uncentered`: vanilla's `vec3(false)` and
+/// `vec2(false)` have the same parser id and properties as `vec3()` and `vec2()`, so the report
+/// format cannot tell them apart.
+pub const UNCENTERED: &str = "uncentered";
+
+/// The tree key marking a custom argument of `CommandArgumentKind::Token`: the wire parser is a
+/// Brigadier word, so the server's own dispatcher type is told apart by this key.
+pub const TOKEN: &str = "token";
 
 /// The custom argument types the mods registered, by namespaced id, for the command tree being
 /// built and its server dispatcher.
@@ -70,9 +80,22 @@ const MAX_REGISTRY_NAME: usize = 256;
 /// wire, so vanilla clients complete it, and `ResourceArgument` on the server, which refuses an id
 /// the registry lacks before the mod runs. A name that is not a resource location, or a registry
 /// past the budget, refuses the usage with the reason.
-pub(super) fn resource_parser(name: &str) -> Result<(&'static str, Value), String> {
+pub fn resource_parser(name: &str) -> Result<(&'static str, Value), String> {
     let registry = registry(name)?;
     Ok(("minecraft:resource_key", json!({ "registry": registry })))
+}
+
+/// The brigadier parser and properties of `resource_or_tag:<registry>`:
+/// `ResourceOrTagKeyArgument` (`minecraft:resource_or_tag_key`) on the wire and in the
+/// dispatcher, so both `#tags` and entry ids of that registry complete and parse with vanilla's
+/// rules. A name that is not a resource location, or a registry past the budget, refuses the
+/// usage with the reason.
+pub fn resource_or_tag_parser(name: &str) -> Result<(&'static str, Value), String> {
+    let registry = registry(name)?;
+    Ok((
+        "minecraft:resource_or_tag_key",
+        json!({ "registry": registry }),
+    ))
 }
 
 /// A registry name a usage named, kept for the game's life (`ArgType::Res` holds
@@ -124,7 +147,7 @@ pub fn custom_value(kind: &str, value: String) -> mod_api::CommandArgumentValue 
 /// Brigadier's literals take any case (`/cu callItemClear`), matched as written. The first word
 /// may also start with one `/`, so a mod can register WorldEdit-style `//set` (typed with the chat
 /// slash): the node keeps the slash, and the client completes `//set ` against it.
-pub(super) fn command_word(word: &str, first: bool) -> bool {
+pub fn command_word(word: &str, first: bool) -> bool {
     let word = match first {
         true => word.strip_prefix('/').unwrap_or(word),
         false => word,
@@ -135,11 +158,113 @@ pub(super) fn command_word(word: &str, first: bool) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
 }
 
+/// Serialize optional `i32` bounds into Brigadier report properties, omitting bounds at the
+/// type's extremes (`i32::MIN` / `i32::MAX`) as `IntegerArgumentInfo.serializeToNetwork` does.
+pub fn int_bounds_json(min: Option<i32>, max: Option<i32>) -> Result<Value, String> {
+    let lo = min.unwrap_or(i32::MIN);
+    let hi = max.unwrap_or(i32::MAX);
+    if lo > hi {
+        return Err(format!("minimum {lo} exceeds maximum {hi}"));
+    }
+    let mut map = serde_json::Map::new();
+    if lo != i32::MIN {
+        map.insert("min".into(), lo.into());
+    }
+    if hi != i32::MAX {
+        map.insert("max".into(), hi.into());
+    }
+    Ok(if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
+    })
+}
+
+/// Serialize optional `i64` bounds into Brigadier report properties, omitting bounds at the
+/// type's extremes (`i64::MIN` / `i64::MAX`) as `LongArgumentInfo.serializeToNetwork` does.
+pub fn long_bounds_json(min: Option<i64>, max: Option<i64>) -> Result<Value, String> {
+    let lo = min.unwrap_or(i64::MIN);
+    let hi = max.unwrap_or(i64::MAX);
+    if lo > hi {
+        return Err(format!("minimum {lo} exceeds maximum {hi}"));
+    }
+    let mut map = serde_json::Map::new();
+    if lo != i64::MIN {
+        map.insert("min".into(), lo.into());
+    }
+    if hi != i64::MAX {
+        map.insert("max".into(), hi.into());
+    }
+    Ok(if map.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(map)
+    })
+}
+
+/// Parse a bounded numeric kind (`integer(min,max)` or `long(min,max)`), where either bound may
+/// be left empty (e.g. `integer(0,)`). Returns `None` when `kind` is not a bounded numeric form.
+pub fn bounded_parser(kind: &str) -> Option<Result<(&'static str, Value), String>> {
+    let (parser, is_long, rest) = if let Some(rest) = kind.strip_prefix("integer(") {
+        ("brigadier:integer", false, rest)
+    } else {
+        let rest = kind.strip_prefix("long(")?;
+        ("brigadier:long", true, rest)
+    };
+    let Some(inner) = rest.strip_suffix(')') else {
+        return Some(Err(format!("malformed bounds in `{kind}`")));
+    };
+    let Some((lo_str, hi_str)) = inner.split_once(',') else {
+        return Some(Err(format!(
+            "bounds in `{kind}` must be `(min,max)` with a comma"
+        )));
+    };
+    let properties = if is_long {
+        let min = if lo_str.is_empty() {
+            None
+        } else {
+            match lo_str.parse::<i64>() {
+                Ok(v) => Some(v),
+                Err(_) => return Some(Err(format!("invalid long lower bound in `{kind}`"))),
+            }
+        };
+        let max = if hi_str.is_empty() {
+            None
+        } else {
+            match hi_str.parse::<i64>() {
+                Ok(v) => Some(v),
+                Err(_) => return Some(Err(format!("invalid long upper bound in `{kind}`"))),
+            }
+        };
+        long_bounds_json(min, max).map_err(|e| format!("invalid bounds in `{kind}`: {e}"))
+    } else {
+        let min = if lo_str.is_empty() {
+            None
+        } else {
+            match lo_str.parse::<i32>() {
+                Ok(v) => Some(v),
+                Err(_) => return Some(Err(format!("invalid integer lower bound in `{kind}`"))),
+            }
+        };
+        let max = if hi_str.is_empty() {
+            None
+        } else {
+            match hi_str.parse::<i32>() {
+                Ok(v) => Some(v),
+                Err(_) => return Some(Err(format!("invalid integer upper bound in `{kind}`"))),
+            }
+        };
+        int_bounds_json(min, max).map_err(|e| format!("invalid bounds in `{kind}`: {e}"))
+    };
+    Some(properties.map(|props| (parser, props)))
+}
+
 /// The brigadier parser of a built-in argument kind, its properties and its dispatcher type.
 /// `EntityArgument.entity` / `entities` / `player` / `players` share the vanilla parser.
 pub fn parser(kind: &str) -> Option<(&'static str, Value, ArgType)> {
     Some(match kind {
         "word" => ("brigadier:string", json!({"type": "word"}), ArgType::Word),
+        "string" => ("brigadier:string", json!({"type": "phrase"}), ArgType::Str),
         "text" => (
             "brigadier:string",
             json!({"type": "greedy"}),
@@ -151,6 +276,14 @@ pub fn parser(kind: &str) -> Option<(&'static str, Value, ArgType)> {
             ArgType::Integer {
                 min: i32::MIN,
                 max: i32::MAX,
+            },
+        ),
+        "long" => (
+            "brigadier:long",
+            Value::Null,
+            ArgType::Long {
+                min: i64::MIN,
+                max: i64::MAX,
             },
         ),
         "number" => (
@@ -190,6 +323,17 @@ pub fn parser(kind: &str) -> Option<(&'static str, Value, ArgType)> {
             Value::Null,
             ArgType::Vec3 { center: false },
         ),
+        // `Vec2Argument.vec2()` centres whole x and z on their block, `vec2(false)` does not.
+        "vec2" => (
+            "minecraft:vec2",
+            Value::Null,
+            ArgType::Vec2 { center: true },
+        ),
+        "vec2_uncentered" => (
+            "minecraft:vec2",
+            Value::Null,
+            ArgType::Vec2 { center: false },
+        ),
         "column_pos" => ("minecraft:column_pos", Value::Null, ArgType::ColumnPos),
         "rotation" => ("minecraft:rotation", Value::Null, ArgType::Rotation),
         "dimension" => ("minecraft:dimension", Value::Null, ArgType::Dimension),
@@ -225,8 +369,9 @@ pub fn parsed_type(
     })
 }
 
-/// What a `vec3`, `vec3_uncentered`, `column_pos`, `rotation` or `block_pos` argument delivers:
-/// `position` is `coordinates` resolved against the source, `rotation` the source's yaw and pitch.
+/// What a `vec3`, `vec3_uncentered`, `vec2`, `vec2_uncentered`, `column_pos`, `rotation` or
+/// `block_pos` argument delivers: `position` is `coordinates` resolved against the source,
+/// `rotation` the source's yaw and pitch.
 pub fn positional_value(
     ty: Option<&ArgType>,
     coordinates: &Coordinates,
@@ -236,6 +381,7 @@ pub fn positional_value(
     use mod_api::CommandArgumentValue as Value;
     match ty {
         Some(ArgType::Vec3 { .. }) => Value::Vec3(position),
+        Some(ArgType::Vec2 { .. }) => Value::Vec2([position[0], position[2]]),
         Some(ArgType::ColumnPos) => {
             Value::ColumnPos([position[0].floor() as i32, position[2].floor() as i32])
         }
@@ -261,6 +407,21 @@ pub fn nbt_value(text: &str) -> Result<mod_api::CommandArgumentValue, CommandErr
     snbt::parse_compound_argument(&mut reader).map(mod_api::CommandArgumentValue::Nbt)
 }
 
+/// A `resource_or_tag:<registry>` argument's value: `#namespace:path` becomes
+/// `ResourceOrTag { tag: true, id }`, and `namespace:path` becomes
+/// `ResourceOrTag { tag: false, id }`.
+pub fn resource_or_tag_value(id: &str) -> Result<mod_api::CommandArgumentValue, CommandError> {
+    let (tag, id) = match id.strip_prefix('#') {
+        Some(id) => (true, id),
+        None => (false, id),
+    };
+    Ok(mod_api::CommandArgumentValue::ResourceOrTag {
+        tag,
+        id: mod_api::Identifier::parse_namespaced(id)
+            .ok_or_else(|| CommandError::tr("argument.id.invalid", &[]))?,
+    })
+}
+
 /// Why a mod's suggestion cannot replace part of the text `prefix` being typed: it names the
 /// argument type and the suggestion, and the reason. A replacement that starts past the typed
 /// text, or inside a character, has no range the chat could apply, so the suggestion is refused
@@ -283,7 +444,7 @@ fn suggestion_refusal(
 
 /// The dispatcher type of one validated tree node: a vanilla kind, or the mod's registered
 /// argument type with its parser and suggestions.
-pub(super) fn argument_type(
+pub fn argument_type(
     node: &Value,
     arguments: &CommandArguments,
     refusal_text: fn(mod_api::Text) -> Text,
@@ -291,6 +452,12 @@ pub(super) fn argument_type(
     if node["parser"] == "minecraft:resource_key" {
         let registry = node["properties"]["registry"].as_str().unwrap_or_default();
         return ArgType::Res(
+            self::registry(registry).expect("native command tree names validated registries"),
+        );
+    }
+    if node["parser"] == "minecraft:resource_or_tag_key" {
+        let registry = node["properties"]["registry"].as_str().unwrap_or_default();
+        return ArgType::ResOrTagKey(
             self::registry(registry).expect("native command tree names validated registries"),
         );
     }
@@ -302,8 +469,28 @@ pub(super) fn argument_type(
         let suggest = argument.clone();
         let kind_id = id.to_owned();
         // Use the validated tree property rather than calling mod code again.
-        let kind = if node["properties"]["type"] == "greedy" {
+        let kind = if node["parser"] == "brigadier:integer" {
+            let min = node["properties"]["min"]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(i32::MIN);
+            let max = node["properties"]["max"]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(i32::MAX);
+            CustomArgumentKind::Integer { min, max }
+        } else if node["parser"] == "brigadier:long" {
+            let min = node["properties"]["min"].as_i64().unwrap_or(i64::MIN);
+            let max = node["properties"]["max"].as_i64().unwrap_or(i64::MAX);
+            CustomArgumentKind::Long { min, max }
+        } else if node["parser"] == "minecraft:resource_location" {
+            CustomArgumentKind::Id
+        } else if node["properties"]["type"] == "greedy" {
             CustomArgumentKind::Greedy
+        } else if node["properties"]["type"] == "phrase" {
+            CustomArgumentKind::Quotable
+        } else if node[TOKEN] == true {
+            CustomArgumentKind::Token
         } else {
             CustomArgumentKind::Word
         };
@@ -395,8 +582,27 @@ pub(super) fn argument_type(
             },
         ));
     }
+    if node["parser"] == "brigadier:integer" {
+        let min = node["properties"]["min"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(i32::MIN);
+        let max = node["properties"]["max"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(i32::MAX);
+        return ArgType::Integer { min, max };
+    }
+    if node["parser"] == "brigadier:long" {
+        let min = node["properties"]["min"].as_i64().unwrap_or(i64::MIN);
+        let max = node["properties"]["max"].as_i64().unwrap_or(i64::MAX);
+        return ArgType::Long { min, max };
+    }
     if node["parser"] == "minecraft:vec3" && node[UNCENTERED] == true {
         return ArgType::Vec3 { center: false };
+    }
+    if node["parser"] == "minecraft:vec2" && node[UNCENTERED] == true {
+        return ArgType::Vec2 { center: false };
     }
     KINDS
         .into_iter()

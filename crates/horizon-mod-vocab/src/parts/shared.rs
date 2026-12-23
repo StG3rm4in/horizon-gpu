@@ -59,6 +59,15 @@ pub struct Parts {
     pub(crate) key_mappings: Vec<(&'static str, crate::KeyRegistration)>,
     /// Settings by owner, in registration order (`Registrar::register_setting`).
     pub(crate) settings: Vec<(&'static str, crate::SettingSpec)>,
+    /// Categories by owner and setting key (`Registrar::categorize_setting`), one entry per
+    /// setting: a later call replaces the earlier category.
+    pub(crate) setting_categories: Vec<(&'static str, String, String)>,
+    /// Visibility rules by owner and setting key (`Registrar::show_setting_when_choice`):
+    /// `(owner, key, when_key, when_value)`, one entry per setting, a later call replacing the
+    /// earlier rule.
+    pub(crate) setting_visibility: Vec<(&'static str, String, String, crate::SettingValue)>,
+    /// Touch buttons by owner, in registration order (`Registrar::register_touch_button`).
+    pub(crate) touch_buttons: Vec<(&'static str, crate::TouchButtonSpec)>,
     /// Block parts, and block entity parts as the block parts they also are.
     pub(crate) blocks: HashMap<Box<str>, Vec<Attached<dyn BlockPart>>>,
     /// Block entity parts by block, for the hooks asked by block (`block_entity`, `screen`).
@@ -68,6 +77,7 @@ pub struct Parts {
     pub(crate) block_entity_kinds: HashMap<Box<str>, Vec<Attached<dyn BlockEntityPart>>>,
     pub(crate) items: HashMap<Box<str>, Vec<Attached<dyn ItemPart>>>,
     pub(crate) menus: HashMap<Box<str>, Vec<Attached<dyn MenuPart>>>,
+    pub(crate) inventory_slots: Vec<InventorySlotPart>,
     pub(crate) fluids: HashMap<Box<str>, Vec<Attached<dyn FluidPart>>>,
     /// Entity parts by entity type id (`minecraft:zombie`, `mymod:robot`), for the goal
     /// registration at every `Mob` construction and the scoped hooks the entity
@@ -97,6 +107,14 @@ pub struct Parts {
     /// Entity capability providers by capability name, then by entity type, in registration
     /// order.
     pub(crate) entity_capabilities: Capabilities<EntityProviderOf>,
+    /// Entity capability providers covering all living entity types (`LIVING_ENTITY_FAMILY`),
+    /// by capability name, in registration order.
+    pub(crate) entity_living_capabilities:
+        HashMap<&'static str, Vec<CapabilityPart<EntityProviderOf>>>,
+    /// Entity capability providers covering all entity types (`ALL_ENTITY_FAMILY`),
+    /// by capability name, in registration order.
+    pub(crate) entity_all_capabilities:
+        HashMap<&'static str, Vec<CapabilityPart<EntityProviderOf>>>,
     /// The mods' own item places (`ItemPlace::Mod`), by provider name.
     pub(crate) place_providers: HashMap<&'static str, PlaceProviderPart>,
     /// The tooltip appenders, in registration order.
@@ -108,8 +126,7 @@ pub struct Parts {
     /// Separately declared mod recipe types.
     pub(crate) recipe_types: HashMap<Box<str>, usize>,
     /// Serializer IDs, their produced recipe types and retained owners.
-    pub(crate) recipe_serializers:
-        HashMap<Box<str>, (usize, String, Arc<dyn crate::CraftingRecipeHandler>)>,
+    pub(crate) recipe_serializers: HashMap<Box<str>, (usize, String, crate::RecipeOwner)>,
     /// Entity selector tokens the mods registered, by name, in registration order.
     pub(crate) entity_selectors: Vec<EntitySelectorInfo>,
     /// Frozen raw payload declarations and their sole receiving owners.
@@ -195,14 +212,15 @@ pub(crate) fn installed() -> Option<&'static Installed> {
     INSTALLED.get()
 }
 
-/// Whether any installed part subscribes to a scoped hook.
+/// Whether any installed part subscribes to a scoped hook, or a mixin patched its native function.
 pub fn has_part_hook(hook: HookId) -> bool {
-    installed().is_some_and(|installed| installed.hook_bits[hook as usize])
+    crate::runtime::patched(hook)
+        || installed().is_some_and(|installed| installed.hook_bits[hook as usize])
 }
 
 /// Preserve the no-mod fast path for level hooks.
 pub fn has_scoped_hook(hook: HookId) -> bool {
-    !crate::mods().is_empty() && has_part_hook(hook)
+    crate::runtime::patched(hook) || (!crate::mods().is_empty() && has_part_hook(hook))
 }
 
 // no wire: process-local registration and dispatch storage contains trait objects and owning-mod identities.
@@ -586,7 +604,9 @@ pub(crate) fn next_provider<P: Clone>(
 ) -> Option<(P, &'static str, bool)> {
     while let Some(part) = parts.get(*index as usize) {
         *index += 1;
-        if crate::mod_index_on(part.mod_index) {
+        if crate::mod_index_on(part.mod_index)
+            && !part.disabled.load(std::sync::atomic::Ordering::Acquire)
+        {
             return Some((part.provider.clone(), part.mod_id, part.before_game));
         }
     }

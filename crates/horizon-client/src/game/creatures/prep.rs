@@ -65,28 +65,40 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
     // game and the per-mob views (`player_selection`, `live_mobs`, `section_writer`) stay behind.
     let MobWorld {
         mob_maps,
+        section_writer: _,
+        professions,
+        loop_context,
         world,
         registry,
         facts,
         fluid_tables,
+        attributes,
         movement,
+        climbing,
         collision,
         suffocation,
         data,
         player,
+        player_identity,
+        player_selection: _,
         controlling_player_movement,
         nearest_player,
+        compact_tickets,
         others,
+        live_mobs: _,
         dragon,
+        armor_stands,
         leash_boats,
         others_grid,
         others_index,
+        passenger_objects,
         others_villagers,
         village: _,
         species_slots: _,
         others_solid,
         daylight,
         monsters_burn,
+        entity_tags,
         game_time,
         day_time,
         raining,
@@ -96,9 +108,14 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         hot_tags,
         landing,
         biomes,
+        behaviours,
+        block_registries,
+        enabled_features,
+        api_level,
         mob_griefing,
         universal_anger,
         mob_drops,
+        pvp,
         max_entity_cramming,
         difficulty,
         dimension_type,
@@ -108,47 +125,52 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         items,
         lid_openers,
         mod_effects: _,
+        mob_hooks: _,
+        goal_host: _,
+        asks_animal_tame: _,
+        asks_living_destroy_block: _,
+        asks_baby_spawn: _,
+        asks_is_ladder: _,
         who_lookup: _,
         foreign: _,
         border,
-        professions,
-        loop_context,
-        attributes,
-        player_selection: _,
-        player_identity,
-        passenger_objects,
-        live_mobs: _,
-        mob_hooks: _,
-        goal_host: _,
-        asks_animal_tame,
-        asks_living_destroy_block,
-        asks_baby_spawn,
-        section_writer: _,
     } = base.clone();
     move || MobWorld {
         mob_maps,
+        section_writer: None,
+        professions,
+        loop_context,
         world,
         registry,
         facts,
         fluid_tables,
+        attributes,
         movement,
+        climbing,
         collision,
         suffocation,
         data,
         player: player.clone(),
+        player_identity,
+        player_selection: None,
         controlling_player_movement,
         nearest_player,
+        compact_tickets,
         others,
+        live_mobs: None,
         dragon,
+        armor_stands,
         leash_boats,
         others_grid,
         others_index,
+        passenger_objects,
         others_villagers,
         village: None,
         species_slots: None,
         others_solid,
         daylight,
         monsters_burn,
+        entity_tags,
         game_time,
         day_time,
         raining,
@@ -158,9 +180,14 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         hot_tags: hot_tags.clone(),
         landing,
         biomes,
+        behaviours,
+        block_registries,
+        enabled_features,
+        api_level,
         mob_griefing,
         universal_anger,
         mob_drops,
+        pvp,
         max_entity_cramming,
         difficulty,
         dimension_type,
@@ -170,22 +197,17 @@ pub(crate) fn hookless<'w>(base: &MobWorld<'w>) -> impl Fn() -> MobWorld<'w> + S
         items,
         lid_openers,
         mod_effects: None,
+        mob_hooks: None,
+        goal_host: None,
+        asks_animal_tame: false,
+        asks_living_destroy_block: false,
+        asks_baby_spawn: false,
+        // The mobs tick in groups only on a tick in which no block asks its mod whether it is a
+        // ladder (`island_tick.rs`, `HostSerial::hooks`).
+        asks_is_ladder: false,
         who_lookup: None,
         foreign: None,
         border,
-        professions,
-        loop_context,
-        attributes,
-        player_selection: None,
-        player_identity,
-        passenger_objects,
-        live_mobs: None,
-        mob_hooks: None,
-        goal_host: None,
-        asks_animal_tame,
-        asks_living_destroy_block,
-        asks_baby_spawn,
-        section_writer: None,
     }
 }
 
@@ -198,7 +220,8 @@ mod tests {
     #[test]
     #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
     fn the_nearest_player_is_asked_again_after_a_move() {
-        let mut game = super::super::super::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = super::super::super::native_machines::tests::server_game(&mut resources);
         game.build_registries();
         game.set_allow_commands(true);
         for command in [
@@ -209,13 +232,12 @@ mod tests {
         }
         assert_eq!(game.mobs.len(), 2);
         let examples = game.mobs.clone();
-        game.mobs = (0..MIN_MOBS + 37)
-            .map(|i| {
-                let mut mob = examples[i % 2].clone();
-                mob.id = 10_000 + i as u32;
-                mob
-            })
-            .collect();
+        game.mobs.clear();
+        for i in 0..MIN_MOBS + 37 {
+            let mut mob = examples[i % 2].clone();
+            mob.id = 10_000 + i as u32;
+            game.mobs.push(mob);
+        }
         let player = |x, spectator| {
             let position = Vec3::new(x, 80.0, 8.5);
             LevelPlayer {

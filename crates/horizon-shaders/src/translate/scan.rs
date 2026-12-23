@@ -87,8 +87,20 @@ pub(super) struct Stage<'p> {
     pub(super) replaced: HashMap<usize, String>,
     /// Globals whose initializer runs in our `main` (`g = hz_init_g();`), in order.
     pub(super) inits: Vec<String>,
+    /// Globals that keep their literal initializer (`initializer`): no constants, so a `const`
+    /// that names one runs in our `main` too.
+    pub(super) literal_globals: Vec<String>,
+    /// A function was declared before its body (`float f();`): its body may read or write
+    /// globals declared after an initializer that calls it.
+    prototype: bool,
+    /// An initializer run in our `main` called the pack's functions after a prototype: the
+    /// globals of literals after it run in our `main` too, in file order (`initializer`).
+    in_order: bool,
     /// Authored global names; automatic core matrix inputs must not hide them.
     pub(super) globals: BTreeSet<String>,
+    /// Vertex-stage struct and interface block bodies: their field names are not
+    /// references to game attributes, even when a bare attribute has the same name.
+    member_ranges: Vec<std::ops::Range<usize>>,
     /// Their captured array size constants and declarator ends: `.length()` stays type-only.
     pub(super) runtime_array_lengths: HashMap<String, (String, usize)>,
     pub(super) errors: Vec<Error>,
@@ -278,6 +290,47 @@ pub(super) fn is_ident(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
 }
 
+/// Whether a global of type `ty`, not an array, takes its initializer through a constructor of
+/// the type, which converts it (`vec2 v = ivec2(1)`): scalars, vectors and matrices. An array or
+/// a struct must match.
+fn converts(ty: &str) -> bool {
+    matches!(ty, "float" | "int" | "uint" | "bool") || ty.contains("vec") || ty.starts_with("mat")
+}
+
+/// The scalar and vector types a literal initializer may construct (`literal_value`).
+const LITERAL_TYPES: [&str; 16] = [
+    "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2",
+    "uvec3", "uvec4", "bvec2", "bvec3", "bvec4",
+];
+
+/// Whether `value`, the significant tokens of a global's initializer, is numbers (a sign before
+/// one), `true` and `false` in constructors of scalars, vectors and arrays of one dimension
+/// (`vec2[2](vec2(-0.5, 1.0), vec2(2.0))`): an expression naga's frontend folds into literals
+/// and keeps as the global's own initializer.
+fn literal_value(value: &[&str]) -> bool {
+    let number = |t: &str| {
+        let mut chars = t.chars();
+        match chars.next() {
+            Some('.') => chars.next().is_some_and(|c| c.is_ascii_digit()),
+            first => first.is_some_and(|c| c.is_ascii_digit()),
+        }
+    };
+    let mut arrays = 0;
+    !value.is_empty()
+        && value.iter().enumerate().all(|(k, &t)| match t {
+            "(" | ")" | "," | "]" | "true" | "false" => true,
+            "[" => {
+                arrays += 1;
+                arrays == 1
+            }
+            "-" | "+" => {
+                (k == 0 || matches!(value[k - 1], "(" | ","))
+                    && value.get(k + 1).is_some_and(|&n| number(n))
+            }
+            _ => number(t) || LITERAL_TYPES.contains(&t),
+        })
+}
+
 fn outer_array_length(ty: &str) -> Option<&str> {
     let open = ty.find('[')?;
     let mut depth = 0;
@@ -320,10 +373,14 @@ fn reversed_array_dimensions(ty: &str) -> String {
 
 impl<'p> Stage<'p> {
     pub(super) fn scan(pp: &'p Preprocessed, kind: ShaderStage) -> Self {
+        Self::scan_code(pp, kind, &pp.code)
+    }
+
+    pub(super) fn scan_code(pp: &'p Preprocessed, kind: ShaderStage, code: &'p str) -> Self {
         let mut s = Stage {
             kind,
             pp,
-            tokens: lex(&pp.code),
+            tokens: lex(code),
             removed: Vec::new(),
             uniforms: Vec::new(),
             defaults: Vec::new(),
@@ -351,7 +408,11 @@ impl<'p> Stage<'p> {
             paged_maps: false,
             replaced: HashMap::new(),
             inits: Vec::new(),
+            literal_globals: Vec::new(),
+            prototype: false,
+            in_order: false,
             globals: BTreeSet::new(),
+            member_ranges: Vec::new(),
             runtime_array_lengths: HashMap::new(),
             errors: Vec::new(),
         };
@@ -597,6 +658,12 @@ impl<'p> Stage<'p> {
         let mut words: Vec<usize> = (from..to)
             .filter(|&i| significant(self.tokens[i]))
             .collect();
+        if body && self.kind == ShaderStage::Vertex {
+            let buffer = words.iter().any(|&i| self.tokens[i] == "buffer");
+            if buffer || words.iter().any(|&i| self.tokens[i] == "struct") {
+                self.vertex_members(to, buffer);
+            }
+        }
         // A struct defined in an interface declaration (GLSL 4.60, 4.1.8): `flat out struct S
         // { .. } s;` declares `s` as `flat out S s;` would, after the definition.
         let pending = std::mem::take(&mut self.struct_qualifiers);
@@ -624,6 +691,7 @@ impl<'p> Stage<'p> {
             return self.buffer_block(&words);
         }
         if body || prototype {
+            self.prototype |= prototype && !body;
             return self.function(&words);
         }
         let mut k = 0;
@@ -878,12 +946,13 @@ impl<'p> Stage<'p> {
             .push(format!("hz_out{n}.{swizzle} = {name};"));
     }
 
-    /// A global `T name = a ? b : c;` or, without `const`, any initialized global: naga only
-    /// evaluates constant initializers at global scope (a conditional is not one; GL drivers
-    /// also take uniforms and other globals there), so each initializer becomes a function of
-    /// ours on the same line (`T a; T hz_init_a() { return T(...); } T b; ...`), called by our
-    /// `main` before the pack's, in file order. The return converts as GLSL's initialization
-    /// does (`vec2 v = ivec2(...)`).
+    /// A global `T name = a ? b : c;` or, without `const`, any initialized global but one of
+    /// literals (`literal_value`): naga only evaluates constant initializers at global scope (a
+    /// conditional is not one; GL drivers also take uniforms and other globals there), so each
+    /// initializer becomes a function of ours on the same line (`T a; T hz_init_a() { return
+    /// T(...); } T b; ...`), called by our `main` before the pack's, in file order. The return
+    /// converts as GLSL's initialization does (`vec2 v = ivec2(...)`); a global of literals keeps
+    /// them in the same constructor (`int n = int(8.0);`), which naga folds into a constant.
     pub(super) fn initializer(&mut self, words: &[usize], to: usize) {
         let text = |i: usize| self.tokens[i];
         let Some(eq) = words.iter().position(|&i| text(i) == "=") else {
@@ -922,43 +991,6 @@ impl<'p> Stage<'p> {
         }) else {
             return;
         };
-        // The zero-division rewrite reads hz_zero, so even a literal-only expression must run
-        // at invocation time. Its value is unspecified in GLSL; keep the existing arithmetic
-        // policy rather than inventing a finite replacement. Later dependent constants must
-        // run after it, while unrelated constants (including comma declarators) stay constant.
-        let mut runtime_names: BTreeSet<&str> = self.inits.iter().map(String::as_str).collect();
-        let runtime: Vec<bool> = declarators
-            .iter()
-            .enumerate()
-            .map(|(n, &(begin, assign, end))| {
-                let run = assign.is_some_and(|a| {
-                    !constant
-                        || (a + 1..end).any(|n| {
-                            let t = text(words[n]);
-                            let next = words.get(n + 1).map(|&i| text(i));
-                            t == "?"
-                                || (NOT_CONSTANT.contains(&t) && next == Some("("))
-                                || (t == "/" && next.is_some_and(is_zero_literal))
-                                || (runtime_names.contains(t)
-                                    && text(words[n - 1]) != "."
-                                    && next != Some("(")
-                                    // A sized array's length depends on its type, not its values.
-                                    && ![".", "length", "(", ")"].iter().enumerate().all(
-                                        |(offset, &t)| {
-                                            words.get(n + offset + 1).is_some_and(|&i| text(i) == t)
-                                        },
-                                    ))
-                        })
-                });
-                if run {
-                    runtime_names.insert(text(words[if n == 0 { name_at } else { begin }]));
-                }
-                run
-            })
-            .collect();
-        if !runtime.iter().any(|&run| run) {
-            return;
-        }
         // The type, with a `vec3[]`'s count written in.
         let mut ty = String::new();
         for &i in &words[..name_at] {
@@ -977,6 +1009,83 @@ impl<'p> Stage<'p> {
             }
         }
         if ty.is_empty() {
+            return;
+        }
+        // The zero-division rewrite reads hz_zero, so even a literal-only expression must run
+        // at invocation time. Its value is unspecified in GLSL; keep the existing arithmetic
+        // policy rather than inventing a finite replacement. Later dependent constants must
+        // run after it, while unrelated constants (including comma declarators) stay constant.
+        let mut runtime_names: BTreeSet<&str> = (self.inits.iter())
+            .chain(&self.literal_globals)
+            .map(String::as_str)
+            .collect();
+        // A global of literals (`vec2 o[2] = vec2[2](vec2(-0.5, 1.0), vec2(2.0))`) keeps them as
+        // its initializer, as a GL driver takes it: nothing of ours stores it again in every
+        // invocation, so a table read at a dynamic index (TAA jitter, AO offsets) is the module's
+        // constant data. A scalar, vector or matrix, or an array of one dimension (more are
+        // written reversed for naga); a global of another type (a struct, a `double`) runs in
+        // our `main`, as does a `shared` one, which takes no initializer.
+        // After a prototype, an initializer that calls the pack's functions may reach globals
+        // declared after it (`float f(); float a = f(); float k = 2.0; float f() { return k; }`):
+        // those run in our `main` too, so that `a` still reads `k` before `k` is set.
+        let type_brackets = words[..name_at].iter().filter(|&&i| text(i) == "[").count();
+        let shared = words[..name_at].iter().any(|&i| text(i) == "shared");
+        let mut in_order = self.in_order;
+        let mut literal = Vec::new();
+        let runtime: Vec<bool> = declarators
+            .iter()
+            .enumerate()
+            .map(|(n, &(begin, assign, end))| {
+                let at = if n == 0 { name_at } else { begin };
+                let run = assign.is_some_and(|a| {
+                    if !constant {
+                        let brackets = (words[at..a].iter()).filter(|&&i| text(i) == "[").count();
+                        let value: Vec<&str> = words[a + 1..end].iter().map(|&i| text(i)).collect();
+                        let shape = match type_brackets + brackets {
+                            0 => converts(&ty),
+                            1 => true,
+                            _ => false,
+                        };
+                        return in_order || shared || !shape || !literal_value(&value);
+                    }
+                    (a + 1..end).any(|n| {
+                        let t = text(words[n]);
+                        let next = words.get(n + 1).map(|&i| text(i));
+                        t == "?"
+                            || (NOT_CONSTANT.contains(&t) && next == Some("("))
+                            || (t == "/" && next.is_some_and(is_zero_literal))
+                            || (runtime_names.contains(t)
+                                && text(words[n - 1]) != "."
+                                && next != Some("(")
+                                // A sized array's length depends on its type, not its values.
+                                && ![".", "length", "(", ")"].iter().enumerate().all(
+                                    |(offset, &t)| {
+                                        words.get(n + offset + 1).is_some_and(|&i| text(i) == t)
+                                    },
+                                ))
+                    })
+                });
+                in_order |= run
+                    && self.prototype
+                    && assign.is_some_and(|a| {
+                        (a + 1..end).any(|k| {
+                            self.globals.contains(text(words[k]))
+                                && words.get(k + 1).is_some_and(|&i| text(i) == "(")
+                        })
+                    });
+                if run || (!constant && assign.is_some()) {
+                    runtime_names.insert(text(words[at]));
+                }
+                if !run && !constant && assign.is_some() {
+                    literal.push(text(words[at]).to_owned());
+                }
+                run
+            })
+            .collect();
+        self.in_order = in_order;
+        // A declarator run in our `main` splits the declaration around its function.
+        let split = runtime.contains(&true);
+        if !split && literal.is_empty() {
             return;
         }
         let mut replaced = Vec::new();
@@ -1007,6 +1116,8 @@ impl<'p> Stage<'p> {
                 String::new()
             };
             let end_token = words.get(end).copied().unwrap_or(to);
+            // Scalars, vectors and matrices convert; arrays and structs must match.
+            let scalar = array.is_empty() && !ty.contains('[') && converts(&ty);
             match assign {
                 Some(a) if runtime[n] => {
                     let dimensions = if array.is_empty() { &ty } else { &array };
@@ -1028,12 +1139,6 @@ impl<'p> Stage<'p> {
                     } else {
                         String::new()
                     };
-                    // Scalars, vectors and matrices convert; arrays and structs must match.
-                    let scalar = array.is_empty()
-                        && !ty.contains('[')
-                        && (matches!(ty.as_str(), "float" | "int" | "uint" | "bool")
-                            || ty.contains("vec")
-                            || ty.starts_with("mat"));
                     let (open, close) = if scalar {
                         (format!("{ty}("), ")")
                     } else {
@@ -1051,7 +1156,20 @@ impl<'p> Stage<'p> {
                     replaced.push((end_token, format!("{close}; }}{next}")));
                     names.push(name);
                 }
-                _ if n + 1 < declarators.len() => replaced.push((end_token, format!(";{next}"))),
+                // Kept in the constructor the return above would convert them with: naga folds
+                // `int(8.0)` into the global's constant initializer, where `8.0` alone mismatches.
+                Some(a) if scalar && !constant => {
+                    replaced.push((words[a], format!("= {ty}(")));
+                    let rest = if split && n + 1 < declarators.len() {
+                        format!(";{next}")
+                    } else {
+                        text(end_token).to_owned()
+                    };
+                    replaced.push((end_token, format!("){rest}")));
+                }
+                _ if split && n + 1 < declarators.len() => {
+                    replaced.push((end_token, format!(";{next}")))
+                }
                 _ => {}
             }
         }
@@ -1062,6 +1180,48 @@ impl<'p> Stage<'p> {
         }
         self.replaced.extend(replaced);
         self.inits.extend(names);
+        self.literal_globals.extend(literal);
+    }
+
+    pub(super) fn attribute_reference(&self, i: usize) -> bool {
+        !self.member_ranges.iter().any(|range| range.contains(&i))
+            && self.tokens[..i]
+                .iter()
+                .rfind(|t| significant(t))
+                .is_none_or(|&t| t != ".")
+    }
+
+    fn vertex_members(&mut self, open: usize, buffer: bool) {
+        let Some(close) = (open + 1..self.tokens.len()).find(|&i| self.tokens[i] == "}") else {
+            return;
+        };
+        self.member_ranges.push(open + 1..close);
+        let instance = self.tokens[close + 1..].iter().find(|t| significant(t));
+        if let Some(&name) = instance.filter(|t| is_ident(t)) {
+            self.globals.insert(name.to_owned());
+            return;
+        }
+        if !buffer {
+            return;
+        }
+        // An SSBO without an instance exports each member into the global scope.
+        // The last identifier of each declarator outside layout/array expressions
+        // is its name, including in `vec3 a, b[N];`.
+        let mut name = None;
+        let mut depth = 0usize;
+        for &t in &self.tokens[open + 1..close] {
+            match t {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth = depth.saturating_sub(1),
+                "," | ";" if depth == 0 => {
+                    if let Some(n) = name.take() {
+                        self.globals.insert(String::from(n));
+                    }
+                }
+                _ if depth == 0 && is_ident(t) => name = Some(t),
+                _ => {}
+            }
+        }
     }
 
     /// `layout(std430, binding = n) buffer Name {`: an SSBO, in set 4 at its binding. Its
@@ -1161,24 +1321,4 @@ impl<'p> Stage<'p> {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::translate::Target;
-    use crate::translate::tests::program;
-
-    #[test]
-    fn a_struct_defined_in_a_varyings_declaration_is_a_varying() {
-        // GLSL 4.60, 4.1.8: the qualifiers before `struct` apply to the declarators after `}`.
-        let vsh = "#version 120\nflat varying struct P { vec2 a; vec2 b; } p, q;\nvoid main() {\n    \
-                   gl_Position = ftransform();\n    p.a = vec2(1.0);\n    q.b = vec2(2.0);\n}\n";
-        let fsh = "#version 120\nflat varying struct P { vec2 a; vec2 b; } p, q;\n\
-                   void main() { gl_FragData[0] = vec4(p.a, q.b); }\n";
-        let p = program(
-            &[("composite.vsh", vsh), ("composite.fsh", fsh)],
-            Target::Buffers,
-        )
-        .unwrap_or_else(|e| panic!("{e:?}"));
-        // `p` and `q`, each packed into one slot.
-        let inputs = p.fragment.entry_points[0].function.arguments.len();
-        assert_eq!(inputs, 2, "{inputs} inputs");
-    }
-}
+mod tests;

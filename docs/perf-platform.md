@@ -25,11 +25,11 @@ in `.local/minecraft/26.3/sources/server/`.
 
 | Tool | What it is | Fate |
 |---|---|---|
-| `horizon-report [SECONDS\|stop\|status]` (dedicated console) and `horizon-server report` | `crates/horizon-client/src/game/dedicated/report.rs`; console parse `game/dedicated.rs:1651-1687`; recorder fed each tick `dedicated.rs:1343-1356`; max 600 s (`report.rs:23`). Writes `reports/perf-<time>.json` (`"format": 2`, keys `report.rs:370-393`) and a 9-line `.txt` (`report.rs:414-533`) in the server folder. `horizon-server report` POSTs the console line and polls `reports/` (`crates/horizon-server/src/cli.rs:289-347`). Nothing in `tools/` or CI reads `perf-*.json`. | **Folds.** The command names stay; the output becomes one `.hzperf` (§3). Ticks go to `health` and `span_blocks`; `spans`, `worst_ticks` and `chunk_workers` go to `spans` and `workers`; `mob_costs` and `levels` go to `world`; `network` goes to `net`; `machine`, `config` and `process` go to `Start`; `overhead` goes to `Stop.overhead`. The `.txt` is gone: `horizon-server report` prints a few lines from the capture (`horizon_perf_format::server_brief`: TPS, MSPT, CPU, memory, players, heaviest tick phases) and the file's path, and `horizon-perf summary` is the full text form. |
+| `horizon-report [SECONDS\|stop\|status]` (dedicated console) and `horizon-server report` | `crates/horizon-client/src/game/interface/dedicated/report.rs`; console parse `game/dedicated.rs:1651-1687`; recorder fed each tick `dedicated.rs:1343-1356`; max 600 s (`report.rs:23`). Writes `reports/perf-<time>.json` (`"format": 2`, keys `report.rs:370-393`) and a 9-line `.txt` (`report.rs:414-533`) in the server folder. `horizon-server report` POSTs the console line and polls `reports/` (`crates/horizon-server/src/cli.rs:289-347`). Nothing in `tools/` or CI reads `perf-*.json`. | **Folds.** The command names stay; the output becomes one `.hzperf` (§3). Ticks go to `health` and `span_blocks`; `spans`, `worst_ticks` and `chunk_workers` go to `spans` and `workers`; `mob_costs` and `levels` go to `world`; `network` goes to `net`; `machine`, `config` and `process` go to `Start`; `overhead` goes to `Stop.overhead`. The `.txt` is gone: `horizon-server report` prints a few lines from the capture (`horizon_perf_format::server_brief`: TPS, MSPT, CPU, memory, players, heaviest tick phases) and the file's path, and `horizon-perf summary` is the full text form. |
 | `tick_profile.rs` | Mob cost by type, 1 tick in `SAMPLE_EVERY = 4` (`game/tick_profile.rs:16`); span users bitmask `SPANS_SPIKES/REPORT/MOD` (`:38-51`). | **Stays as a producer** of `world.entity_costs`. Its span-user switch gains `SPANS_CAPTURE`. |
 | `HORIZON_SPIKES=MS` slow-frame / slow-tick lines | `crates/horizon-client-render/src/spans.rs`; frame line `game.rs:20055-20058`, tick line `game/levels.rs:631-640`; dedicated default 250 ms (`dedicated.rs:673-676`). Parsed by `tools/pacing_bench.py:103` and by the ad-hoc scripts. | **Leaves the log entirely.** Slow ticks and frames go into the in-memory slow ring, which every capture carries (`slow`, §3). The env var stays as the ring's threshold. Vanilla's "Can't keep up!" warning is untouched (`dedicated.rs:316`, rate limit `:678`; vanilla `MinecraftServer.java:723`). |
 | `HORIZON_TRACE=FILE`, `horizon-ctl trace`, console `horizon-trace` | Chrome-trace JSON writer `spans.rs:303-454`, streamed with a 256 KiB buffer, global mutex per span while on; ctl row `commands.rs:587` (`mcp: false`); console max 300 s (`report.rs:563`). | **Folds.** The span timeline becomes `timeline` chunks of a capture, and Perfetto JSON becomes `horizon-perf export --perfetto`. The three entry points stay as aliases that start a timeline-only capture. |
-| `HORIZON_STARTUP_TRACE=FILE` | JSON-lines startup steps, marks and counters (`spans.rs:456-641`); read by `tools/startup_trace.py`. | **Stays for now.** It runs before the game home and reports folder exist, and it streams line by line so a startup crash keeps what ran. It could fold in once `HORIZON_PROFILE` covers startup (later). |
+| `HORIZON_STARTUP_TRACE=FILE` | JSON-lines startup steps, marks and counters (`spans.rs:456-641`); read by `tools/startup_trace.py`, and for the dedicated server by `tools/server_startup_trace.py` (launch to `Done`). | **Stays for now.** It runs before the game home and reports folder exist, and it streams line by line so a startup crash keeps what ran. It could fold in once `HORIZON_PROFILE` covers startup (later). |
 | `gpu-passes [on\|off]`, F3 pass timings, `HORIZON_SHADER_PACK_TIMING` | `PassTiming` in `gfx/pack_timing.rs` (64 passes, 15-frame medians, `:16-20`, `:273-283`); ctl `game/control.rs:454-462`, row `commands.rs:586`; F3 `game/debug_lines.rs:160-176`; log line `pack_timing.rs:264-267`; bench metrics `benchmark.rs:119-150`. | **The producer folds into `gpu`.** `gpu-passes` stays as the live switch (`benchmark.rs` sends it in-process), and F3 stays as a live overlay. The `HORIZON_SHADER_PACK_TIMING` log line is retired: `profile client start --gpu` records the same data. |
 | `crates/horizon-bench` (benchmark report v1) and `--benchmark SCENARIO` | `FORMAT = "horizon-benchmark-report"`, `VERSION = 1` (`crates/horizon-bench/src/lib.rs:18-19`); `Report` `:222-243`; telemetry upload via `for_upload` `:295-303`; written to `<game_dir>/benchmarks/`. Also written by the launcher (`launcher/src/perf.rs`) and re-implemented by `tools/perf_bench.py:137-138`. | **Stays as the share and upload format** (telemetry contract, 128 KiB cap, launcher). A capture's `bench` field embeds reports verbatim. `horizon-perf` also reads a bare `benchmarks/*.json`, so `diff` compares benchmark reports too. |
 | `tools/server_bench.py` | Load driver: MSPT from `/tick query`, RSS/CPU, chunks/s, bot counts; report kind `horizon-server-benchmark` (`:595-609`). Compares Horizon with vanilla and other servers, which cannot write `.hzperf`. | **Stays as the driver.** It gains a `--profile[=ARGS]` flag, which runs `horizon-report` for the measure window and adds its run record with `horizon-perf attach`. This replaces `perf/streaming-caps`' `--horizon-report` and `perf/sampler`'s `--console-at`. |
@@ -286,6 +286,7 @@ message Start {
   uint32 players = 14;
   uint64 world_fs_used_mb = 15;
   uint64 world_fs_total_mb = 16;
+  ClientSettings client_settings = 17;     // client's view and graphics choices at capture start
 }
 
 message HealthSample {
@@ -393,8 +394,12 @@ Notes on fields:
   delivery can be limited by the kernel's accounting rate even when `Options.hz` requests 1,000 Hz.
   The summary and `query meta` distinguish achieved resolution from that request; `SampleKind.period`
   remains the nominal sample weight, and CPU and wall counts remain separate.
-- `Start.settings`, `game_rules` and `horizon_options` are typed allowlists, never a dump of a file or of the
-  environment (§4).
+- `Start.settings`, `game_rules`, `horizon_options` and `client_settings` are typed allowlists, never a dump of a file
+  or of the environment (§4).
+- `query meta` shows the client's choices at capture start under `client_settings`, separate from the server's
+  limits. `render_distance`, `simulation_distance` and `lod_distance` are in chunks (0 for far terrain off).
+  `far_detail` is `full` or `reduced`; `graphics_preset` and `horizon_preset` name the vanilla and Horizon presets,
+  respectively. Server rows and older captures omit `client_settings`.
 - `Start.build.symbols` tells the summary why inlined frames merged.
 - Clients fill the `frame_*` fields and `fps`; servers fill `tps` and `mspt_*`. `cpu_*_cores` are in cores, not
   percent. There are no GC counts, because there is no GC: `allocs_per_s` and `allocator_commit_mb` take their place in
@@ -474,7 +479,7 @@ Notes on fields:
     of `span_blocks`, `spans` and a slow tick's `top`, so span sums stay consistent with the tick's wall time.
   - `HorizonOptions.max_view_distance` is 0 when the far ring was not created, even if `server.toml` sets a distance.
   - `Overhead.mob_timing_ms_per_tick` and `mob_timing_share` price the mob tick sampling next to `spans_*`.
-  - `memory` snapshots are `horizon-ctl memory` flattened (`game/memory.rs`, described in `docs/memory.md`), at the start, every 10 s and at the stop. A dedicated server names its columns `columns` (single player keeps `client_columns` and `server_columns`) and adds `entities`, `players`, `chunk_send`, `light_queue`, `generation_queue` and `allocator`. Every side has `named_mb` and `unattributed_mb`: `unattributed_mb = process.resident_mb - named_mb`, where `named_mb` adds the byte totals of the columns (a section the window and its server thread both hold once), `server_generation`, `entities`, `players`, `chunk_send`, the two queues, `renderer.cpu` (client) and the far tiles' `kept_mb`. All are estimates from capacities, so a negative `unattributed_mb` means overlap.
+  - `memory` snapshots are `horizon-ctl memory` flattened (`game/runtime/memory.rs`, described in `docs/memory.md`), at the start, every 10 s and at the stop. A dedicated server names its columns `columns` (single player keeps `client_columns` and `server_columns`) and adds `entities`, `players`, `chunk_send`, `light_queue`, `generation_queue` and `allocator`. Every side has `named_mb` and `unattributed_mb`: `unattributed_mb = process.resident_mb - named_mb`, where `named_mb` adds the byte totals of the columns (a section the window and its server thread both hold once), `server_generation`, `entities`, `players`, `chunk_send`, the two queues, `renderer.cpu` (client) and the far tiles' `kept_mb`. All are estimates from capacities, so a negative `unattributed_mb` means overlap.
 - `horizon-perf query` rounds numbers to 3 decimals. `spans --slow` averages over the slow ticks; `ticks` and `tick`
   prefer a unit's whole tree from `spans.worst` over the 8 largest spans of `slow` and `slow_history`.
 
@@ -540,7 +545,7 @@ horizon-ctl profile mark NAME
 ```
 
 - **No side given:** both sides, as separate sections (`side`) of one capture. In single player the server thread is
-  the window's own `serving` Game, so it needs no permission (`game/integrated.rs`). On a remote server, §4.2 applies;
+  the window's own `serving` Game, so it needs no permission (`game/world/integrated.rs`). On a remote server, §4.2 applies;
   if that is refused, the capture holds the client side and a warning says why.
 - **`client`:** the window only. **`server`:** the server only. In single player that is the integrated server
   thread; when connected to a server, it is that server, through §4.2.
@@ -549,7 +554,7 @@ horizon-ctl profile mark NAME
 - **`/profiler start|stop [client|server]`** in chat runs `profile start` / `profile stop`. **`HORIZON_PROFILE=DIR`** captures the whole run and
   writes it into DIR at exit.
 - **As built:** in single player a bare `profile` writes both sides into the window's file. The server thread
-  (`game/integrated/capture.rs`) is handed the file's writer, a clone of its sender, and the capture's start as an
+  (`game/world/integrated/capture.rs`) is handed the file's writer, a clone of its sender, and the capture's start as an
   instant, so both sides' `t` count from the same zero; it writes `Start` (kind `INTEGRATED`), its ticks, spans,
   mob costs and `tick` thread samples, and its own `Stop`, and the window finishes the file once both are in. A bare
   `profile start` before a world opens, `HORIZON_PROFILE` and `/profiler` are joined by the server when it comes up (once per
@@ -558,7 +563,7 @@ horizon-ctl profile mark NAME
   the sides that run, and `mark` goes to every running side or the one `--side` names. Replies list `sides`, server first; on `start` they are the sides asked for, and `status` and `stop` confirm which wrote. A `mark` reply's `t` is the window's game clock for every side, while the file stores it from the capture's start. With `--threads all`
   the window's sampler claims every opted-in thread, the server thread included, so the server side has no samples of its own.
 - **As built:** `crates/horizon-client/src/perf_net.rs` is the wire (a `Request` of `Start` or `Stop`, a `Reply` of
-  `Started`, `Finished` or `Refused`, and the client's `Link` state) and `game/perf_remote.rs` the server's half. A request
+  `Started`, `Finished` or `Refused`, and the client's `Link` state) and `game/interface/perf_remote.rs` the server's half. A request
   is checked where it arrives: the guest must be a Horizon client (brand `horizon`) and at operator level 4, else
   `Denied`; the guest's switches are held to `profile start`'s limits on decode and never carry a file or a GPU switch. A
   `Start` is carried out between two ticks by the server thread (`Target::Own`, trigger `REMOTE`) or by a dedicated
@@ -623,6 +628,36 @@ horizon-ctl profile mark NAME
    two sides' `t` to within one round trip.
 9. **Failure.** If the client disconnects mid-transfer, its own side is closed with warning `SERVER_PART_INCOMPLETE`.
    The server's copy remains on the server.
+
+#### Resident regions
+
+A player in a resident region can use `/profiler start server` and `/profiler stop server` as usual. The
+region forwards the request to the server thread, which owns the recording and checks who can stop it.
+The same worker measurements are available in console and integrated-server captures.
+
+When workers complete ticks, `horizon-perf summary` includes a **Region workers** phase table.
+The ordinary server table measures the main thread. A unit in the worker table is one completed region
+tick across all resident workers. Parallel wall times overlap, so adding them to server MSPT would
+overstate tick latency. Each worker tick has its own `region_tick` tree. It includes inbox work, global
+state, tasks and references, hooks, streaming, tickets, postprocessing, inbound packets, simulation,
+outbound traffic, handoffs, saves, topology and reporting. Nested spans retain the detail of mob spawning
+and AI. CPU is measured on the executing thread where supported.
+
+```sh
+horizon-perf query spans FILE --side server --thread "Region workers"
+horizon-perf query ticks FILE --side server --thread "Region workers" --worst 5
+horizon-perf query tick k:42 FILE --side server --thread "Region workers"
+```
+
+Worker tick IDs count completions in the capture. They are independent of server tick IDs. Times refer
+to the server tick that collected each batch. Use `--timeline` for individual thread timing. The main
+thread owns the slow ring. The worker queue is capped at 262,144 spans between drains. If it fills, the
+`region_profile.dropped_ticks` counter records skipped ticks. An in-flight tick that crosses a capture
+boundary does not enter the next recording.
+
+To exercise the request and read the saved file without a display, run
+`python3 tools/server_profile_e2e.py --regions-only --bin-dir target/fast` with the prepared resources
+and the Horizon client, bots and perf binaries.
 
 ### 4.3 Privacy: what never goes into a capture
 
@@ -1010,7 +1045,7 @@ CLI subcommand of the same name, so CLI and MCP replies are identical.
 The tools open only files ending in `.hzperf`; `perf_diff` also takes benchmark-report `.json`. Anything else is refused whatever it holds. A `perf_follow` cursor is the number of top-level fields already read; each call re-reads the file, so no state outlives it.
 
 What leaves the game: there are no `profile-summary`, `-query`, `-diff`, `-list` or `-export` rows in `horizon-ctl`
-(`crates/horizon-client/src/bin/horizon-ctl/commands.rs:314-617`). There are no such tools in `horizon-server mcp`
+(`crates/horizon-ctl/src/commands.rs:314-617`). There are no such tools in `horizon-server mcp`
 (`crates/horizon-server/src/mcp.rs:32-207`), and no `game_profile_*` tools in the launcher's MCP
 (`launcher/src/game_tools.rs:1-4`). An agent drives the game with `horizon-ctl profile …`, as with every other
 `horizon-ctl` command, and reads the result with `horizon-perf`.

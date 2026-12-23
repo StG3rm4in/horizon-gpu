@@ -1,8 +1,11 @@
 //! Entities ticking for native mods (`native_entity_tick_pre`, `native_entity_tick_post`:
 //! NeoForge's `EntityTickEvent.Pre` and `.Post`). A family of entities ticks in its own loop,
-//! and the loops of the mobs and the items hold their lists out of `Game`, so a family hands
-//! its ticking entities to a `TickRound` before the loop and hears the Posts after it; the
-//! minecarts and boats, whose loops can call the hooks, ask for each one in turn.
+//! and the loops of the mobs, items, projectiles, players and unsimulated entities hold their
+//! lists or run batch passes, so a family hands its ticking entities to a `TickRound` before
+//! the loop and hears the Posts after it — or around each entity's own tick when a mod names
+//! its type with `entity_tick_each` / `entity_tick_each_entity`; minecarts, boats, item
+//! frames, paintings, thrown tridents, armor stands and general entities ask for each one
+//! in turn.
 //!
 //! Each entity's position writes are filed for `entity_entering_section`
 //! (`entity_sections.rs`) while its tick is still running: a round keeps its entities while
@@ -12,9 +15,11 @@ use horizon_client::mobs::MobType;
 use std::sync::Arc;
 
 /// The type of an entity in a round, as the hooks name it.
+#[derive(Clone)]
 pub(super) enum TickKind {
     Fixed(&'static str),
     Mob(Arc<MobType>),
+    Owned(Box<str>),
 }
 
 impl TickKind {
@@ -22,18 +27,23 @@ impl TickKind {
         match self {
             Self::Fixed(id) => id,
             Self::Mob(kind) => &kind.id,
+            Self::Owned(id) => id,
         }
     }
 }
 
 /// The entities of one family in one tick.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(in crate::game) struct TickRound {
     /// Whether this game is a server the tick hooks hear: otherwise no Pre or Post is told.
     listening: bool,
     /// Whether `entity_entering_section` is listened to on this server: each entity's position
     /// write is filed and told while its tick is still running.
     sections: bool,
+    /// Whether any mod requested per-entity Pre/Post delivery for at least one entity type.
+    each_any: bool,
+    /// Whether any mod requested per-entity Pre/Post delivery for every entity type.
+    each_all: bool,
     /// The entities the Pre let through, in order, for the Post.
     ticking: Vec<(u32, TickKind)>,
     /// The entities a Pre canceled.
@@ -48,6 +58,16 @@ impl TickRound {
     pub(super) fn canceled(&self, id: u32) -> bool {
         !self.canceled.is_empty() && self.canceled.contains(&id)
     }
+    /// Record that a per-entity Pre hook canceled entity `id`.
+    pub(super) fn cancel(&mut self, id: u32) {
+        self.canceled.push(id);
+    }
+    /// Whether entity type `kind` requested per-entity Pre/Post delivery right around its
+    /// own tick (`r.entity_tick_each(kind)` or `r.entity_tick_each_entity()`).
+    pub(super) fn each(&self, kind: &str) -> bool {
+        self.listening
+            && (self.each_all || (self.each_any && mod_api::__private::entity_tick_each_for(kind)))
+    }
     /// Whether a part ended the tick of item `id` (`on_entity_item_update`).
     pub(super) fn halted(&self, id: u32) -> bool {
         !self.halted.is_empty() && self.halted.contains(&id)
@@ -59,6 +79,14 @@ impl TickRound {
     /// Whether `entity_entering_section` is listened to: each entity's position updates are filed.
     pub(super) fn sections(&self) -> bool {
         self.sections
+    }
+    /// Whether `entity_tick_pre`/`entity_tick_post` are listened to on this server.
+    pub(super) fn is_listening(&self) -> bool {
+        self.listening
+    }
+    /// Whether any mod requested per-entity Pre/Post delivery on this server.
+    pub(super) fn has_each(&self) -> bool {
+        self.listening && self.each_any
     }
     /// Whether the round keeps the entities that tick: a mod hears their ticks or their moves.
     pub(super) fn listening(&self) -> bool {
@@ -78,16 +106,20 @@ impl Game<'_> {
     /// server, never a client), and only while a mod listens
     /// (`native_entity_tick_listened`). Its list is kept between ticks.
     pub(super) fn native_tick_round(&mut self) -> TickRound {
-        let server = self.serving.is_some() || self.options.dedicated.is_some();
+        let server = self.is_logical_server();
         let mut listened = false;
         if server {
             self.native_entity_tick_listened(&mut listened);
         }
         let listening = server && listened;
-        let sections = self.is_logical_server() && self.entity_section_scope().is_some();
+        let sections = server && self.entity_section_scope().is_some();
+        let each_any = listening && mod_api::__private::entity_tick_each_any();
+        let each_all = each_any && mod_api::__private::entity_tick_each_all();
         TickRound {
             listening,
             sections,
+            each_any,
+            each_all,
             ticking: if listening || sections {
                 std::mem::take(&mut self.creatures.tick_buffer)
             } else {
@@ -164,36 +196,5 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn round() -> TickRound {
-        TickRound {
-            listening: true,
-            ..TickRound::default()
-        }
-    }
-
-    /// A canceled entity is skipped, and one that went before its tick (an item merged into an
-    /// earlier one) hears no Post; a round nobody listens to keeps nothing.
-    #[test]
-    fn a_round_keeps_the_entities_that_tick() {
-        let mut r = round();
-        r.ticking.push((1, TickKind::Fixed("minecraft:item")));
-        r.ticking.push((2, TickKind::Fixed("minecraft:item")));
-        r.canceled.push(3);
-        assert!(r.canceled(3));
-        assert!(!r.canceled(1));
-        r.not_ticked(2);
-        let left: Vec<_> = r
-            .ticking
-            .iter()
-            .map(|(id, kind)| (*id, kind.id()))
-            .collect();
-        assert_eq!(left, [(1, "minecraft:item")]);
-        let mut quiet = TickRound::default();
-        assert!(!quiet.listening());
-        quiet.not_ticked(1);
-        assert!(quiet.ticking.is_empty() && !quiet.canceled(1));
-    }
-}
+#[path = "native_ticks/tests.rs"]
+mod tests;

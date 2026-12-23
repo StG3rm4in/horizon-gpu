@@ -9,8 +9,10 @@
 //! `use_item` dispatches the main-hand server packet; `map_state` reads saved map metadata;
 //! `use_block` uses the main hand at a block top;
 //! `break` destroys a block as the server player; `portal` sends the player
-//! through the nether portal it stands in; `falling` counts physical falling
-//! blocks by dimension, block and gravity.
+//! through the nether portal it stands in; `random_tick` runs the sampled
+//! single-position block and fluid random-tick kernel (optionally with its own
+//! seed); `falling` counts physical falling blocks by dimension, block and
+//! gravity.
 use super::Game;
 use horizon_client::{Result, text::Text};
 use serde_json::{Value, json};
@@ -90,20 +92,17 @@ impl Game<'_> {
         let Some(guest) = guest else {
             return Err("command harness: owner is not connected".into());
         };
-        let (conn, dim, back) = (guest.conn, super::Dim::from_id(&guest.dimension), self.dim);
-        self.enter_level(dim)?;
-        let swap = self
-            .enter_guest_in_dimension(conn, back)
-            .ok_or("command harness: owner is already acting")?;
-        let result = f(self);
-        self.leave_guest(swap);
-        if let Some(host) = self.lan.as_mut() {
-            host.hub.sync_all_effects();
-        }
-        self.run_level_teleports();
-        let restored = self.enter_level(back);
-        restored?;
-        result
+        let conn = guest.conn;
+        self.in_guest_level(guest.dimension, |game, back| {
+            let swap = game.enter_guest_in_dimension(conn, back)?;
+            let result = game.in_entered_turn(swap, f);
+            if let Some(host) = game.lan.as_mut() {
+                host.hub.sync_all_effects();
+            }
+            game.run_level_teleports();
+            Some(result)
+        })
+        .ok_or("command harness: cannot enter the owner's turn")?
     }
 
     /// The connected owner's authoritative block/crafting menu, without
@@ -297,14 +296,17 @@ impl Game<'_> {
                         self.adv.announced.drain(earlier.min(len)..end).collect()
                     };
                     if let Some(host) = self.lan.as_mut() {
-                        for text in &earned {
-                            host.hub
-                                .system_message(horizon_client::lan::data::component_nbt(
-                                    &text.component(),
-                                ));
+                        for (player, text) in &earned {
+                            let content =
+                                horizon_client::lan::data::component_nbt(&text.component());
+                            if let Some(uuid) = *player {
+                                host.hub.system_message_about(uuid, content, |_| true);
+                            } else {
+                                host.hub.system_message(content);
+                            }
                         }
                     }
-                    let mut messages = earned;
+                    let mut messages: Vec<_> = earned.into_iter().map(|(_, text)| text).collect();
                     messages.extend(self.chat_capture.take().unwrap_or_default());
                     let results = self.cmds.results.take().unwrap_or_default();
                     if op["record"].as_bool() != Some(false) || op["trace"].as_bool() == Some(true)
@@ -357,6 +359,31 @@ impl Game<'_> {
                     let state = self.harness_owner(|g| g.raid_fixture_state(&op))?;
                     let row = json!({"cmd":format!("#raid_state {} {}",op["label"].as_str().unwrap_or(""),op["id"]),
                         "messages":[],"results":[],"state":state});
+                    out.push_str(&row.to_string());
+                    out.push('\n');
+                }
+                "mob_repellent" => {
+                    // NEAREST_REPELLENT is not serialized by Brain.Packed.
+                    let uuid = u128::from_str_radix(
+                        &op["uuid"]
+                            .as_str()
+                            .ok_or("repellent state: missing UUID")?
+                            .replace('-', ""),
+                        16,
+                    )?;
+                    let present = self.harness_owner(|g| {
+                        let Some(super::commands::Target::Mob(id)) = g.target_by_uuid(uuid) else {
+                            return Err("repellent state: UUID is not a loaded mob".into());
+                        };
+                        let m = g
+                            .mobs
+                            .iter()
+                            .find(|m| m.id == id && m.alive() && !m.removed)
+                            .ok_or("repellent state: missing live actor")?;
+                        Ok(m.extra.repellent.is_some())
+                    })?;
+                    let row = json!({"cmd":format!("#mob_repellent {uuid:032x}"),
+                        "messages":[],"results":[],"state":{"repellent":present}});
                     out.push_str(&row.to_string());
                     out.push('\n');
                 }
@@ -522,9 +549,7 @@ impl Game<'_> {
                 }
                 "player_loop" => {
                     let ticks = op["n"].as_u64().unwrap_or(1);
-                    let count = |g: &mut Self| {
-                        Ok(g.stats.get("custom", "minecraft:play_time"))
-                    };
+                    let count = |g: &mut Self| Ok(g.stats.get("custom", "minecraft:play_time"));
                     let before = self.harness_owner(count)?;
                     self.chat_capture = Some(Vec::new());
                     for _ in 0..ticks {
@@ -544,6 +569,9 @@ impl Game<'_> {
                 }
                 "player_state" => {
                     let state = self.harness_owner(|g| {
+                        if op["observe"] == "fishing_cast" {
+                            return Ok(json!(g.fishing_cast_settings()));
+                        }
                         let p = g.player.as_ref().ok_or("player state: no actor")?;
                         let mut loaded = Vec::new();
                         let mut done = std::collections::BTreeMap::new();
@@ -589,6 +617,21 @@ impl Game<'_> {
                     if op["record"].as_bool() == Some(true) {
                         let record = json!({
                             "cmd": "#tick",
+                            "messages": messages.iter().map(spans).collect::<Vec<_>>(),
+                            "results": [],
+                        });
+                        out.push_str(&record.to_string());
+                        out.push('\n');
+                    }
+                }
+                "random_tick" => {
+                    let parsed = parse_random_tick_op(&op)?;
+                    self.chat_capture = Some(Vec::new());
+                    self.harness_owner(|g| g.run_random_tick_op(parsed))?;
+                    let messages = self.chat_capture.take().unwrap_or_default();
+                    if parsed.record {
+                        let record = json!({
+                            "cmd": "#random_tick",
                             "messages": messages.iter().map(spans).collect::<Vec<_>>(),
                             "results": [],
                         });
@@ -799,6 +842,12 @@ impl Game<'_> {
                         Ok(())
                     })?;
                 }
+                "release_item" => {
+                    self.harness_owner(|g| {
+                        g.release_using_item();
+                        Ok(())
+                    })?;
+                }
                 "frame_map_state" => {
                     // Read saved-map association and live decorations, not network delivery.
                     let uuid = u128::from_str_radix(
@@ -921,7 +970,7 @@ impl Game<'_> {
                         let directory = g.world_root.join("data/minecraft/maps");
                         let maps: Vec<_> = op["ids"].as_array().ok_or("map IDs")?.iter().map(|id| {
                             let path = directory.join(format!("{}.dat", id.as_i64().unwrap()));
-                            horizon_client::save::read_dat(&path).map(|root| {
+                            horizon_client::save::read_saved_dat(&path).map(|root| {
                                 let data = root.get("data").unwrap_or(&root);
                                 let number = |key| match data.get(key) {
                                     Some(Tag::Int(v)) => *v, Some(Tag::Byte(v)) => i32::from(*v), _ => 0,
@@ -935,7 +984,8 @@ impl Game<'_> {
                                     "byte_array_length": colors})
                             })
                         }).collect();
-                        let last = horizon_client::save::read_dat(&directory.join("last_id.dat"))
+                        let last =
+                            horizon_client::save::read_saved_dat(&directory.join("last_id.dat"))
                             .and_then(|tag| match tag.get("data").and_then(|d| d.get("map")) {
                                 Some(Tag::Int(v)) => Some(*v), _ => None,
                             });
@@ -1139,6 +1189,22 @@ impl Game<'_> {
                         .as_ref()
                         .ok_or("command harness: no server")?
                         .owner;
+                    // The oracle's player has no connection, so a `/tp` never leaves it
+                    // waiting on a client. Let this guest's client accept the teleport
+                    // (handleAcceptTeleportPacket) on connection-only passes before it
+                    // clicks, since a click is refused while one is pending.
+                    while self.lan.as_ref().is_some_and(|h| {
+                        h.hub
+                            .guests
+                            .iter()
+                            .any(|g| g.uuid == owner && g.awaiting_teleport.is_some())
+                    }) {
+                        self.tick_server(true)?;
+                        if Instant::now() > deadline {
+                            return Err("command harness: owner never accepted its teleport".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                     self.in_owner_level(|g| -> Result<()> {
                         let conn = g
                             .lan
@@ -1266,4 +1332,86 @@ impl Game<'_> {
         std::fs::write(output, out)?;
         Ok(())
     }
+
+    fn run_random_tick_op(&mut self, parsed: RandomTickOp) -> Result<()> {
+        // Sampled single-position kernel from `ServerLevel.tickChunk` only
+        // (excludes tick scheduling, random-tick selection, and precipitation).
+        let saved = parsed.seed.map(|seed| {
+            std::mem::replace(
+                &mut self.world.random,
+                horizon_core::random::LevelRandom::for_level(
+                    horizon_core::random::LegacyRandom::new(seed),
+                ),
+            )
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.with_level(|b, level, ticks| {
+                for _ in 0..parsed.n {
+                    b.random_tick(level, ticks, parsed.pos);
+                }
+            });
+        }));
+        if let Some(saved) = saved {
+            self.world.random = saved;
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        self.process_level_events()
+    }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RandomTickOp {
+    pos: horizon_core::position::BlockPos,
+    n: usize,
+    seed: Option<i64>,
+    record: bool,
+}
+
+fn parse_random_tick_op(op: &Value) -> Result<RandomTickOp> {
+    let coords = op
+        .get("pos")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() == 3)
+        .ok_or("random_tick: pos must be a 3-integer array")?;
+    let parse_coord = |index: usize, min: i64, max: i64| -> Result<i32> {
+        let value = coords[index]
+            .as_i64()
+            .ok_or_else(|| format!("random_tick.pos[{index}] must be an integer"))?;
+        if !(min..=max).contains(&value) {
+            return Err(
+                format!("random_tick.pos[{index}] out of range [{min}, {max}]: {value}").into(),
+            );
+        }
+        Ok(value as i32)
+    };
+    let x = parse_coord(0, -30_000_000, 30_000_000)?;
+    let y = parse_coord(1, -2032, 2031)?;
+    let z = parse_coord(2, -30_000_000, 30_000_000)?;
+    let n = match op.get("n") {
+        None => 1,
+        Some(v) => {
+            let count = v.as_i64().ok_or("random_tick.n must be an integer")?;
+            if !(0..=4096).contains(&count) {
+                return Err(format!("random_tick.n out of range [0, 4096]: {count}").into());
+            }
+            count as usize
+        }
+    };
+    let seed = match op.get("seed") {
+        None => None,
+        Some(v) => Some(v.as_i64().ok_or("random_tick.seed must be an integer")?),
+    };
+    let record = op["record"].as_bool() == Some(true);
+    Ok(RandomTickOp {
+        pos: horizon_core::position::BlockPos::new(x, y, z),
+        n,
+        seed,
+        record,
+    })
+}
+
+#[cfg(test)]
+#[path = "command_harness/tests.rs"]
+mod tests;

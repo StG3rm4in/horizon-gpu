@@ -5,11 +5,13 @@ use horizon_core::nbt::Tag;
 use serde_json::Value;
 use std::collections::BTreeSet;
 fn id(raw: &str) -> String {
-    if raw.contains(':') {
-        raw.to_owned()
-    } else {
-        format!("minecraft:{raw}")
-    }
+    horizon_world::datafix::dynamic::namespaced(raw)
+}
+/// `Identifier.parse` then the namespace-stripped path, for dispatch on the
+/// vanilla source and component types.
+pub(super) fn kind(raw: &str) -> String {
+    let name = horizon_world::datafix::dynamic::namespaced(raw);
+    name.strip_prefix("minecraft:").unwrap_or(&name).to_owned()
 }
 /// `LimitSlotSource`'s limit is `Codec.INT`: any number's `Number.intValue()`,
 /// so a pack's `2.5` and a command's `2.5d` both select two slots.
@@ -86,11 +88,8 @@ pub(in crate::game) fn expand(store: &DataStore, source: &Value) -> Result<Value
                 .map(Value::Array);
         }
         let mut value = source.clone();
-        let kind = source["type"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_start_matches("minecraft:");
-        match kind {
+        let source_kind = kind(source["type"].as_str().unwrap_or_default());
+        match source_kind.as_str() {
             "group" => {
                 let terms = &source["terms"];
                 // GroupSlotSource's terms are a holder set: a `#tag`, a list,
@@ -109,6 +108,59 @@ pub(in crate::game) fn expand(store: &DataStore, source: &Value) -> Result<Value
         Ok(value)
     }
     resolve(store, source, &mut BTreeSet::new())
+}
+/// Check that every holder `source` names resolves, without expanding it: each
+/// source id and tag is walked once, so a chain of groups naming the next source
+/// twice stays linear. The same unknown and recursive references as [`expand`].
+pub(in crate::game) fn check_references(
+    store: &DataStore,
+    source: &Value,
+    active: &mut BTreeSet<String>,
+    checked: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if let Some(name) = source.as_str() {
+        if let Some(tag) = name.strip_prefix('#') {
+            let tag = format!("#{}", id(tag));
+            if checked.contains(&tag) {
+                return Ok(());
+            }
+            for name in store.slot_source_tag(&tag[1..])? {
+                check_references(store, &Value::String(name), active, checked)?;
+            }
+            checked.insert(tag);
+            return Ok(());
+        }
+        let name = id(name);
+        if checked.contains(&name) {
+            return Ok(());
+        }
+        if !active.insert(name.clone()) {
+            return Err(format!("Recursive slot source {name}"));
+        }
+        let result = store
+            .slot_sources
+            .get(&name)
+            .ok_or_else(|| format!("Unknown slot source {name}"))
+            .and_then(|s| check_references(store, s, active, checked));
+        active.remove(&name);
+        if result.is_ok() {
+            checked.insert(name);
+        }
+        return result;
+    }
+    if let Some(terms) = source.as_array() {
+        return terms
+            .iter()
+            .try_for_each(|s| check_references(store, s, active, checked));
+    }
+    let source_kind = kind(source["type"].as_str().unwrap_or_default());
+    match source_kind.as_str() {
+        "group" => check_references(store, &source["terms"], active, checked),
+        "contents" | "filtered" | "limit_slots" => {
+            check_references(store, &source["slot_source"], active, checked)
+        }
+        _ => Ok(()),
+    }
 }
 impl Game<'_> {
     /// Literal ranges retain priority; all remaining consumers resolve the same holder snapshot.
@@ -185,5 +237,69 @@ mod tests {
             json!({"type":"limit_slots","limit":1,"slot_source":"t:cycle"}),
         );
         assert!(expand(&store, &json!("t:cycle")).is_err());
+    }
+
+    /// `Identifier.parse` accepts a leading colon as the default namespace; both
+    /// source references and source types use the same parser.
+    #[test]
+    fn leading_colon_source_names_use_the_default_namespace() {
+        assert_eq!(id(":range"), "minecraft:range");
+        assert_eq!(kind(":group"), "group");
+        let mut store = DataStore::default();
+        store.slot_sources.insert(
+            "minecraft:range".into(),
+            json!({"type":":slot_range","source":"this","slots":"weapon.mainhand"}),
+        );
+        let range = json!({"type":":slot_range","source":"this","slots":"weapon.mainhand"});
+        assert_eq!(expand(&store, &json!(":range")).unwrap(), range);
+        assert_eq!(
+            expand(&store, &json!({"type":":group","terms":":range"})).unwrap(),
+            json!({"type":":group","terms":[range]})
+        );
+        assert_eq!(
+            check_references(
+                &store,
+                &json!({"type":":group","terms":":absent"}),
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            ),
+            Err("Unknown slot source minecraft:absent".into())
+        );
+    }
+
+    /// A load checks every source; a chain of groups naming the next source twice
+    /// expands to 2^n leaves, but its references are walked once each.
+    #[test]
+    fn checking_a_doubling_chain_walks_each_source_once() {
+        let mut store = DataStore::default();
+        let depth = 64;
+        for i in 0..depth {
+            let next = format!("t:s{}", i + 1);
+            store.slot_sources.insert(
+                format!("t:s{i}"),
+                json!({"type":"group","terms":[next, next]}),
+            );
+        }
+        let check = |store: &DataStore| {
+            check_references(
+                store,
+                &json!("t:s0"),
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            )
+        };
+        assert_eq!(
+            check(&store),
+            Err(format!("Unknown slot source t:s{depth}"))
+        );
+        store.slot_sources.insert(
+            format!("t:s{depth}"),
+            json!({"type":"slot_range","slots":"container.0"}),
+        );
+        assert_eq!(check(&store), Ok(()));
+        store
+            .slot_sources
+            .insert(format!("t:s{depth}"), json!("t:s0"));
+        assert_eq!(check(&store), Err("Recursive slot source t:s0".into()));
     }
 }

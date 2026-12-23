@@ -56,7 +56,7 @@ turn added before the move:
 - A jump sets the vertical velocity to the jump power: the jump strength times the block's jump
   factor (at most 1), plus 0.1 per Jump Boost level. A sprinting jump adds 0.2 horizontally, a
   ridden horse's jump 0.4 forward, a ridden camel's dash `22.2222 * movement speed` along its look
-  and 0.6 up (`Camel.executeRidersJump`).
+  and `1.4285 *` its jump power up (`Camel.executeRidersJump`).
 - `speed` is at most `max(|speed now|, modifier * max(walk, fly))`: the move control's value from
   this turn, or the one it left last turn when it doesn't run. `modifier` is the largest of the
   current move and navigation modifiers and `MAX_SPEED_MODIFIER` = 4.0. Audit of the vanilla
@@ -101,6 +101,24 @@ its motion, is a second place of the pet's island (`Away`), with its reads aroun
 joins the mobs near its owner and no mob between. A pet whose owner isn't in this level gets no
 such place: it cannot teleport. The resource-backed regression teleports a wolf, a cat and a
 parrot from one herd to their owner in the next, with the third herd in a group of its own.
+
+## A cat's morning gift and the world border
+
+`CatRelaxOnOwnerGoal.giveMorningGift` moves a tame cat with `Entity.randomTeleport`, up to 5 blocks
+from the corner of a block on each horizontal axis, then down to the first ground: 6 blocks more of
+reach (`GIFT_HOP`) and a body down to `i32::MIN`, for every tame cat. The block is the cat's own, or
+its lead holder's while it is leashed: the places where the holder can stand (`holder_places`; a mob
+that holds the lead may have had its turn, so its own motion counts) are places of the cat's island
+too (`Away`).
+
+`Entity.randomTeleport` clamps its target into the world border first. A mob that stands outside the
+border lands at the border's edge, however far that is, so a mob that can teleport this way (an
+enderman, a teleporting meal, a tame cat) has one more place there when its body crosses the border
+(`clamped_to_border`).
+
+## Villager points of interest
+
+A villager's claims are the points it already holds (its snapshot's `job`, `bed`, `potential_job` and `meeting`, at any distance) plus the POI blocks it could claim this tick: acquisition (`pois_in_range`) searches the world's POI index within 48 blocks (`POI_CLAIM`), so the planner enumerates those blocks (`villager_brain::pois_in_block_box`) once per column of villagers and claims their points, not the whole 48-block box around every villager. With no POI block in range a villager claims nothing and joins no village reader, so herds of villagers with no beds or job blocks tick apart however far a reader's village reads reach (#15519). A column too wide to enumerate (a teleporting meal's body reaches the world's floor) keeps the whole acquisition box instead.
 
 ## Teleport consumables
 
@@ -192,7 +210,9 @@ turns' new RNGs (`in_seed_order`) and the lookups by id.
 A capture (`horizon-ctl profile`, `/profiler`) counts every tick of the loop under `mob_islands.ticks`, labelled
 `verdict`: `grouped`, or the rule that kept the tick serial: `one_lane`, `mods_hook_turns`, `few_mobs`
 (under 256 mobs in the loop), `repeating_seeds`, `mod_effect`, `few_ticking`, `over_budget`, `one_island` (one island holds more than
-three quarters of the ticking mobs) and `one_group`, or one of four that say a reach has no finite bound, which keeps every mob of the level
+three quarters of the ticking mobs), `one_group`, `host_hooks` (a mod hears something the borrowed loop asks the game
+between two turns), `off_level` (a rider whose vehicle left the level), `pending_pushes` (left by a pass that
+stopped), `meal` (a fox about to eat, which can stop its turn) and `cloud_doses` (see below), or one of four that say a reach has no finite bound, which keeps every mob of the level
 serial: `unbounded_state` (a mob's position or velocity is not finite), `unbounded_locomotion`,
 `unbounded_meal` and `unbounded_lists`. The server log names the first such mob, once a minute. The gauges `mob_islands.ticking`, `.islands` and
 `.largest_island` hold what the last plan that got that far found. Read them with
@@ -202,25 +222,28 @@ serial: `unbounded_state` (a mob's position or velocity is not finite), `unbound
 
 What a mod can run in a mob's turn: the hooks of its tick, `native_living_change_target`,
 `native_living_heal`, `native_living_breathe`, `native_living_drown`, `native_living_fall`,
-`native_living_death_message`, `native_living_incoming_damage`, `native_living_damage_pre` and
-`native_living_knockback`; the hooks of its move, `native_trample` (farmland it falls on),
+`native_living_death_message`, `native_living_incoming_damage`, `native_living_death_protection`,
+`native_living_damage_pre` and `native_living_knockback`; `native_mob_effect_expired`, whose answer may
+keep the effect; the hooks of its move, `native_entity_move` (the gate that arms it), `native_trample`
+(farmland it falls on),
 `native_block_step_on` (a content mod's block it touches), and the block parts it asks there,
-`native_fall_on`, `native_bounce_on` and `native_entity_inside` (the block it lands on, the one it
-bounces off, and the ones its sweep crosses); the physics of that move,
+`native_fall_on`, `native_bounce_on`, `native_bounce_restitution` and `native_entity_inside` (the block
+it lands on, the one it bounces off and how much that one gives back, and the ones its sweep crosses);
+the physics of that move,
 `native_friction`, `native_block_speed_factor`, `native_block_jump_factor`, `native_is_ladder`,
 `native_makes_open_trapdoor_above_climbable`, `native_living_speed`, `native_living_jump_power`,
-`native_living_flying_speed`, `native_fluid_flow` and `native_sound_type` (the surface under it,
+`native_living_flying_speed`, `native_fluid_flow`, `native_sound_type` and `native_sound_type_v2` (the surface under it,
 the speeds it travels with, the fluid that pushes it, the ladder it climbs and the sound its step
 makes); the questions its AI asks while it ticks, `native_block_path_type` and
 `native_adjacent_block_path_type` (how it types the blocks of the path it finds),
 `native_living_visibility` and `native_enderman_anger` (what may see it, and an enderman a mod
 keeps calm), and `native_can_entity_destroy` and `native_entity_mob_griefing` (what it may break,
 and whether it may change the world at all); `native_ender_entity_teleport` (an enderman's or a
-shulker's own teleport, in its AI step); a content mod effect's ticks; and the two it calls without
-waiting, `native_living_jump` and `native_living_damage_post`. The parallel build finds which using
+shulker's own teleport, in its AI step); a content mod effect's ticks; and the three it calls without
+waiting, `native_living_jump`, `native_living_jump_velocity` and `native_living_damage_post`. The parallel build finds which using
 its static scanner: the loop stays serial when a mixin injects into one of those hook points, into
 any other function of a module a turn can reach, or a trait package defines a function named for a
-hook the turn waits on (all but the last two). The rule for modules: a target lies outside a turn
+hook the turn waits on (all but the last three). The rule for modules: a target lies outside a turn
 only when it names a module inside the window's own drawing — the renderer, the HUD, widgets and
 shared screen drawing, the options screens — or inside the wire's codecs, framing and packets.
 The rest of the render crate lies inside: a turn reads its world data, collides through it and
@@ -229,9 +252,18 @@ mixin there, like one into any module the scanner cannot place, keeps the tick s
 side to err on: an unknown module costs parallelism, a module the turn does run would cost the
 order of the simulation. A game built without that finding, with trait mods, stays
 serial too. While no mod hooks, grouped turns skip the hooks that hand something back (no mod
-listens) and keep the two notifications, which the server thread tells at the join, ordered by
+listens) and keep the notifications, which the server thread tells at the join, ordered by
 turn. A mob carrying a content mod's effect keeps the tick serial while mods
 are loaded. The entity tick Pre's cancellations are heard before the loop and passed to every group.
+
+A lingering potion cloud doses its mobs at its own place in the join order (#12183): a cloud
+that joined before some of the loop's mobs doses before the turn of the first of them, every mob
+in its box, whatever their island. A tick with such a dose runs serially. A cloud that joined after
+every mob doses after the loop, so its dose does not keep the tick serial (another rule still can).
+
+Region games (`[regions]`, `game/runtime/regions.rs`) tick on threads of their own at once. Each asks for its
+islands in the one helper pool, which serves one scope at a time (`parallel::helper_scope`): two regions' mob loops
+run in groups one after the other, never mixed.
 
 The tick profiler samples on whichever thread runs a mob: each helper samples for whoever
 samples on the server thread, into its own sums, which join the server thread's when it ends.
@@ -268,6 +300,8 @@ Audited by grepping position writes, `teleport`, `set_pos` and `move_to` under `
 
 - Enderman and shulker teleports (`jump`) and the hurt-time teleports in `ai.rs`: margins.
 - `tame::teleport_to_owner`: the owner's destination box above.
+- `tame::give_morning_gift`: the cat's hop above.
+- `living::random_teleport`'s clamp into the world border: the edge above.
 - Teleporting meals: the consumable reach above.
 - Motion: `travel`, vex `noPhysics` travel, turtle and bat adjustments: the velocity reach and
   the locomotion bound.

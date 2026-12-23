@@ -1,0 +1,3 @@
+# The leaves' distance table against the tag and the properties, over every block state: #[ignore = "daily"] in its
+# source, run once a day in the daily run, where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted.
+horizon-world level::tests::the_leaf_distance_table_answers_as_the_tag_and_properties lib daily resources

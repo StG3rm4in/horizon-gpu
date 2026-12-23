@@ -79,18 +79,19 @@ impl Game<'_> {
                 let seat = aboard.iter().position(|&k| k == i).unwrap_or(0);
                 (seat, aboard.len())
             };
-            let (seat, count) = if self.persist.off_level.is_empty() {
-                (seat, count)
-            } else {
-                let seats = self.seated_passengers(v);
-                (
-                    seats
-                        .iter()
-                        .position(|&(_, id, _)| id == self.mobs[i].id)
-                        .unwrap_or(seat),
-                    seats.len(),
-                )
-            };
+            let (seat, count) =
+                if self.persist.off_level.is_empty() && self.general_riders(v).next().is_none() {
+                    (seat, count)
+                } else {
+                    let seats = self.seated_passengers(v);
+                    (
+                        seats
+                            .iter()
+                            .position(|&(_, id, _)| id == self.mobs[i].id)
+                            .unwrap_or(seat),
+                        seats.len(),
+                    )
+                };
             place = (seat, count);
         }
         if declared {
@@ -116,14 +117,15 @@ impl Game<'_> {
             let player_aboard = vehicle.rider.is_some() || self.riding == Some(v);
             let seat = usize::from(player_aboard)
                 + self.mobs[..i].iter().filter(|r| r.mount == Some(v)).count();
-            let seat = if self.persist.off_level.is_empty() {
-                seat
-            } else {
-                self.seated_passengers(v)
-                    .iter()
-                    .position(|&(_, id, _)| id == self.mobs[i].id)
-                    .unwrap_or(seat)
-            };
+            let seat =
+                if self.persist.off_level.is_empty() && self.general_riders(v).next().is_none() {
+                    seat
+                } else {
+                    self.seated_passengers(v)
+                        .iter()
+                        .position(|&(_, id, _)| id == self.mobs[i].id)
+                        .unwrap_or(seat)
+                };
             place = (seat, 1);
         }
         let attach = Self::mob_passenger_attachment(vehicle, &self.mobs[i], place.0, place.1);

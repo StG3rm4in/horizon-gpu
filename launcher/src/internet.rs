@@ -21,6 +21,8 @@ pub(super) enum Event {
     /// An action finished: what to tell the player, and whether to read invites and policy again.
     Done(Result<String, String>),
     Invited(Result<Invite, String>),
+    /// Linux sign-in started, then failed (its password prompt, say): what to tell the player.
+    SignInFailed(String),
 }
 
 pub(super) struct Internet {
@@ -147,7 +149,21 @@ impl Launcher {
                 }
                 self.internet_load();
             }
+            Event::SignInFailed(message) => i.message = Some(Err(message)),
         }
+    }
+
+    /// Opens Tailscale (or, on Linux, starts its sign-in): a failure after the start, which
+    /// the start itself cannot return, arrives as [`Event::SignInFailed`].
+    fn start_tailscale(&mut self) -> Result<(), String> {
+        let (failed_tx, failed_rx) = std::sync::mpsc::channel();
+        let tx = self.internet.tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(message) = failed_rx.recv() {
+                let _ = tx.send(Event::SignInFailed(message));
+            }
+        });
+        tailscale::open_app(&failed_tx)
     }
 
     /// Reads the invitations and the access controls (needs the token and a running Tailscale).
@@ -315,7 +331,7 @@ impl Launcher {
                 let open = button("ts-open", "Open Tailscale", Kind::Secondary, &t)
                     .bg(t.plate)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Err(e) = tailscale::open_app() {
+                        if let Err(e) = this.start_tailscale() {
                             this.internet.message = Some(Err(e));
                         }
                         this.internet.read = None;
@@ -336,7 +352,7 @@ impl Launcher {
                         match &auth_url {
                             Some(url) => cx.open_url(url),
                             None => {
-                                if let Err(e) = tailscale::open_app() {
+                                if let Err(e) = this.start_tailscale() {
                                     this.internet.message = Some(Err(e));
                                 }
                             }
@@ -349,10 +365,10 @@ impl Launcher {
                         "Tailscale is installed. Sign in with your own account in Tailscale (Horizon never sees it), then come back here.",
                     )))
                     .when(cfg!(target_os = "linux"), |d| {
-                        d.child(line(trf(
-                            "On Linux, run `{cmd}` in a terminal and open the link it prints.",
-                            &[("cmd", tailscale::LINUX_LOGIN)],
-                        )))
+                        d.child(line(
+                            tr("On Linux, Sign in asks for your password to start Tailscale, then opens its sign-in page.")
+                                .into(),
+                        ))
                     })
                     .child(div().flex().gap(px(8.)).child(sign_in).child(check));
                 return self.internet_message(panel);
@@ -394,8 +410,6 @@ impl Launcher {
         panel = panel.child(where_);
         panel = panel.child(
             div()
-                .border_t_1()
-                .border_color(t.rule)
                 .pt(px(12.))
                 .flex()
                 .flex_col()
@@ -450,7 +464,7 @@ impl Launcher {
                 .child(act(
                     button("ts-open", "Open Tailscale", Kind::Secondary, t).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
-                            if let Err(e) = tailscale::open_app() {
+                            if let Err(e) = this.start_tailscale() {
                                 this.internet.message = Some(Err(e));
                             }
                             this.internet.read = None;
@@ -467,7 +481,7 @@ impl Launcher {
                             match &auth_url {
                                 Some(url) => cx.open_url(url),
                                 None => {
-                                    if let Err(e) = tailscale::open_app() {
+                                    if let Err(e) = this.start_tailscale() {
                                         this.internet.message = Some(Err(e));
                                     }
                                 }
@@ -487,6 +501,7 @@ impl Launcher {
                 let text = address.clone();
                 let copy = ui::icon_button(
                     "ts-copy",
+                    tr("Copy"),
                     if copied { "tick-02" } else { "copy-01" },
                     36.,
                     17.,
@@ -651,7 +666,7 @@ impl Launcher {
         }
         match self.internet.invites.clone() {
             Some(Ok(list)) if !list.is_empty() => {
-                let mut rows = div().flex().flex_col().border_t_1().border_color(t.rule);
+                let mut rows = div().flex().flex_col();
                 for (n, inv) in list.into_iter().enumerate() {
                     let who = match (&inv.accepted_by, &inv.email) {
                         (Some(by), _) => format!("Shared with {by}"),

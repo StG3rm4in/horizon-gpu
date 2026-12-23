@@ -24,7 +24,7 @@ use mod_api::{
 use std::{
     cell::Cell,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -43,9 +43,55 @@ pub enum CallClass {
 
 /// A group's linear memory when none of its mods declares one (`wasm_memory_mib`): 1 GiB.
 pub(crate) const DEFAULT_GROUP_MEMORY_MIB: u32 = 1024;
-/// What the host copies of a guest's log line, length prefix included: the rest is dropped, so a
-/// guest cannot make the host copy and log its whole memory.
-const MAX_LOG_INPUT: usize = 4 + 4096;
+/// What the host copies of a guest's log line, its level byte and length prefix included: the
+/// rest is dropped, so a guest cannot make the host copy and log its whole memory.
+const MAX_LOG_INPUT: usize = 5 + 4096;
+
+/// Decodes a `HOST_LOG` payload into its level and text: a leading level byte (1..=5) marks
+/// this game's guests'; a bare string is what they sent before it, logged at error. A length
+/// field matching the payload confirms the level byte, so a legacy string whose length low
+/// byte happens to be 1..=5 is not mistaken for one. A truncated line keeps its head as
+/// best-effort text at error level.
+pub(crate) fn host_log_line(
+    input: &[u8],
+    truncated: bool,
+) -> Result<(log::Level, String), wasmtime::Error> {
+    let levelled = input.first().is_some_and(|b| (1..=5).contains(b))
+        && (truncated
+            || input.len() >= 5
+                && u32::from_le_bytes(input[1..5].try_into().expect("a fixed-size slice"))
+                    as usize
+                    == input.len() - 5);
+    let (level, head) = if levelled {
+        (input[0], &input[1..])
+    } else {
+        (1, input)
+    };
+    if truncated {
+        // Only the head was copied: keep what of it is text, as the line is best-effort.
+        let text = head.get(4..).unwrap_or_default();
+        let text = String::from_utf8_lossy(text);
+        return Ok((
+            log::Level::Error,
+            format!("{} ... (truncated)", text.trim_end_matches('\u{FFFD}')),
+        ));
+    }
+    let mut reader = Reader::new(head);
+    let message: String = reader.take()?;
+    if !reader.rest().is_empty() {
+        return Err(WireError::Trailing.into());
+    }
+    Ok((
+        match level {
+            1 => log::Level::Error,
+            2 => log::Level::Warn,
+            3 => log::Level::Info,
+            4 => log::Level::Debug,
+            _ => log::Level::Trace,
+        },
+        message,
+    ))
+}
 /// The function table's ceiling: references, a pointer each.
 const TABLE_ELEMENTS: usize = 1 << 20;
 
@@ -127,6 +173,8 @@ pub(crate) struct State {
     path: Vec<(Arc<str>, u32)>,
     refusals: std::collections::HashSet<String>,
     epoch_budget: u64,
+    call_cpu_start: Option<std::time::Duration>,
+    call_wall_start: Option<std::time::Instant>,
     group: usize,
     lending: Arc<AtomicUsize>,
 }
@@ -149,6 +197,8 @@ impl State {
             path: Vec::with_capacity(64),
             refusals: Default::default(),
             epoch_budget: 0,
+            call_cpu_start: None,
+            call_wall_start: None,
             group: 0,
             lending: Arc::default(),
         }
@@ -190,19 +240,143 @@ pub(crate) fn engine_config() -> wasmtime::Config {
     config
 }
 
+struct EpochState {
+    started: bool,
+    #[cfg(test)]
+    stopped: bool,
+    engines: Vec<wasmtime::EngineWeak>,
+    active_calls: usize,
+    #[cfg(test)]
+    ticks: u64,
+}
+
+/// Shared epoch ticker for all Wasm engines: parks idle on a condvar while no guest call is
+/// running, and ticks every 1 ms only while at least one [`EpochCallGuard`] is live.
+struct EpochTicker {
+    state: Mutex<EpochState>,
+    wake: Condvar,
+}
+
+static EPOCH_TICKER: EpochTicker = EpochTicker::new();
+
+impl EpochTicker {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(EpochState {
+                started: false,
+                #[cfg(test)]
+                stopped: false,
+                engines: Vec::new(),
+                active_calls: 0,
+                #[cfg(test)]
+                ticks: 0,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn register(&'static self, engine: &Engine) -> std::io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.engines.retain(|weak| weak.upgrade().is_some());
+        state.engines.push(engine.weak());
+        if !state.started {
+            std::thread::Builder::new()
+                .name("wasm epoch".into())
+                .spawn(move || self.run())?;
+            state.started = true;
+        }
+        Ok(())
+    }
+
+    fn run(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            while state.active_calls == 0 {
+                #[cfg(test)]
+                if state.stopped {
+                    return;
+                }
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            let deadline = Instant::now() + Duration::from_millis(1);
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                #[cfg(test)]
+                if state.stopped {
+                    return;
+                }
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, wait_result) = self
+                    .wake
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if state.active_calls == 0 || wait_result.timed_out() {
+                    break;
+                }
+            }
+            #[cfg(test)]
+            if state.stopped {
+                return;
+            }
+            if state.active_calls == 0 {
+                continue;
+            }
+            state.engines.retain(|weak| {
+                let Some(engine) = weak.upgrade() else {
+                    return false;
+                };
+                engine.increment_epoch();
+                true
+            });
+            #[cfg(test)]
+            {
+                state.ticks = state.ticks.wrapping_add(1);
+            }
+        }
+    }
+
+    fn enter(&self) -> EpochCallGuard<'_> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_calls += 1;
+        if state.active_calls == 1 {
+            self.wake.notify_one();
+        }
+        EpochCallGuard { ticker: self }
+    }
+
+    #[cfg(test)]
+    fn ticks(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).ticks
+    }
+
+    #[cfg(test)]
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stopped = true;
+        self.wake.notify_one();
+    }
+}
+
+struct EpochCallGuard<'a> {
+    ticker: &'a EpochTicker,
+}
+
+impl Drop for EpochCallGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.ticker.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_calls -= 1;
+        if state.active_calls == 0 {
+            self.ticker.wake.notify_one();
+        }
+    }
+}
+
 pub(crate) fn engine() -> wasmtime::Result<Engine> {
     let config = engine_config();
     let engine = Engine::new(&config)?;
-    let weak = engine.weak();
-    std::thread::Builder::new()
-        .name("wasm epoch".into())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(1));
-                let Some(engine) = weak.upgrade() else { break };
-                engine.increment_epoch();
-            }
-        })?;
+    EPOCH_TICKER.register(&engine)?;
     Ok(engine)
 }
 
@@ -325,6 +499,44 @@ thread_local! {
 /// A test's budget for non-load calls in this process, in epoch ticks (about 1 ms each); 0 keeps
 /// a hook's 100. Process-wide: the calls it covers run on the game's own threads.
 pub(crate) static CALL_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const WALL_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(5);
+fn thread_cpu() -> Option<std::time::Duration> {
+    #[cfg(unix)]
+    {
+        let ts = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Some(std::time::Duration::new(
+            ts.tv_sec.max(0) as u64,
+            ts.tv_nsec.max(0) as u32,
+        ))
+    }
+    #[cfg(windows)]
+    {
+        horizon_threads::thread_cpu()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+/// Whether a call past its epoch deadline may continue: hook budgets count
+/// thread CPU time, so a descheduled thread does not spend its budget, with a
+/// wall-clock backstop that interrupts at the next guest epoch check after a
+/// host call returns; it cannot end a synchronous host call while it is blocked.
+/// Load budgets and platforms without a thread CPU clock keep wall-time semantics.
+fn deadline_continue(
+    budget: u64,
+    cpu: Option<std::time::Duration>,
+    wall: std::time::Duration,
+) -> bool {
+    let budget_ms = std::time::Duration::from_millis(budget);
+    if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+        return wall < budget_ms;
+    }
+    match cpu {
+        Some(cpu) => cpu < budget_ms && wall < budget_ms.max(WALL_BACKSTOP),
+        None => wall < budget_ms,
+    }
+}
 fn note(reason: String) {
     LAST_REFUSAL.with(|last| *last.borrow_mut() = Some(reason));
 }
@@ -338,9 +550,15 @@ pub(crate) fn take_refusal() -> String {
 fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> String {
     let reason = match error.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) => {
-            format!(
-                "epoch deadline: the call ran past its budget of {budget} ticks (about {budget} ms)"
-            )
+            if budget == horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS {
+                format!(
+                    "epoch deadline: the call ran past its load budget of {budget} ms of wall time"
+                )
+            } else {
+                format!(
+                    "epoch deadline: the call ran past its budget of {budget} ms of thread CPU time or the wall-clock backstop"
+                )
+            }
         }
         Some(trap) => format!("{trap}"),
         None => format!("fault: {error:#}"),
@@ -365,11 +583,16 @@ fn fault_reason(error: &wasmtime::Error, budget: u64, limits: &mut Limits) -> St
 enum CallError {
     Refused(wasmtime::Error),
     Fault(wasmtime::Error),
+    /// The call ran and answered, but its answer could not be decoded as the
+    /// type the caller asked for. Kept apart from a refused call so a load
+    /// refusal can describe the answer as broken, not the call as failed.
+    Undecodable(WireError),
 }
 impl CallError {
     fn into_error(self) -> wasmtime::Error {
         match self {
             Self::Refused(error) | Self::Fault(error) => error,
+            Self::Undecodable(error) => error.into(),
         }
     }
 }
@@ -377,6 +600,33 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(error) | Self::Fault(error) => write!(f, "{error:#}"),
+            Self::Undecodable(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// Why a load-time call produced no answer, for the refusal that names it.
+/// `call` flattens both into `None` for runtime dispatch; loading keeps the
+/// category so it does not tell a broken mod to rebuild as if it were outdated.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoadCallFailure {
+    /// The call itself trapped, was refused, busy or absent. The message is why.
+    Failed(String),
+    /// The call answered, but the answer failed to decode. The message is the decode error.
+    Undecodable(String),
+}
+
+/// How a call ended, before `call` flattens every failure to `None`.
+enum CallOutcome<R> {
+    Answered(R),
+    Failed(String),
+    Undecodable(String),
+}
+impl<R> CallOutcome<R> {
+    fn into_option(self) -> Option<R> {
+        match self {
+            Self::Answered(value) => Some(value),
+            Self::Failed(_) | Self::Undecodable(_) => None,
         }
     }
 }
@@ -511,7 +761,7 @@ impl WeakWasmMod {
             },
         );
         match result {
-            Ok(Some(())) => {}
+            Ok(CallOutcome::Answered(())) => {}
             Err(_) => {
                 // The guest never received the preparation.
                 let mut slots = self.prepared.lock().unwrap_or_else(|e| e.into_inner());
@@ -520,7 +770,7 @@ impl WeakWasmMod {
                 pending.committed = true;
                 return None;
             }
-            Ok(None) => return None,
+            Ok(CallOutcome::Failed(_) | CallOutcome::Undecodable(_)) => return None,
         }
         pending.committed = true;
         Some(token)
@@ -562,9 +812,9 @@ impl WeakWasmMod {
             },
             |r| r.take::<()>(),
         ) {
-            Ok(Some(())) => module.finish_prepared_release(slot),
+            Ok(CallOutcome::Answered(())) => module.finish_prepared_release(slot),
             Err(_) => self.prepared_releases.push((slot, generation)),
-            Ok(None) => module.disable(),
+            Ok(CallOutcome::Failed(_) | CallOutcome::Undecodable(_)) => module.disable(),
         }
     }
     /// Refusals answer unavailable without stopping the group; faults stop all members.
@@ -594,7 +844,7 @@ impl WeakWasmMod {
         match module.try_call(CallMode::Payload, frame, id, handler, args, reply) {
             Err(Busy::Payload(holder)) => Err(holder),
             Err(Busy::Refused) => Ok(None),
-            Ok(answer) => Ok(answer),
+            Ok(outcome) => Ok(outcome.into_option()),
         }
     }
 
@@ -827,23 +1077,11 @@ fn host(
             .map(|_| ())
             .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))
     } else if id == mod_api::wire::HOST_LOG {
-        let message = if truncated {
-            // Only the head was copied: keep what of it is text, as the line is best-effort.
-            let text = input.get(4..).unwrap_or_default();
-            let text = String::from_utf8_lossy(text);
-            format!("{} ... (truncated)", text.trim_end_matches('\u{FFFD}'))
-        } else {
-            let mut reader = Reader::new(&input);
-            let message: String = reader.take()?;
-            if !reader.rest().is_empty() {
-                return Err(WireError::Trailing.into());
-            }
-            message
-        };
+        let (level, message) = host_log_line(&input, truncated)?;
         // Release the Cx borrow before entering a possibly reentrant logger.
         let module = unsafe { (&*cx).module.as_ref().map(|module| module.id.clone()) }
             .ok_or_else(|| wasmtime::Error::msg("no calling module"))?;
-        log::error!("wasm mod {module}: {message}");
+        log::log!(level, "wasm mod {module}: {message}");
         Ok(())
     } else {
         // SAFETY: Cx is boxed and stable; serve must release its frame borrows before
@@ -959,44 +1197,82 @@ impl WasmMod {
         let mut store = Store::new(engine, State::new(limits));
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
-        let mut armed = false;
+        store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+        store.data_mut().call_cpu_start = thread_cpu();
+        store.data_mut().call_wall_start = Some(std::time::Instant::now());
+        store.epoch_deadline_callback(|state| {
+            let budget = state.data().epoch_budget;
+            let Some(wall_start) = state.data().call_wall_start else {
+                return Ok(wasmtime::UpdateDeadline::Interrupt);
+            };
+            let cpu = match (state.data().call_cpu_start, thread_cpu()) {
+                (Some(start), Some(now)) => Some(now.saturating_sub(start)),
+                _ => None,
+            };
+            let in_budget = deadline_continue(budget, cpu, wall_start.elapsed());
+            Ok(if in_budget {
+                wasmtime::UpdateDeadline::Continue(1)
+            } else {
+                wasmtime::UpdateDeadline::Interrupt
+            })
+        });
+        let mut epoch_guard = None;
         // Each API call is its own import, linked by name: what the group imports, and the
         // first import this game changed or doesn't have.
         let mut imported = std::collections::BTreeSet::new();
         let mut unlinked = None;
-        let mut group = Group::link_cached_with(store, members, cache, |store, module, name| {
-            // Compilation is not guest execution and must not consume its load deadline.
-            if !armed {
-                store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
-                armed = true;
-            }
+        let compiled = |store: &mut Store<State>| {
+            // Compilation is not guest execution. Arm before instantiation so even
+            // an import-less group's constructors run under the load deadline.
+            store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
+            store.data_mut().epoch_budget = horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS;
+            store.data_mut().call_cpu_start = thread_cpu();
+            store.data_mut().call_wall_start = Some(std::time::Instant::now());
+            epoch_guard = Some(EPOCH_TICKER.enter());
+        };
+        let resolve = |store: &mut Store<State>, module: &str, name: &str| {
             if module != "horizon" {
                 return None;
             }
             match name {
                 "host" => Some(Extern::Func(Func::wrap(store, control))),
                 "host_reply" => Some(Extern::Func(Func::wrap(store, host_reply))),
-                name => match crate::boundary::import_by_name(name) {
-                    Ok(id) => {
-                        imported.insert(crate::calls::key(name).to_owned());
-                        Some(Extern::Func(Func::wrap(
-                            store,
-                            move |caller: Caller<'_, State>, ptr, len, out, cap| {
-                                host(caller, id, ptr, len, out, cap)
-                            },
-                        )))
-                    }
-                    Err(changed) => {
-                        unlinked.get_or_insert(Refusal::Call {
-                            call: crate::calls::key(name).to_owned(),
-                            changed,
+                name => {
+                    let key = crate::calls::key(name);
+                    if horizon_mod_package::manifest::WASM_DENIED_CALLS.contains(&key) {
+                        // Refuse Wasm binaries that import denied host calls (e.g. clipboard calls
+                        // whose older SDK widgets' Cut ignores `set_clipboard_text`'s result and
+                        // deletes the selection). The current SDK omits them on wasm, so a rebuild
+                        // drops them.
+                        unlinked.get_or_insert(Refusal::Denied {
+                            call: key.to_owned(),
                         });
-                        None
+                        return None;
                     }
-                },
+                    match crate::boundary::import_by_name(name) {
+                        Ok(id) => {
+                            imported.insert(key.to_owned());
+                            Some(Extern::Func(Func::wrap(
+                                store,
+                                move |caller: Caller<'_, State>, ptr, len, out, cap| {
+                                    host(caller, id, ptr, len, out, cap)
+                                },
+                            )))
+                        }
+                        Err(changed) => {
+                            unlinked.get_or_insert(Refusal::Call {
+                                call: key.to_owned(),
+                                changed,
+                            });
+                            None
+                        }
+                    }
+                }
             }
-        })
-        .map_err(|error| unlinked.take().unwrap_or_else(|| Refusal::from_link(error)))?;
+        };
+        let mut group = Group::link_cached_with(store, members, cache, compiled, resolve)
+            .map_err(|error| unlinked.take().unwrap_or_else(|| Refusal::from_link(error)))?;
+        let _epoch_guard = epoch_guard;
         group.store.data_mut().memory = Some(group.memory);
         let mut exports = Vec::new();
         // Every mod of a group shares its memory and std: they must agree exactly.
@@ -1095,7 +1371,35 @@ impl WasmMod {
     ) -> Option<R> {
         self.try_call(CallMode::Ordinary(class), frame, id, handler, args, reply)
             .ok()
-            .flatten()
+            .and_then(CallOutcome::into_option)
+    }
+
+    /// A load-time call (`CallClass::Load`) that keeps why it produced no answer:
+    /// a trapped or refused call apart from an answer that fails to decode.
+    pub(crate) fn call_at_load<R>(
+        &self,
+        frame: Frame,
+        id: u32,
+        args: impl FnOnce(&mut Writer),
+        reply: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
+    ) -> Result<R, LoadCallFailure> {
+        match self.try_call(
+            CallMode::Ordinary(CallClass::Load),
+            frame,
+            id,
+            None,
+            args,
+            reply,
+        ) {
+            Ok(CallOutcome::Answered(value)) => Ok(value),
+            Ok(CallOutcome::Failed(why)) => Err(LoadCallFailure::Failed(why)),
+            Ok(CallOutcome::Undecodable(why)) => Err(LoadCallFailure::Undecodable(why)),
+            Err(Busy::Refused) => Err(LoadCallFailure::Failed(take_refusal())),
+            Err(Busy::Payload(holder)) => Err(LoadCallFailure::Failed(format!(
+                "its group is busy: held by mod {} export {} on thread {} for {} ms",
+                holder.owner, holder.export, holder.thread, holder.held_millis
+            ))),
+        }
     }
 
     fn try_call<R>(
@@ -1106,7 +1410,7 @@ impl WasmMod {
         handler: Option<Id>,
         args: impl FnOnce(&mut Writer),
         reply: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
-    ) -> Result<Option<R>, Busy> {
+    ) -> Result<CallOutcome<R>, Busy> {
         let (class, payload) = match mode {
             CallMode::Ordinary(class) => (class, false),
             CallMode::Payload => (CallClass::Callback, true),
@@ -1115,17 +1419,20 @@ impl WasmMod {
         // guards. Their destructors must not reenter the still-lent guest.
         if std::thread::panicking() {
             self.disable();
-            note("called while the thread unwinds".into());
-            return Ok(None);
+            let why = "called while the thread unwinds".to_owned();
+            note(why.clone());
+            return Ok(CallOutcome::Failed(why));
         }
         if let Err(error) = horizon_guest_stack::check_current() {
             log::error!("wasm mod {}: {error}", self.mod_id());
-            note(error.into());
-            return Ok(None);
+            let why: String = error.into();
+            note(why.clone());
+            return Ok(CallOutcome::Failed(why));
         }
         if self.running.poisoned.load(Ordering::Relaxed) {
-            note("its group has stopped after an earlier fault".into());
-            return Ok(None);
+            let why = "its group has stopped after an earlier fault".to_owned();
+            note(why.clone());
+            return Ok(CallOutcome::Failed(why));
         }
         let key = Arc::as_ptr(&self.running) as usize;
         // A synchronous import can call any provider/handler, not just a named
@@ -1212,6 +1519,10 @@ impl WasmMod {
                 };
                 store.set_epoch_deadline(budget);
                 store.data_mut().epoch_budget = budget;
+                if top {
+                    store.data_mut().call_cpu_start = thread_cpu();
+                    store.data_mut().call_wall_start = Some(Instant::now());
+                }
                 store.as_context_mut()
             }
         };
@@ -1219,8 +1530,9 @@ impl WasmMod {
             if store.data().depth == 0 {
                 drop(std::mem::take(&mut store.data_mut().cx.held));
             }
-            note("its group has stopped after an earlier fault".into());
-            return Ok(None);
+            let why = "its group has stopped after an earlier fault".to_owned();
+            note(why.clone());
+            return Ok(CallOutcome::Failed(why));
         }
         let budget = store.data().epoch_budget;
         let depth = store.data().depth + 1;
@@ -1229,8 +1541,9 @@ impl WasmMod {
             if store.data_mut().refusals.insert(path.clone()) {
                 log::warn!("wasm depth refusal: {path}");
             }
-            note(format!("nested past depth 64: {path}"));
-            return Ok(None);
+            let why = format!("nested past depth 64: {path}");
+            note(why.clone());
+            return Ok(CallOutcome::Failed(why));
         }
         store.data_mut().depth = depth;
         if store.data().replies.len() <= depth {
@@ -1261,6 +1574,7 @@ impl WasmMod {
         // This guard unwinds before the resource scope, whose native destructors
         // must already see the group stopped.
         let panic_stop = PoisonOnPanic(&self.running.poisoned);
+        let epoch_guard = EPOCH_TICKER.enter();
         let result = (|| -> Result<R, CallError> {
             if top {
                 for (slot, generation) in self.prepared_releases.take() {
@@ -1300,12 +1614,13 @@ impl WasmMod {
             args(&mut w);
             self.invoke(&mut store, id, &w, &mut output)?;
             let mut r = Reader::new(&output);
-            let value = reply(&mut r)?;
+            let value = reply(&mut r).map_err(CallError::Undecodable)?;
             if !r.rest().is_empty() {
-                return Err(WireError::Trailing.into());
+                return Err(CallError::Undecodable(WireError::Trailing));
             }
             Ok(value)
         })();
+        drop(epoch_guard);
         store.data_mut().inputs[depth] = w;
         store.data_mut().outputs[depth] = output;
         // A failed guest release may leave retained state in the slot.
@@ -1331,16 +1646,22 @@ impl WasmMod {
             drop(panic_stop);
             drop(resources);
             drop(scope);
-            note(format!("{} was built before export {id}", self.id));
-            return Ok(None);
+            let why = format!("{} was built before export {id}", self.id);
+            note(why.clone());
+            return Ok(CallOutcome::Failed(why));
         }
         if result.is_err() {
             horizon_mod_runtime::dispatch_failures::record_dispatch_failure();
         }
         let first_failure = matches!(result, Err(CallError::Fault(_)))
             && !self.running.poisoned.swap(true, Ordering::Relaxed);
-        if let Err(CallError::Refused(error)) = &result {
-            let reason = format!("{} hook {id}: {error:#}", self.id);
+        let refused = match &result {
+            Err(CallError::Refused(error)) => Some(format!("{error:#}")),
+            Err(CallError::Undecodable(error)) => Some(error.to_string()),
+            _ => None,
+        };
+        if let Some(error) = refused {
+            let reason = format!("{} hook {id}: {error}", self.id);
             if store
                 .data_mut()
                 .refusals
@@ -1353,10 +1674,15 @@ impl WasmMod {
         drop(resources);
         drop(scope);
         match result {
-            Ok(value) => Ok(Some(value)),
+            Ok(value) => Ok(CallOutcome::Answered(value)),
             Err(CallError::Refused(e)) => {
-                note(format!("refused: {e:#}"));
-                Ok(None)
+                let why = format!("refused: {e:#}");
+                note(why.clone());
+                Ok(CallOutcome::Failed(why))
+            }
+            Err(CallError::Undecodable(e)) => {
+                note(format!("refused: {e}"));
+                Ok(CallOutcome::Undecodable(e.to_string()))
             }
             Err(CallError::Fault(e)) => {
                 let reason = fault.unwrap_or_default();
@@ -1366,8 +1692,8 @@ impl WasmMod {
                         self.id
                     );
                 }
-                note(reason);
-                Ok(None)
+                note(reason.clone());
+                Ok(CallOutcome::Failed(reason))
             }
         }
     }

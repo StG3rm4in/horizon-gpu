@@ -1,9 +1,17 @@
 //! The block phases of a level's tick (`ServerLevel.tick`): scheduled ticks, random ticks in the
 //! chunks the tickets simulate, block events and moving pistons (`tick_blocks`).
 use super::*;
+use horizon_core::jmath::Floor;
 
-/// How many chunks the random tick loop reads ahead of itself.
-const READ_AHEAD: usize = 8;
+/// The last [`Game::random_tick_chunks`] answer and what it was read from.
+#[derive(Default)]
+pub(super) struct TickingList {
+    /// The tickets' revision, the chunk map's membership revision and its touch cursor.
+    read: Option<(u64, u64, (u64, u64))>,
+    chunks: Vec<(i32, i32)>,
+    /// Changes each time `chunks` is made again; never shared by two lists.
+    generation: u64,
+}
 
 impl Game<'_> {
     /// ServerLevel.tick block phases: scheduled ticks, random ticks in the
@@ -22,24 +30,47 @@ impl Game<'_> {
         scratch: &mut TickScratch,
     ) -> Result<Option<usize>> {
         let mut laps = horizon_client::spans::laps();
+        // An aliased level's ticks are kept at their stored positions. The alias is given at level
+        // open; this only catches a world whose alias was swapped since (a test's).
+        if !self.block_ticks.alias().same(self.world.chunks.alias()) {
+            self.block_ticks
+                .set_alias(self.world.chunks.alias().clone());
+        }
+        // Due ticks run at the alias the players are at (`Ticks::in_view`).
+        let viewers = self.alias_viewers();
+        self.block_ticks.set_viewers(viewers);
         // ServerChunkCache.tick: the tickets that time out.
+        let spawn_before = self.tickets.player_spawn_tickets().len();
         let world = &self.world;
         self.tickets
             .tick_portal(|ticket| portal_ticket_can_expire(world, ticket));
+        if self.tickets.player_spawn_tickets().len() != spawn_before {
+            self.update_chunk_tickets();
+        }
         self.sync_tick_chunks();
+        // `tick_blocks` took `tick_scratch` out, so the sync above pruned the
+        // empty placeholder it left behind: prune the taken scratch read
+        // below too. `removed()` still lists the last batch and no cache
+        // entry is read before this point, so a batch an earlier sync already
+        // pruned re-removes as a no-op.
+        for &key in self.tick_chunks.removed() {
+            scratch.sensing_sections.remove(&key);
+            scratch.dripleaf_sections.remove(&key);
+        }
         self.start_ticking_chunks();
         laps.lap("tb_tickets");
         // Entity.checkInsideBlocks for the plates, tripwires, detector rails and
         // buttons under the players (the host and the LAN guests), the minecarts
         // and the arrows (the mobs and other entities are added in `with_level`
         // below).
-        scratch.inside_boxes.clear();
         scratch.inside.clear();
         let guests = self.lan_block_trigger_boxes();
-        let boxes = self
+        let triggering_player = self
             .player
-            .iter()
-            .filter(|_| !self.spectator())
+            .as_ref()
+            .filter(|_| !self.spectator() && !self.current_staff_vanished());
+        let boxes = triggering_player
+            .into_iter()
             .map(|p| {
                 let w = f64::from(p.dimensions.width) / 2.0;
                 let h = f64::from(p.dimensions.height);
@@ -56,9 +87,14 @@ impl Game<'_> {
                 )
             }))
             .chain(guests);
-        // Their cells are walked in `with_level` below, box by box.
         for (lo, hi) in boxes {
-            scratch.inside_boxes.push(box_cells(lo, hi));
+            for x in (lo[0] + 1e-7).floor_i32()..=(hi[0] - 1e-7).floor_i32() {
+                for y in (lo[1] + 1e-7).floor_i32()..=(hi[1] - 1e-7).floor_i32() {
+                    for z in (lo[2] + 1e-7).floor_i32()..=(hi[2] - 1e-7).floor_i32() {
+                        scratch.inside.push(BlockPos::new(x, y, z));
+                    }
+                }
+            }
         }
         // AbstractArrow.applyEffectsFromBlocks: the blocks every arrow passed
         // through this tick (a wooden button is pressed by one inside it), and
@@ -87,83 +123,104 @@ impl Game<'_> {
         // layer is inside. The host, LAN guests, mobs, dropped items, boats,
         // minecarts and other entities feed it; fishing hooks are still separate.
         scratch.standing.clear();
-        for p in self.player.iter().filter(|_| !self.spectator()) {
-            standing_feet(
-                &mut scratch.standing,
-                [p.position.x, p.position.y, p.position.z],
-                p.ground.on_ground,
-                f64::from(p.dimensions.width) / 2.0,
-            );
-        }
-        for (at, on_ground) in self.lan_guest_feet() {
-            standing_feet(&mut scratch.standing, at, on_ground, 0.3);
-        }
-        {
-            use entity::{Entity as _, entity_lists_of, for_each_entity};
-            let lists = entity_lists_of!(self);
-            // Every sweeping entity's box, worked out once for both walks: the walk of the boxes
-            // in `with_level` below takes one from an entity that is not removed and stands in an
-            // entity-ticking chunk, as this one does (for the living ones).
-            scratch.entity_boxes.clear();
-            for_each_entity!(lists, e => {
-                // A kind that `applyEffectsFromBlocks` never reaches says so
-                // (`sweeps_blocks_inside`); the carts, swept with the players
-                // below, say so too.
-                if e.sweeps_blocks_inside() {
+        // Only a big dripleaf under an entity's feet and an entity-sensing
+        // block under an entity's box act below, so with none in any loaded
+        // palette (the usual overworld) both sweeps read nothing: the
+        // answers are kept per chunk (`sensing_sections`/`dripleaf_sections`)
+        // and re-read only for chunks touched since. A global palette asks
+        // about state ids no registry holds, which `state_count` turns away.
+        let behaviours = self.res.behaviours();
+        let state_count = behaviours.table.state_count();
+        let any_dripleaf = scratch.dripleaf_sections.any(&self.world.chunks, |v| {
+            (v as usize) < state_count
+                && behaviours
+                    .data(BlockStateId(v))
+                    .is(horizon_world::level::classes::Class::BigDripleaf)
+        });
+        let any_sensing = scratch.sensing_sections.any(&self.world.chunks, |v| {
+            (v as usize) < state_count && behaviours.senses_entities(BlockStateId(v))
+        });
+        if any_dripleaf {
+            if let Some(p) = triggering_player {
+                standing_feet(
+                    &mut scratch.standing,
+                    [p.position.x, p.position.y, p.position.z],
+                    p.ground.on_ground,
+                    f64::from(p.dimensions.width) / 2.0,
+                    self.own_entity_id() as u32,
+                );
+            }
+            for (at, on_ground, id) in self.lan_guest_feet() {
+                standing_feet(&mut scratch.standing, at, on_ground, 0.3, id);
+            }
+            {
+                use entity::{Entity as _, entity_lists_of, for_each_entity};
+                let lists = entity_lists_of!(self);
+                for_each_entity!(lists, e => {
+                    // A kind that `applyEffectsFromBlocks` never reaches says so
+                    // (`sweeps_blocks_inside`); the carts, swept with the players
+                    // below, say so too.
                     let at = e.position();
-                    let b = (!e.is_removed()
-                        && entity_ticking(at.x.floor() as i32, at.z.floor() as i32))
-                    .then(|| e.bounds());
-                    scratch.entity_boxes.push((e.id(), b));
-                    if let Some(b) = b
+                    if !e.is_removed()
                         && e.is_alive()
+                        && e.sweeps_blocks_inside()
+                        && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
                     {
+                        let b = e.bounds();
                         standing_feet(
                             &mut scratch.standing,
                             [at.x, at.y, at.z],
                             e.on_ground(),
                             (b.max_position().x - b.min_position().x) / 2.0,
+                            e.id(),
+                        );
+                    }
+                });
+                // AbstractArrow.applyEffectsFromBlocks reaches a trident in the
+                // ground too: it is off the box sweep only because `tick_blocks`
+                // takes a trident's blocks from its path (`arrows::blocks_inside`).
+                for t in lists.tridents {
+                    let at = t.position;
+                    if !t.is_removed()
+                        && t.is_alive()
+                        && entity_ticking(at.x.floor_i32(), at.z.floor_i32())
+                    {
+                        let b = t.bounds();
+                        standing_feet(
+                            &mut scratch.standing,
+                            [at.x, at.y, at.z],
+                            t.on_ground,
+                            (b.max_position().x - b.min_position().x) / 2.0,
+                            t.id,
                         );
                     }
                 }
-            });
-            // AbstractArrow.applyEffectsFromBlocks reaches a trident in the
-            // ground too: it is off the box sweep only because `tick_blocks`
-            // takes a trident's blocks from its path (`arrows::blocks_inside`).
-            for t in lists.tridents {
-                let at = t.position;
-                if !t.is_removed()
-                    && t.is_alive()
-                    && entity_ticking(at.x.floor() as i32, at.z.floor() as i32)
-                {
-                    let b = t.bounds();
+            }
+            for c in &self.carts {
+                let at = c.position;
+                if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
                     standing_feet(
                         &mut scratch.standing,
                         [at.x, at.y, at.z],
-                        t.on_ground,
-                        (b.max_position().x - b.min_position().x) / 2.0,
+                        c.on_ground,
+                        0.49,
+                        c.id,
                     );
                 }
             }
         }
-        for c in &self.carts {
-            let at = c.position;
-            if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
-                standing_feet(&mut scratch.standing, [at.x, at.y, at.z], c.on_ground, 0.49);
-            }
-        }
         let first_contact_drop = self.next_entity + 1;
         self.with_level(|b, level, ticks| {
-            // The palettes' answers kept from the last tick may be for other
-            // behaviours (a reload) or another level.
-            scratch.sweep.clear();
             // LilyPadBlock.entityInside: a boat inside a lily pad breaks it.
             scratch.boat_cells.clear();
-            for bounds in level.boat_trigger_boxes() {
+            for (at, bounds) in level.boat_trigger_boxes_with_positions() {
+                if !entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
+                    continue;
+                }
                 let (lo, hi) = (bounds.min_position(), bounds.max_position());
-                for x in (lo.x + 1e-7).floor() as i32..=(hi.x - 1e-7).floor() as i32 {
-                    for y in (lo.y + 1e-7).floor() as i32..=(hi.y - 1e-7).floor() as i32 {
-                        for z in (lo.z + 1e-7).floor() as i32..=(hi.z - 1e-7).floor() as i32 {
+                for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
+                    for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
+                        for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
                             scratch.boat_cells.push(BlockPos::new(x, y, z));
                         }
                     }
@@ -173,70 +230,39 @@ impl Game<'_> {
                 b.boat_inside(level, ticks, pos);
             }
             // The mobs and the other entities (items, orbs, projectiles...) too.
+            // With no entity-sensing block in any loaded palette nothing they
+            // touch can act, so the boxes are not walked at all.
             scratch.touched.clear();
-            use entity::{Entity as _, for_each_entity};
-            let mut touch = |bounds: Aabb| {
-                let (lo, hi) = (bounds.min_position(), bounds.max_position());
-                let cells = box_cells([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
-                scratch.touched.push(cells);
-            };
-            // The lists the feet walk read, which the level only reads: the same sweeping
-            // entities in the same order, unchanged, each with the box that walk kept (`None`:
-            // removed, or outside the entity-ticking chunks). Once an id parts from the kept
-            // order (no path is known to), every box after it is worked out again.
-            let mut kept = scratch.entity_boxes.iter();
-            let mut parted = false;
-            for_each_entity!(level.entities(), entity => {
-                if entity.sweeps_blocks_inside() {
-                    let id = entity.id();
-                    let found = match kept.next() {
-                        Some(&(kept_id, b)) if !parted && kept_id == id => Some(b),
-                        _ => {
-                            parted = true;
-                            None
-                        }
-                    };
-                    if entity.triggers_blocks() {
-                        match found {
-                            Some(Some(b)) => touch(b),
-                            Some(None) => {}
-                            None => {
-                                let at = entity.position();
-                                if entity_ticking(at.x.floor() as i32, at.z.floor() as i32) {
-                                    touch(entity.bounds());
-                                }
+            if any_sensing {
+                use entity::{Entity as _, for_each_entity};
+                let mut touch = |bounds: Aabb| {
+                    let (lo, hi) = (bounds.min_position(), bounds.max_position());
+                    for x in (lo.x + 1e-7).floor_i32()..=(hi.x - 1e-7).floor_i32() {
+                        for y in (lo.y + 1e-7).floor_i32()..=(hi.y - 1e-7).floor_i32() {
+                            for z in (lo.z + 1e-7).floor_i32()..=(hi.z - 1e-7).floor_i32() {
+                                scratch.touched.push(BlockPos::new(x, y, z));
                             }
                         }
                     }
-                }
-            });
-            for crystal in level.crystals {
-                touch(crystal.bounds());
-            }
-            for &(bounds, applies) in &level.trigger_hooks {
-                if applies {
-                    touch(bounds);
-                }
-            }
-            for &bounds in &level.trigger_extras {
-                touch(bounds);
-            }
-            // The host's, the minecarts' and the LAN guests' boxes, cell by
-            // cell. At a block that senses no entity, `entity_inside` only
-            // reads the state: a box whose sections hold no sensing state in
-            // their palettes when its turn comes changes nothing at any of its
-            // cells, so it is passed over.
-            for &cells in &scratch.inside_boxes {
-                if !scratch.sweep.may_hold(level.world, b, cells, SENSING) {
-                    continue;
-                }
-                let (lo, hi) = cells;
-                for x in lo[0]..=hi[0] {
-                    for y in lo[1]..=hi[1] {
-                        for z in lo[2]..=hi[2] {
-                            b.entity_inside(level, ticks, BlockPos::new(x, y, z));
+                };
+                for_each_entity!(level.entities(), entity => {
+                    if entity.triggers_blocks() && entity.sweeps_blocks_inside() {
+                        let at = entity.position();
+                        if entity_ticking(at.x.floor_i32(), at.z.floor_i32()) {
+                            touch(entity.bounds());
                         }
                     }
+                });
+                for crystal in level.crystals {
+                    touch(crystal.bounds());
+                }
+                for &(bounds, applies) in &level.trigger_hooks {
+                    if applies {
+                        touch(bounds);
+                    }
+                }
+                for &bounds in &level.trigger_extras {
+                    touch(bounds);
                 }
             }
             for pos in scratch.inside.drain(..) {
@@ -247,24 +273,31 @@ impl Game<'_> {
             // passed over while no block has changed since they were looked
             // at (they are still not sensing), and only the few sensing ones
             // are sorted. Once a block changes, every later one goes, as the
-            // whole sorted list would. Looking for the sensing ones changes
-            // nothing, so a box whose sections hold no sensing state in their
-            // palettes has none to find: its cells are not read.
+            // whole sorted list would.
             let key = |p: &BlockPos| (p.x, p.y, p.z);
             scratch.sensing.clear();
-            for &cells in &scratch.touched {
-                if !scratch.sweep.may_hold(level.world, b, cells, SENSING) {
-                    continue;
-                }
-                let (lo, hi) = cells;
-                for x in lo[0]..=hi[0] {
-                    for y in lo[1]..=hi[1] {
-                        for z in lo[2]..=hi[2] {
-                            if b.senses_entities(level.world.block(x, y, z)) {
-                                scratch.sensing.push(BlockPos::new(x, y, z));
-                            }
-                        }
-                    }
+            scratch.rest.clear();
+            let bottom_y = level.world.bottom_y();
+            let top_section = level.world.layout().sections() as i32 - 1;
+            let state_count = b.table.state_count();
+            let mut memo = None;
+            for pos in scratch.touched.drain(..) {
+                // A section whose palette holds no sensing block holds none at
+                // `pos`: it is a rest block without reading the block. The
+                // memo asks once per chunk; the reads above changed nothing.
+                if block_may_hold(
+                    &mut scratch.sensing_sections,
+                    &level.world.chunks,
+                    bottom_y,
+                    top_section,
+                    &mut memo,
+                    pos,
+                    |v| (v as usize) < state_count && b.senses_entities(BlockStateId(v)),
+                ) && b.senses_entities(level.world.block(pos.x, pos.y, pos.z))
+                {
+                    scratch.sensing.push(pos);
+                } else {
+                    scratch.rest.push(pos);
                 }
             }
             scratch.sensing.sort_unstable_by_key(key);
@@ -283,22 +316,10 @@ impl Game<'_> {
                     level.world.chunks.membership_revision(),
                 );
                 if now != looked {
-                    // Every touched cell after `pos`, sensing or not, as the
-                    // sorted list of them all has it: the sensing ones up to
-                    // `pos` went already.
                     scratch.later.clear();
-                    for &(lo, hi) in &scratch.touched {
-                        for x in lo[0]..=hi[0] {
-                            for y in lo[1]..=hi[1] {
-                                for z in lo[2]..=hi[2] {
-                                    let cell = BlockPos::new(x, y, z);
-                                    if key(&cell) > key(&pos) {
-                                        scratch.later.push(cell);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    scratch.later.append(&mut scratch.rest);
+                    scratch.later.extend(scratch.sensing.drain(i..));
+                    scratch.later.retain(|p| key(p) > key(&pos));
                     scratch.later.sort_unstable_by_key(key);
                     scratch.later.dedup();
                     for pos in scratch.later.drain(..) {
@@ -307,19 +328,23 @@ impl Game<'_> {
                     break;
                 }
             }
-            // BigDripleafBlock.entityInside at the feet: anywhere but at a
-            // leaf it only reads the state, so a feet layer whose sections
-            // hold no leaf in their palettes when its turn comes (after the
-            // leaves the ones before tilted) is passed over.
-            for ((lo, hi), on_ground, feet_y) in scratch.standing.drain(..) {
-                if !scratch.sweep.may_hold(level.world, b, (lo, hi), LEAF) {
-                    continue;
-                }
-                for x in lo[0]..=hi[0] {
-                    for z in lo[2]..=hi[2] {
-                        let pos = BlockPos::new(x, lo[1], z);
-                        b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y);
-                    }
+            let mut memo = None;
+            for (pos, on_ground, feet_y, entity) in scratch.standing.drain(..) {
+                // As above: no big dripleaf in the section, no tilt to ask for.
+                if block_may_hold(
+                    &mut scratch.dripleaf_sections,
+                    &level.world.chunks,
+                    bottom_y,
+                    top_section,
+                    &mut memo,
+                    pos,
+                    |v| {
+                        (v as usize) < state_count
+                            && b.data(BlockStateId(v))
+                                .is(horizon_world::level::classes::Class::BigDripleaf)
+                    },
+                ) {
+                    b.entity_on_big_dripleaf(level, ticks, pos, on_ground, feet_y, entity);
                 }
             }
         });
@@ -355,6 +380,11 @@ impl Game<'_> {
         // ServerChunkCache.tickChunks no random ticks.
         let debug = self.world_debug;
         if !debug {
+            let switched = mod_api::__private::mods_switched();
+            if switched != self.block_ticks.last_mods_switched {
+                self.block_ticks.last_mods_switched = switched;
+                self.block_ticks.wake_deferred();
+            }
             // A failed tick still leaves the flag down behind it.
             if let Err(e) = self.tick_scheduled() {
                 self.block_ticks.end_handling_tick();
@@ -371,11 +401,14 @@ impl Game<'_> {
                 .rules
                 .int_at(horizon_client::gamerules::vanilla::RANDOM_TICK_SPEED)
                 > 0;
+        scratch.ticking.clear();
         if random_ticks_on {
-            self.random_tick_chunks(&mut scratch.ticking);
-        } else {
-            scratch.ticking.clear();
+            self.keep_random_tick_chunks(&mut scratch.ticking_list);
+            scratch
+                .ticking
+                .extend_from_slice(&scratch.ticking_list.chunks);
         }
+        let list = scratch.ticking_list.generation;
         laps.lap("tb_chunks");
         if random_ticks_on && !scratch.ticking.is_empty() {
             self.with_level(|b, level, ticks| {
@@ -393,45 +426,110 @@ impl Game<'_> {
                     });
                 }
                 horizon_client::spans::time("random_ticks", || {
-                    // Each chunk's ticking sections, read once and answered from while no block
-                    // changes and no chunk comes or goes; the mask itself is retained by
-                    // tick_chunk_random_masked between callback asks.
-                    let mut sections =
-                        horizon_client::random_tick_sections::ChunkTicking::default();
-                    for (n, &(x, z)) in scratch.ticking.iter().enumerate() {
-                        // The next chunks' first reads, read together
-                        // (`RandomTickSections::read_ahead`): their entries here and in the
-                        // chunk map.
-                        if n % READ_AHEAD == 0 {
-                            let ahead =
-                                &scratch.ticking[n..(n + READ_AHEAD).min(scratch.ticking.len())];
-                            let chunks = &level.world.chunks;
-                            let read = level.random_tick_sections.read_ahead(ahead);
-                            let found = ahead
-                                .iter()
-                                .filter_map(|key| chunks.get(key))
-                                .fold(0usize, |sum, chunk| {
-                                    sum ^ std::sync::Arc::as_ptr(chunk) as usize
-                                });
-                            std::hint::black_box(read ^ found);
-                        }
+                    // With no randomly ticking section in any of them, the chunks' ticks
+                    // are their precipitation draws alone, made in one run until one of
+                    // the precipitation ticks changes something.
+                    let at = |level: &GameLevel<'_>| {
+                        (
+                            level.world.revision,
+                            level.world.chunks.membership_revision(),
+                        )
+                    };
+                    let begin = at(level);
+                    let (mut next, mut drawn) = (0, None);
+                    if level.random_tick_sections.known_all_empty(list, begin) {
+                        drawn = b.tick_chunks_precipitation(
+                            level,
+                            ticks,
+                            &scratch.ticking,
+                            |level| at(level) != begin,
+                        );
+                        next = drawn.unwrap_or(scratch.ticking.len());
+                    }
+                    for &(x, z) in &scratch.ticking[next..] {
+                        // A chunk read with no randomly ticking section, with no block
+                        // changed and no chunk loaded or unloaded since: only the
+                        // precipitation draws of `tickChunk` are left.
+                        let stamp = at(level);
                         let pos = horizon_core::position::ChunkPos::new(x, z);
-                        sections.start((x, z));
-                        b.tick_chunk_random_masked(level, ticks, pos, |level, from| {
-                            let stamp = (
+                        let mut precipitated = drawn.take().is_some();
+                        if !precipitated && level.random_tick_sections.known_empty((x, z), stamp) {
+                            b.tick_chunk_precipitation(level, ticks, pos);
+                            // Precipitation may have changed a block (water to ice):
+                            // vanilla reads the sections after it, so then run the
+                            // section phase as well, without drawing precipitation again.
+                            if (
                                 level.world.revision,
                                 level.world.chunks.membership_revision(),
-                            );
-                            let chunks = &level.world.chunks;
-                            sections.next(
-                                level.random_tick_sections,
-                                || chunks.get(&(x, z)),
-                                level.facts,
-                                |id| b.random_tick_candidate(BlockStateId(id)),
-                                from,
-                                stamp,
-                            )
+                            ) == stamp
+                            {
+                                continue;
+                            }
+                            precipitated = true;
+                        }
+                        // The chunk's cached sections, out of the map for this
+                        // tick: asking it for the next section (below) is then
+                        // no map lookup, and no chunk fetch while no block has
+                        // changed anywhere (the world revision stands).
+                        let mut cursor = level.random_tick_sections.take_cursor((x, z));
+                        // The last answer, asked from Y `from` at a world revision:
+                        // the next ticking section. It stands for a later Y up to
+                        // that section's until a block changes; the mask itself is
+                        // retained by tick_chunk_random_masked between callback asks.
+                        let mut last: Option<(u64, i32, Option<i32>)> = None;
+                        if !precipitated {
+                            b.tick_chunk_precipitation(level, ticks, pos);
+                        }
+                        b.tick_chunk_sections_masked(level, ticks, pos, |level, from| {
+                            let revision = level.world.revision;
+                            if let Some((r, f, next_y)) = last
+                                && r == revision
+                            {
+                                if f <= from && next_y.is_none_or(|y| from <= y) {
+                                    return next_y.map(|y| (y, RandomTickMaskUpdate::Keep));
+                                }
+                                // The next section up in a chunk no block has
+                                // changed in since it was read: the cursor's
+                                // sections and masks stand as they are.
+                                let next = cursor.next_masked_unchanged(
+                                    |id| b.random_tick_candidate(BlockStateId(id)),
+                                    from,
+                                );
+                                let next_y = next.as_ref().map(|(y, _)| *y);
+                                last = Some((revision, from, next_y));
+                                return next.map(|(y, mask)| {
+                                    (y, RandomTickMaskUpdate::Replace(Some(mask)))
+                                });
+                            }
+                            let next = level.world.chunks.get(&(x, z)).and_then(|chunk| {
+                                cursor.next_masked(
+                                    chunk,
+                                    level.facts,
+                                    |id| b.random_tick_candidate(BlockStateId(id)),
+                                    from,
+                                )
+                            });
+                            let next_y = next.as_ref().map(|(y, _)| *y);
+                            last = Some((revision, from, next_y));
+                            next.map(|(y, mask)| (y, RandomTickMaskUpdate::Replace(Some(mask))))
                         });
+                        if (
+                            level.world.revision,
+                            level.world.chunks.membership_revision(),
+                        ) == stamp
+                        {
+                            level
+                                .random_tick_sections
+                                .put_back_at((x, z), cursor, stamp);
+                        } else {
+                            level.random_tick_sections.put_back((x, z), cursor);
+                        }
+                    }
+                    if at(level) == begin && !level.random_tick_sections.known_all_empty(list, begin)
+                    {
+                        level
+                            .random_tick_sections
+                            .note_all_empty(list, &scratch.ticking, begin);
                     }
                     scratch.ticking.clear();
                 });
@@ -489,19 +587,58 @@ impl Game<'_> {
         }));
         out.sort_unstable();
     }
+    /// [`Self::random_tick_chunks`] in `list`, made again only when the tickets, the loaded
+    /// chunks or a written chunk's readiness changed since it was last made.
+    fn keep_random_tick_chunks(&self, list: &mut TickingList) {
+        let chunks = &self.world.chunks;
+        let tickets = self.tickets.revision();
+        let membership = chunks.membership_revision();
+        let cursor = chunks.touch_cursor();
+        // An aliased map lists a chunk under keys other than the one it is written at.
+        if let Some((was_tickets, was_membership, was_cursor)) = list.read
+            && was_tickets == tickets
+            && was_membership == membership
+            && !chunks.alias().is_some()
+            && let Some(mut touched) = chunks.touched_since(was_cursor)
+        {
+            let levels = self.tickets.levels();
+            // Past one key a listed chunk, making the list again is the cheaper way.
+            let mut left = list.chunks.len();
+            if touched.all(|&(x, z)| {
+                let ticks = levels.random_ticking(x, z) && ticking_chunk(&self.world, x, z);
+                let listed = list.chunks.binary_search(&(x, z)).is_ok();
+                left = left.saturating_sub(1);
+                left > 0 && ticks == listed
+            }) {
+                list.read = Some((tickets, membership, cursor));
+                return;
+            }
+        }
+        self.random_tick_chunks(&mut list.chunks);
+        list.read = Some((tickets, membership, cursor));
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        list.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Track which chunks are ticking (Ticks needs chunk load/unload).
     pub(super) fn sync_tick_chunks(&mut self) {
         if !self.tick_chunks.synchronize(&self.world.chunks) {
             return;
         }
-        // Move only the added keys out so registration can borrow all of Game.
+        // Move only the added/returned keys out so registration can borrow all of Game.
         let added = self.tick_chunks.take_added();
+        let returned = self.tick_chunks.take_returned();
         for &key in &added {
             self.register_chunk_ticks(key);
+        }
+        for &key in &returned {
+            self.register_returned_chunk_ticks(key);
         }
         for &key in self.tick_chunks.removed() {
             self.random_tick_sections.remove(&key);
             self.portals.sections.remove(&key);
+            self.tick_scratch.sensing_sections.remove(&key);
+            self.tick_scratch.dripleaf_sections.remove(&key);
+            self.end.gateway_sections.remove(&key);
             self.block_ticks
                 .remove_chunk(horizon_core::position::ChunkPos::new(key.0, key.1));
             self.block_ticks
@@ -512,13 +649,106 @@ impl Game<'_> {
             self.block_ticks
                 .moving_pistons
                 .retain(|(p, _)| (p.x >> 4, p.z >> 4) != key);
+            // Modified chunks already wrote inhabited time in `attach_save_data` and reload it in
+            // `register_chunk_ticks`; unmodified chunks drop unsaved increments, matching vanilla's
+            // `ChunkAccess.inhabitedTime` field lifetime.
+            self.world.inhabited.remove(&key);
         }
         self.tick_chunks.recycle_added(added);
+        self.tick_chunks.recycle_returned(returned);
     }
 
     /// `ServerLevel.tick`: moving block entities push after entity travel.
+    /// The geysers' pushes run between them in the order their tickers
+    /// joined `Level.blockEntityTickers` (a moving piston's id is that
+    /// number), each after the pushes of the pistons before it: a piston's
+    /// push after a geyser's wipes the geyser's motion out of a stuck
+    /// entity, and keeps it when the piston joined first. With no moving
+    /// piston, or no geyser pushing, this is the plain pass below and the
+    /// geysers launch in `tick_block_entities` as before.
     pub(super) fn tick_moving_pistons(&mut self) -> Result<()> {
-        self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+        self.tick_moving_pistons_impl(false)
+    }
+
+    /// [`Self::tick_moving_pistons`] with the level pass always built: what the skip is compared with.
+    #[cfg(test)]
+    pub(super) fn tick_moving_pistons_full(&mut self) -> Result<()> {
+        self.tick_moving_pistons_impl(true)
+    }
+
+    fn tick_moving_pistons_impl(&mut self, always_level: bool) -> Result<()> {
+        // Last tick's early launches are spent: the block entity pass that
+        // followed this call read them, and a pass on its own from here
+        // launches every geyser itself.
+        self.geyser_early_launches.clear();
+        // With no moving piston the level pass ticks nothing, and building the level would only list every
+        // player again: do what `with_level` does around the pass and no more.
+        if self.block_ticks.moving_pistons.is_empty() {
+            // Nothing for a geyser to order against: it launches in the
+            // block entity pass, as before.
+            if always_level {
+                self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+            } else {
+                self.skip_level_call();
+            }
+            return self.finish_moving_pistons();
+        }
+        let geysers = self.geyser_launchers();
+        if geysers.is_empty() {
+            self.with_level(|b, level, ticks| b.tick_block_entities(level, ticks));
+            return self.finish_moving_pistons();
+        }
+        self.tick_moving_pistons_with_geysers(geysers);
+        self.process_level_events()?;
+        self.sync_moving_pistons();
+        Ok(())
+    }
+
+    /// [`Self::tick_moving_pistons_impl`] with geysers among the tickers: the
+    /// pistons that joined before each geyser tick and push, then it pushes.
+    /// Pistons that start moving during the pass wait for the next tick, as
+    /// the plain pass's snapshot does.
+    fn tick_moving_pistons_with_geysers(
+        &mut self,
+        geysers: Vec<((horizon_client::block_entities::Pos, u32), u64)>,
+    ) {
+        let mut pistons: Vec<(BlockPos, u64)> = self
+            .block_ticks
+            .moving_pistons
+            .iter()
+            .map(|(p, m)| (*p, m.id))
+            .collect();
+        // Join order is id order (production appends rising ids); sorting
+        // keeps the partition below by join order even for a list edited
+        // from outside.
+        pistons.sort_by_key(|&(_, id)| id);
+        let mut pricked = Vec::new();
+        let mut next = 0;
+        for (slot, joined) in geysers {
+            let end = next + pistons[next..].partition_point(|&(_, id)| id < joined);
+            self.tick_piston_run(&pistons[next..end], &mut pricked);
+            next = end;
+            self.launch_geyser(slot);
+        }
+        self.tick_piston_run(&pistons[next..], &mut pricked);
+        self.hurt_cactus_pricked_vehicles(pricked);
+    }
+
+    /// The moving pistons in `run`, in order, then the pushes they asked for.
+    fn tick_piston_run(&mut self, run: &[(BlockPos, u64)], pricked: &mut Vec<u32>) {
+        if run.is_empty() {
+            return;
+        }
+        self.with_level(|b, level, ticks| {
+            for &(pos, id) in run {
+                b.tick_moving_piston(level, ticks, pos, id);
+            }
+        });
+        let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
+        self.push_piston_entities_in(pushes, pricked);
+    }
+
+    fn finish_moving_pistons(&mut self) -> Result<()> {
         let pushes = std::mem::take(&mut self.block_ticks.piston_pushes);
         self.push_piston_entities(pushes);
         self.process_level_events()?;
@@ -530,20 +760,25 @@ impl Game<'_> {
     /// the side effects of each (a shrieker summoning a warden, drops, game
     /// events) happen before the next tick runs, as they do inline in vanilla.
     pub(super) fn tick_scheduled(&mut self) -> Result<()> {
-        for fluids in [false, true] {
-            let mut laps = horizon_client::spans::laps();
-            let name = if fluids { "tb_fluids" } else { "tb_scheduled" };
-            if !self.with_level(|b, level, ticks| b.scheduled_begin(level, ticks, fluids)) {
-                laps.lap(name);
-                continue;
-            }
+        let mut laps = horizon_client::spans::laps();
+        // An empty collection would build three level views (begin, step,
+        // finish), each listing the players. Keep the normal path if
+        // flushing pending work could run callbacks.
+        if self.block_ticks.blocks.can_skip_tick(self.world.game_time)
+            && self.level_events.is_empty()
+            && self.spill.is_empty()
+            && self.creatures.lan_particles.is_empty()
+            && self.creatures.lan_sounds.is_empty()
+        {
+            self.skip_level_call();
+        } else if self.with_level(|b, level, ticks| b.scheduled_begin(level, ticks, false)) {
             loop {
                 // Due ticks run against one level while each leaves nothing for
                 // the game to apply (level events, spilled items or orbs): the
                 // next one would see the same level built again.
                 let more = self.with_level(|b, level, ticks| {
                     loop {
-                        let more = b.scheduled_step(level, ticks, fluids);
+                        let more = b.scheduled_step(level, ticks, false);
                         if !more || !level.events.is_empty() || !level.spill.is_empty() {
                             break more;
                         }
@@ -556,239 +791,153 @@ impl Game<'_> {
                     break;
                 }
             }
-            self.with_level(|b, _, ticks| b.scheduled_finish(ticks, fluids));
-            laps.lap(name);
+            self.with_level(|b, _, ticks| b.scheduled_finish(ticks, false));
         }
+        laps.lap("tb_scheduled");
+        self.tick_scheduled_fluids()?;
+        laps.lap("tb_fluids");
+        self.sync_dirty_tick_chunks();
         Ok(())
+    }
+    /// Mark every resident chunk whose scheduled block or fluid tick queue was
+    /// modified (insert, dequeue, or clear) so saves and clean unloads persist it.
+    pub(in crate::game) fn sync_dirty_tick_chunks(&mut self) {
+        self.sync_dirty_tick_chunks_with(&[]);
+    }
+    /// Variant that also includes departing chunks already removed from `self.world.chunks`.
+    pub(in crate::game) fn sync_dirty_tick_chunks_with(
+        &mut self,
+        extra: &[std::sync::Arc<horizon_client::chunk::Chunk>],
+    ) {
+        for pos in self.block_ticks.drain_dirty_chunks() {
+            let key = (pos.x, pos.z);
+            if self.world.chunks.contains_key(&key) || extra.iter().any(|c| (c.x, c.z) == key) {
+                self.world.modified.insert(key);
+            }
+        }
     }
 }
 
+/// Whether the section holding `pos` may hold a state `pred` matches, by its
+/// palette (unused entries included). `memo` keeps the last chunk's mask:
+/// the sweeps ask about neighbouring blocks of one entity after another, and
+/// nothing is written between the asks of one sweep, so a memoised chunk
+/// cannot have changed under it.
+fn block_may_hold(
+    cache: &mut horizon_client::portal_sections::PortalSections,
+    chunks: &horizon_client::chunk_map::ChunkMap,
+    bottom_y: i32,
+    top_section: i32,
+    memo: &mut Option<((i32, i32), horizon_client::section_mask::SectionMask)>,
+    pos: BlockPos,
+    mut pred: impl FnMut(u32) -> bool,
+) -> bool {
+    let section = (pos.y - bottom_y) >> 4;
+    if !(0..=top_section).contains(&section) {
+        return false;
+    }
+    let key = (pos.x >> 4, pos.z >> 4);
+    let mask = match *memo {
+        Some((held, mask)) if held == key => mask,
+        _ => {
+            let mask = chunks
+                .get(&key)
+                .map_or(horizon_client::section_mask::SectionMask::EMPTY, |chunk| {
+                    cache.get(key, chunk, &mut pred)
+                });
+            *memo = Some((key, mask));
+            mask
+        }
+    };
+    mask.contains(section as usize)
+}
+
 /// The blocks the feet layer of an entity centred at `at` and `w` wide is
-/// inside, as one layer of cells (walked x first, then z), with whether it
-/// stands on the ground and how high its feet are: what
-/// `BigDripleafBlock.canEntityTilt` reads. Vanilla's `checkInsideBlocks`
+/// inside, with whether it stands on the ground and how high its feet are:
+/// what `BigDripleafBlock.canEntityTilt` reads, and its id `entity`. Vanilla's `checkInsideBlocks`
 /// sweeps the whole deflated box, but `canEntityTilt` needs the feet above the
 /// leaf's 0.6875 and a box starts at its feet, so only a leaf in the feet
 /// layer can pass it.
 pub(in crate::game) fn standing_feet(
-    out: &mut Vec<(CellBox, bool, f64)>,
+    out: &mut Vec<(BlockPos, bool, f64, u32)>,
     at: [f64; 3],
     on_ground: bool,
     w: f64,
+    entity: u32,
 ) {
     let epsilon = f64::from(1.0e-5_f32);
-    let y = (at[1] + epsilon).floor() as i32;
-    let cell = |v: f64| v.floor() as i32;
-    let (x0, x1) = (cell(at[0] - w + epsilon), cell(at[0] + w - epsilon));
-    let (z0, z1) = (cell(at[2] - w + epsilon), cell(at[2] + w - epsilon));
-    out.push((([x0, y, z0], [x1, y, z1]), on_ground, at[1]));
-}
-
-/// The cells `lo..=hi` of a box, both corners included (none along an axis
-/// where `hi` is below `lo`), walked x first, then y, then z.
-pub(in crate::game) type CellBox = ([i32; 3], [i32; 3]);
-
-/// The cells the sweep of `tick_blocks` walks for a box from `lo` to `hi`:
-/// each corner moved 1e-7 inwards, then floored.
-pub(in crate::game) fn box_cells(lo: [f64; 3], hi: [f64; 3]) -> CellBox {
-    (
-        lo.map(|v| (v + 1e-7).floor() as i32),
-        hi.map(|v| (v - 1e-7).floor() as i32),
-    )
-}
-
-/// [`SweepSections`] bit: a state [`Behaviours::senses_entities`] says yes to,
-/// where `entity_inside` may do anything.
-const SENSING: u8 = 1;
-/// [`SweepSections`] bit: a big dripleaf, which `entity_on_big_dripleaf` may tilt.
-const LEAF: u8 = 2;
-/// [`SweepSections::states`]: the state's bits are known.
-const KNOWN: u8 = 4;
-
-/// `World::may_hold` for the entity sweep of `tick_blocks`, for both of its
-/// questions at once (a block sensing entities, a big dripleaf): each
-/// section's palette is read once, and its answer kept while no block changes
-/// and no chunk comes or goes (the stamp the sweep's sensing blocks are looked
-/// at with), for the boxes of the other entities in that section and for each
-/// entity's feet after its box. Cleared every tick: the behaviours may change.
-#[derive(Default)]
-pub(in crate::game) struct SweepSections {
-    /// Per section, `(chunk x, section index, chunk z)`: the bits a state of
-    /// its palette may answer to.
-    sections: FxHashMap<(i32, i32, i32), u8>,
-    /// Per block state: its bits with [`KNOWN`], or 0 before it is asked.
-    states: Vec<u8>,
-    /// The world's `(revision, membership_revision)` the sections were read at.
-    stamp: Option<(u64, u64)>,
-    /// Every box may hold anything: every cell is read, as before the memo.
-    #[cfg(test)]
-    pub(in crate::game) read_every_cell: bool,
-    /// How many boxes were passed over.
-    #[cfg(test)]
-    pub(in crate::game) passed_over: usize,
-}
-
-impl SweepSections {
-    /// Forgets every answer, for a new tick.
-    fn clear(&mut self) {
-        self.sections.clear();
-        self.states.clear();
-        self.stamp = None;
-    }
-    /// The bits of `state`.
-    fn state(&mut self, b: &Behaviours, state: BlockStateId) -> u8 {
-        let i = state.0 as usize;
-        if i >= self.states.len() {
-            self.states.resize(i + 1, 0);
+    let y = (at[1] + epsilon).floor_i32();
+    for x in (at[0] - w + epsilon).floor_i32()..=(at[0] + w - epsilon).floor_i32() {
+        for z in (at[2] - w + epsilon).floor_i32()..=(at[2] + w - epsilon).floor_i32() {
+            out.push((BlockPos::new(x, y, z), on_ground, at[1], entity));
         }
-        if self.states[i] == 0 {
-            let sensing = if b.senses_entities(state) { SENSING } else { 0 };
-            let leaf = if b.is_big_dripleaf(state) { LEAF } else { 0 };
-            self.states[i] = KNOWN | sensing | leaf;
-        }
-        self.states[i] & !KNOWN
-    }
-    /// The bits of section `s` of the chunk at `(cx, cz)`, as `World::may_hold`
-    /// reads it: a missing chunk is air, a palette of the whole registry may
-    /// hold anything, and an entry no block uses any more still counts.
-    fn section(&mut self, world: &World, b: &Behaviours, (cx, s, cz): (i32, i32, i32)) -> u8 {
-        if let Some(&bits) = self.sections.get(&(cx, s, cz)) {
-            return bits;
-        }
-        let bits = match world.chunks.get(&(cx, cz)) {
-            None => self.state(b, world.air),
-            // The level's chunks hold its column (`World::shape`); one that
-            // did not would have its cells read.
-            Some(chunk) if chunk.layout() != world.layout() => SENSING | LEAF,
-            Some(chunk) => match chunk.sections.get(s as usize) {
-                Some(section) if !section.blocks.is_global() => {
-                    let mut bits = 0;
-                    section.blocks.maybe_has(|v| {
-                        bits |= self.state(b, BlockStateId(v));
-                        bits == SENSING | LEAF
-                    });
-                    bits
-                }
-                _ => SENSING | LEAF,
-            },
-        };
-        self.sections.insert((cx, s, cz), bits);
-        bits
-    }
-    /// Whether a block of the cells `lo..=hi` may answer to `bits`, read now:
-    /// `World::may_hold` of [`Self::state`]'s questions. `false` means that no
-    /// cell holds such a block at this moment.
-    fn may_hold(&mut self, world: &World, b: &Behaviours, (lo, hi): CellBox, bits: u8) -> bool {
-        #[cfg(test)]
-        {
-            if self.read_every_cell {
-                return true;
-            }
-        }
-        // The answers kept are for the world as it was read: once a block is
-        // set (by the sweep itself) or a chunk comes or goes, all are read
-        // again.
-        let now = (world.revision, world.chunks.membership_revision());
-        if self.stamp != Some(now) {
-            self.sections.clear();
-            self.stamp = Some(now);
-        }
-        let layout = world.layout();
-        let (bottom, top) = (layout.min_y(), layout.max_y() - 1);
-        // Heights outside the sections read as state 0, or as air without a chunk.
-        if (lo[1] < bottom || hi[1] > top)
-            && (self.state(b, BlockStateId(0)) | self.state(b, world.air)) & bits != 0
-        {
-            return true;
-        }
-        let sections = (lo[1].max(bottom) - bottom) >> 4..=(hi[1].min(top) - bottom) >> 4;
-        for cx in lo[0] >> 4..=hi[0] >> 4 {
-            for cz in lo[2] >> 4..=hi[2] >> 4 {
-                for s in sections.clone() {
-                    if self.section(world, b, (cx, s, cz)) & bits != 0 {
-                        return true;
-                    }
-                }
-            }
-        }
-        #[cfg(test)]
-        {
-            self.passed_over += 1;
-        }
-        false
-    }
-}
-
-#[cfg(test)]
-mod sweep_sections_tests {
-    use super::*;
-
-    /// [`SweepSections::may_hold`] answers as `World::may_hold` does for its
-    /// two questions, over section and chunk edges, above and below the world
-    /// and where no chunk is, and reads a section again once a block is set:
-    /// an answer given before an effect of the sweep is not kept after it.
-    #[test]
-    #[ignore = "daily"]
-    fn sweep_sections_answer_as_world_may_hold() {
-        let mut resources = None;
-        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
-        let registry = game.pack.assets.registry;
-        let plate = registry
-            .default_state("minecraft:stone_pressure_plate")
-            .unwrap();
-        let leaf = registry.default_state("minecraft:big_dripleaf").unwrap();
-        for (x, z) in [(0, 0), (1, 0)] {
-            let chunk = std::sync::Arc::new(horizon_client::chunk::Chunk::empty(x, z));
-            game.world.chunks.insert((x, z), chunk);
-        }
-        // A plate in chunk (0, 0)'s section 64..80, a leaf in chunk (1, 0)'s.
-        game.world.set(3, 64, 3, plate).unwrap();
-        game.world.set(20, 70, 5, leaf).unwrap();
-        let b = game.res.behaviours();
-        let mut sweep = SweepSections::default();
-        let boxes: [CellBox; 10] = [
-            ([2, 63, 2], [3, 65, 3]),
-            ([5, 64, 5], [6, 65, 6]),
-            ([5, 79, 5], [5, 80, 5]),
-            ([2, 40, 2], [3, 41, 3]),
-            ([14, 64, 2], [17, 65, 3]),
-            ([20, 70, 5], [20, 70, 5]),
-            ([-1, 64, -1], [0, 65, 0]),
-            ([40, 64, 0], [41, 65, 1]),
-            ([0, 318, 0], [1, 330, 1]),
-            ([0, -80, 0], [1, -70, 1]),
-        ];
-        for cells in boxes {
-            let (lo, hi) = cells;
-            let sensing = game.world.may_hold(lo, hi, |s| b.senses_entities(s));
-            let leaves = game.world.may_hold(lo, hi, |s| b.is_big_dripleaf(s));
-            assert_eq!(
-                sweep.may_hold(&game.world, b, cells, SENSING),
-                sensing,
-                "{cells:?}"
-            );
-            assert_eq!(
-                sweep.may_hold(&game.world, b, cells, LEAF),
-                leaves,
-                "{cells:?}"
-            );
-        }
-        // Not every answer is yes: the plate's section and the leaf's only.
-        assert!(sweep.may_hold(&game.world, b, boxes[0], SENSING));
-        assert!(!sweep.may_hold(&game.world, b, boxes[0], LEAF));
-        assert!(sweep.may_hold(&game.world, b, boxes[5], LEAF));
-        assert!(!sweep.may_hold(&game.world, b, boxes[3], SENSING));
-        assert!(!sweep.may_hold(&game.world, b, boxes[7], SENSING));
-        // A section answered for is read again once a block is set in it.
-        let high = ([4, 100, 4], [5, 101, 5]);
-        assert!(!sweep.may_hold(&game.world, b, high, SENSING));
-        game.world.set(4, 100, 4, plate).unwrap();
-        assert!(sweep.may_hold(&game.world, b, high, SENSING));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "daily"]
+    fn air_chunks_draw_the_same_however_the_ticking_list_is_kept() {
+        use horizon_client::{chunk::Chunk, motion::PlayerMotion};
+        use horizon_core::{
+            geometry::Vec3,
+            position::ChunkPos,
+            random::{LegacyRandom, LevelRandom, RandomSource},
+        };
+        use std::sync::Arc;
+
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.build_registries();
+            game.set_allow_commands(true);
+            for cx in -2..=2 {
+                for cz in -2..=2 {
+                    let mut chunk = Chunk::empty(cx, cz);
+                    chunk.lit = true;
+                    game.world.chunks.insert((cx, cz), Arc::new(chunk));
+                    let _ = game.block_ticks.add_empty_chunk(ChunkPos::new(cx, cz));
+                }
+            }
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5)).unwrap());
+            game.update_chunk_tickets();
+            game.world.random = LevelRandom::for_level(LegacyRandom::new(12345));
+            assert!(game.run_command("gamerule random_tick_speed 50"));
+
+            // `tickChunk` draws `nextInt(48)` `randomTickSpeed` times in each ticking
+            // chunk, and takes a random position for each 0.
+            let mut random = LegacyRandom::new(12345);
+            let mut position = game.block_ticks.random_tick_value;
+            let mut tick = |game: &mut crate::game::Game<'_>, chunks: usize| {
+                for _ in 0..chunks * 50 {
+                    if random.next_int_bound(48).unwrap() == 0 {
+                        position = position.wrapping_mul(3).wrapping_add(1_013_904_223);
+                    }
+                }
+                game.tick_blocks().unwrap();
+                assert_eq!(game.world.random.state(), random.state());
+                assert_eq!(game.block_ticks.random_tick_value, position);
+            };
+            // The middle 3 x 3 have their neighbours.
+            for _ in 0..3 {
+                tick(game, 9);
+            }
+            // A block written: the chunks are read again, the draws stand.
+            assert!(game.run_command("setblock 5 64 5 minecraft:stone"));
+            tick(game, 9);
+            tick(game, 9);
+            // A chunk that stops being lit leaves the list, and comes back.
+            for (lit, chunks) in [(false, 8), (true, 9)] {
+                Arc::make_mut(game.world.chunks.get_mut(&(0, 0)).unwrap()).lit = lit;
+                tick(game, chunks);
+                tick(game, chunks);
+            }
+            // So does one whose neighbour unloads.
+            game.world.chunks.remove(&(2, 0));
+            tick(game, 6);
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn random_tick_speed_zero_and_empty_block_events_skip_without_breaking_active_ticks() {
@@ -808,8 +957,7 @@ mod tests {
                     let _ = game.block_ticks.add_empty_chunk(ChunkPos::new(cx, cz));
                 }
             }
-            game.player =
-                Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5)).unwrap());
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5)).unwrap());
             game.update_chunk_tickets();
             game.world.random = horizon_core::random::LevelRandom::for_level(
                 horizon_core::random::LegacyRandom::new(12345),
@@ -855,125 +1003,58 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn vanished_guest_only_trips_wire_after_reappearing() {
+        use crate::game::lan_mobs::view_tests::game_of;
+
+        let mut resources = None;
+        let (mut game, _received) = game_of(&mut resources, &[(2, "Staff", 8.5)]);
+        game.tick_guests();
+        let node = mod_api::PermissionNode::new(
+            "staff-tools.vanish.see",
+            mod_api::PermissionValueType::Boolean,
+        );
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        assert!(hub.set_node_hidden(2, Some(node)));
+        let registry = game.pack.assets.registry;
+        let wire = registry.default_state("minecraft:tripwire").unwrap();
+        game.world.set(8, 100, 8, wire).unwrap();
+        game.tick_blocks().unwrap();
+        assert_eq!(game.world.block(8, 100, 8), wire);
+        assert!(game.lan.as_mut().unwrap().hub.set_node_hidden(2, None));
+        game.tick_blocks().unwrap();
+        let state = registry.state(game.world.block(8, 100, 8)).unwrap();
+        assert_eq!(state.properties.get("powered").unwrap(), "true");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn vanished_guest_contributes_no_weight_to_a_shared_plate() {
+        use crate::game::lan_mobs::view_tests::game_of;
+
+        let mut resources = None;
+        let (mut game, _received) =
+            game_of(&mut resources, &[(2, "Staff", 8.5), (3, "Guest", 8.5)]);
+        game.tick_guests();
+        let node = mod_api::PermissionNode::new(
+            "staff-tools.vanish.see",
+            mod_api::PermissionValueType::Boolean,
+        );
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        assert!(hub.set_node_hidden(2, Some(node)));
+        let registry = game.pack.assets.registry;
+        let plate = registry
+            .default_state("minecraft:light_weighted_pressure_plate")
+            .unwrap();
+        game.world.set(8, 100, 8, plate).unwrap();
+        game.tick_blocks().unwrap();
+        let state = registry.state(game.world.block(8, 100, 8)).unwrap();
+        assert_eq!(state.properties.get("power").unwrap(), "1");
+    }
 }
 
 #[cfg(test)]
-mod entity_box_tests {
-    use super::*;
-    use crate::game::entity::{Entity as _, entity_lists_of, for_each_entity};
-    use horizon_client::chunk::Chunk;
-    use horizon_client::entities::ItemEntity;
-    use horizon_client::items::ItemStack;
-    use horizon_client::mobs::Mob;
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
-
-    /// The cells the walk of the boxes takes from the boxes the walk of the feet kept are the
-    /// cells it took when it worked each box out again: every sweeping entity that presses
-    /// blocks, in the lists' order, in the entity-ticking chunks only. Mobs of several sizes
-    /// (bats ignore block triggers), dead ones not yet removed, removed ones, items, some on
-    /// plates, some past the simulation distance.
-    #[test]
-    #[ignore = "daily"]
-    fn kept_boxes_touch_the_cells_boxes_worked_out_again_touch() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.settings.simulation_distance = 4;
-            game.settings.render_distance = 12;
-            let registry = game.pack.assets.registry;
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let plate = registry
-                .default_state("minecraft:stone_pressure_plate")
-                .unwrap();
-            game.player = Some(
-                horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(8.5, 65.0, 8.5))
-                    .unwrap(),
-            );
-            // Chunks (0, 0) to (2, 0) inside the simulation distance, (8, 0) past it.
-            for cx in [0, 1, 2, 8] {
-                game.world
-                    .chunks
-                    .insert((cx, 0), Arc::new(Chunk::empty(cx, 0)));
-            }
-            for cx in [0, 1, 2, 8] {
-                game.load_ticking_neighbourhood(cx, 0);
-                for x in 16 * cx..16 * cx + 16 {
-                    for z in 0..16 {
-                        game.world.set(x, 63, z, stone).unwrap();
-                        if (x + z) % 5 == 0 {
-                            game.world.set(x, 64, z, plate).unwrap();
-                        }
-                    }
-                }
-            }
-            let kinds = [
-                "minecraft:zombie",
-                "minecraft:bat",
-                "minecraft:cow",
-                "minecraft:slime",
-                "minecraft:pufferfish",
-                "minecraft:chicken",
-            ]
-            .map(|id| game.res.mob_types().get(id).unwrap().clone());
-            let mut seed = 0x2545_F491_4F6C_DD1Du64;
-            let mut next = |n: u64| {
-                seed = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                (seed >> 33) % n
-            };
-            let mut id = 0u32;
-            for i in 0..400 {
-                id += 1;
-                let cx = [0, 1, 2, 8][next(4) as usize];
-                let at = Vec3::new(
-                    f64::from(16 * cx) + next(1_600) as f64 / 100.0,
-                    64.0 + next(300) as f64 / 100.0,
-                    next(1_600) as f64 / 100.0,
-                );
-                if i % 4 == 3 {
-                    let stack = ItemStack::new("minecraft:stone", 1);
-                    let mut item = ItemEntity::new(id, stack, at, Vec3::ZERO, 0.0);
-                    item.on_ground = next(2) == 0;
-                    game.dropped.push(item);
-                    continue;
-                }
-                let kind = kinds[next(kinds.len() as u64) as usize].clone();
-                let mut mob = Mob::new(id, kind, at, 0.0);
-                mob.on_ground = next(2) == 0;
-                mob.extra.size = next(4) as i32;
-                match next(10) {
-                    0 => mob.health = 0.0,
-                    1 => mob.removed = true,
-                    2 => mob.extra.age = -24_000,
-                    _ => {}
-                }
-                game.mobs.push(mob);
-            }
-            game.update_chunk_tickets();
-            for _ in 0..3 {
-                game.tick_blocks().unwrap();
-            }
-            // The walk of the boxes as it was, over the lists as they are now.
-            let ticking = game.entity_ticking_area();
-            let mut again = Vec::new();
-            for_each_entity!(entity_lists_of!(game), entity => {
-                if entity.triggers_blocks() && entity.sweeps_blocks_inside() {
-                    let at = entity.position();
-                    if ticking(at.x.floor() as i32, at.z.floor() as i32) {
-                        let b = entity.bounds();
-                        let (lo, hi) = (b.min_position(), b.max_position());
-                        again.push(box_cells([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]));
-                    }
-                }
-            });
-            assert_eq!(game.tick_scratch.touched, again);
-            let kept = &game.tick_scratch.entity_boxes;
-            assert!(again.len() > 100, "{} boxes touched", again.len());
-            assert!(
-                kept.iter().filter(|(_, b)| b.is_none()).count() > 20,
-                "too few entities past the simulation distance or removed"
-            );
-            assert!(kept.len() > again.len(), "no bat, removed or far entity kept");
-        });
-    }
-}
+#[path = "tests/entity_inside_tests.rs"]
+mod entity_inside_tests;

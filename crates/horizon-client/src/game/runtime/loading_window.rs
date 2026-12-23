@@ -91,22 +91,18 @@ pub(super) fn build_renderer(
     // adopted. Configure the world swapchain before its first gameplay frame instead of
     // waiting for `Game::apply_settings` after the handoff.
     renderer.set_present_mode(vsync, settings.present_mode);
-    renderer.hud.sprite_animations = atlas
-        .sprite_animations
-        .iter()
-        .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
-        .collect();
-    renderer
-        .hud
-        .set_text_shader(&renderer.device, atlas.text_shaders.gui.as_deref());
-    renderer
-        .hud
-        .set_blit_shader(&renderer.device, atlas.blit_shader.as_deref());
+    renderer.hud.install_atlas(&renderer.device, atlas);
     pack.item_renderer
         .prepare_glint_atlas(renderer.device.limits().max_texture_dimension_2d, filtering)?;
     renderer.set_lines_shader(atlas.lines_shader.as_deref());
     renderer.set_world_text_shaders(&atlas.text_shaders);
-    renderer.set_sky_shaders(atlas.sky_shader.as_deref(), atlas.stars_shader.as_deref());
+    renderer.set_sky_shaders(
+        atlas.sky_shader.as_deref(),
+        atlas.stars_shader.as_deref(),
+        atlas.sunrise_shader.as_deref(),
+    );
+    renderer.set_lightmap_shader(atlas.lightmap_shader.as_deref());
+    renderer.set_light_palettes(assets.lightmaps.clone());
     renderer.set_custom_sky(&*pack.custom_sky);
     renderer.set_shared_material_maps(&atlas.material_maps);
     let cit_glints = pack.item_renderer.cit.as_ref().map(|c| &c.glint_textures);
@@ -119,6 +115,20 @@ pub(super) fn build_renderer(
         let r = atlas.sprites.get(name)?;
         Some([r.u0, r.v0, r.u1, r.v1])
     })?;
+    // After the last fallible step: the item renderer is shared with the renderer this one
+    // replaces, so a failed build must leave its GUI item state alone.
+    let model_lights = horizon_client::item_render::gui::items_flat_lights();
+    let block_lights = horizon_client::item_render::gui::items_3d_lights();
+    pack.item_renderer.install_core_gui(|sheet| {
+        renderer.set_core_model_shaders(
+            atlas,
+            sheet,
+            [
+                [model_lights.0, model_lights.1],
+                [block_lights.0, block_lights.1],
+            ],
+        )
+    });
     Ok(renderer)
 }
 
@@ -133,6 +143,7 @@ pub(super) fn loading_renderer(
     previous: Option<&Renderer>,
     api: horizon_client::graphics::GraphicsApi,
     rays: bool, // The startup pick declares `[ray_tracing]`: the world renderer keeps this device.
+    ray_tracing: horizon_client::graphics::RayTracingMode,
 ) -> Result<Renderer> {
     static FORCEFIELD: [u8; 4] = [0; 4];
     static EMPTY_HUD: [u8; 4] = [0, 0, 0, 255];
@@ -175,19 +186,15 @@ pub(super) fn loading_renderer(
         false,
         (false, false),
         // An 8-bit frame, which HDR output takes as well: HDR off until the settings apply.
-        &horizon_client::graphics::Graphics::default(),
-        horizon_client::gfx::FrameRequest {
-            ray_tracing: rays,
+        &horizon_client::graphics::Graphics {
+            ray_tracing,
             ..Default::default()
         },
+        horizon_client::gfx::FrameRequest::new().with_ray_tracing(rays),
         previous.map(|r| r.display_reading()).unwrap_or_default(),
     ))?;
     if let Some(atlas) = atlas {
-        renderer.hud.sprite_animations = atlas
-            .sprite_animations
-            .iter()
-            .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
-            .collect();
+        renderer.hud.install_atlas(&renderer.device, atlas);
     }
     Ok(renderer)
 }
@@ -206,15 +213,18 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: horizon_client::environment::Sky::default(),
+        celestial_visibility: Default::default(),
         shadow_scene_revision: (0, 0),
         shadow_cache: false,
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         water_plane: None,
         cave_culling: false,
         title: true,
+        gui_only: false,
         sky_blocked: false,
         skybox: false,
         end_sky: false,
@@ -227,7 +237,7 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
+        look: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -280,7 +290,6 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
 /// options, packs, mods, control socket, benchmark and world selection the
 /// old `run` did after loading. `None` means a harness or dedicated run
 /// finished here instead.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn start_game<'a>(
     res: &'a Arc<Resources>,
     pack: PackResources,
@@ -301,6 +310,7 @@ pub(super) fn start_game<'a>(
         Some(settings) => settings,
         None => Settings::load(&Game::options_path()),
     };
+    settings.packs_override_leaves = Some(pack.packs_override_leaves);
     if let Some(d) = options.distance_override {
         settings.render_distance = d;
     }
@@ -308,13 +318,14 @@ pub(super) fn start_game<'a>(
     // here, from the same entity-model document the rest worker read.
     let prepared = match prepared {
         Some(prepared) => Some(prepared),
-        None => Some(GameCpuResources::load(
+        None => Some(GameCpuResources::load_for_side(
             &horizon_assets::resource_source::ResourceRoot::new(
                 options.resources.clone(),
                 packs::cache_dir(),
                 pack.source.clone(),
             ),
             entity_models.as_deref(),
+            options.execution_role.is_logical_server(),
         )?),
     };
     let mut game = Game::new(res, pack, gui, options, settings, audio, prepared)?;
@@ -325,7 +336,7 @@ pub(super) fn start_game<'a>(
     if pack_error.is_some() {
         // Minecraft.clearResourcePacksOnError: the selection is cleared and
         // saved, so the next launch starts without the packs.
-        game.settings.resource_packs.clear();
+        game.settings.set_resource_packs(Vec::new());
         game.settings.save(&Game::options_path());
     }
     if game.options.benchmark.is_some() {
@@ -340,6 +351,9 @@ pub(super) fn start_game<'a>(
     // Benchmarks measure the game alone.
     if game.options.benchmark.is_none() {
         game.start_mods();
+        if game.options.execution_role.is_client() {
+            game.configure_chat_history();
+        }
     }
     // The initial load's client reload listeners, registered and staged by
     // the loader thread, publish now that the game owns the assets.
@@ -356,7 +370,9 @@ pub(super) fn start_game<'a>(
             control.sender(),
             horizon_client::benchmark::Setup {
                 scenario,
-                started,
+                // The report's startup times count from the process's start, not
+                // from `run`: what `entry` does before it belongs to the start too.
+                started: horizon_client::spans::startup::origin().unwrap_or(started),
                 app: horizon_bench::App {
                     name: "horizon-client".into(),
                     version: horizon_client::crash::version(),
@@ -410,6 +426,7 @@ pub(super) fn start_game<'a>(
     game.publish_initial_client_models()?;
     // Finish Setup -> Config -> World before any screen, connection, input or tick hooks.
     game.native_configs_client_start();
+    game.refresh_creative_catalog();
     // After the World phase: the Host bridge refuses add_particle during Setup, as for a mod.
     if let Some(directory) = std::env::var_os("HORIZON_NATIVE_CLIENT_PARTICLES_FIXTURE") {
         game.run_native_client_particles_fixture(std::path::Path::new(&directory))?;
@@ -418,6 +435,12 @@ pub(super) fn start_game<'a>(
     if let Some(error) = pack_error {
         game.open_options_at(true, horizon_client::options_ui::Page::Packs);
         game.ui.options.resource_error = Some(error);
+    } else if !game.mods.content_refused.lock().unwrap().is_empty()
+        && horizon_client::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        // A content mod was refused at load: the Mods page says which and why, as a pack's
+        // failure opens the Packs page.
+        game.open_options_at(true, horizon_client::options_ui::Page::Mods);
     }
     match game.options.world.clone() {
         _ if game.options.server.is_some() => {
@@ -425,7 +448,7 @@ pub(super) fn start_game<'a>(
                 game.options.server.clone().unwrap_or_default(),
                 game.options.player_name(),
             );
-            game.connect_server(&address, &name)?;
+            game.connect_quick_play(&address, &name)?;
             if let Some(report) = std::env::var_os("HORIZON_NET_REPORT") {
                 game.run_net_harness(report.as_ref())?;
                 return Ok(None);
@@ -434,14 +457,18 @@ pub(super) fn start_game<'a>(
         Some(folder) => {
             let (seed, creative) = (game.options.seed, game.options.creative);
             if std::env::var_os("HORIZON_COMMAND_SCRIPT").is_some() {
-                // The loaded-command fixture pins the server's valid minimum.
-                // Client options reject simulationDistance2 (their UI starts at5),
-                // so an options.txt value cannot establish this prerequisite.
-                if std::env::var_os("HORIZON_HARNESS_LOADED_FIXTURE").is_some() {
-                    game.settings.simulation_distance = 2;
+                // The command oracle gives its stand-in player temporary DRAGON tickets
+                // for only a 5x5 area. Keep the native harness at that same radius: the
+                // player's normal simulation distance would tick unrelated generated
+                // chunks and let their scheduled ticks consume the level random.
+                if let Some(distance) = std::env::var_os("HORIZON_COMMAND_SIMULATION_DISTANCE")
+                    .and_then(|value| value.to_str()?.parse().ok())
+                {
+                    game.settings.simulation_distance = distance;
+                    game.command_harness_scheduled_tick_range = true;
                 }
                 // Headless, but with the same server and memory connection as play.
-                game.open_integrated(&folder, None, Some(seed), creative, None)?;
+                game.open_integrated(&folder, None, seed, creative, None)?;
             } else {
                 // Start after the window is handed over, so --world uses the
                 // same responsive initialization path as the title screen.
@@ -452,7 +479,7 @@ pub(super) fn start_game<'a>(
                 game.pending_entry = Some(PendingWorldEntry::Local {
                     folder,
                     name: None,
-                    seed: Some(seed),
+                    seed,
                     creative,
                     create: None,
                     existing_only: false,

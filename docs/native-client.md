@@ -1,6 +1,6 @@
 # Horizon native client
 
-`horizon-client` is the playable Rust client for Minecraft Java Edition 26.3.
+`horizon-client` is the playable Rust client for Minecraft Java Edition 26.4.
 It streams a world around the player on worker threads, renders every vanilla
 block model with smooth lighting and biome tints, and runs the validated player
 physics, health and hunger at 20 ticks per second. You can mine with vanilla
@@ -9,7 +9,7 @@ craft in the 2x2 inventory grid or on a crafting table, and save and reload worl
 in vanilla's Anvil format.
 
 **Status:** playable; players get it through [the launcher](../launcher/README.md). The [harness table](status.md#what-the-harnesses-compare)
-in the README scores each subsystem against vanilla and lists what is still
+scores each subsystem against vanilla and lists what is still
 missing; [Rust rewrite status](rust-parity.md) has the details.
 
 On Windows, the launcher uses a stable executable path for each game home across
@@ -17,6 +17,56 @@ release and native-mod updates. Its private runtime copy lives under the launche
 data folder in `run/<home key>/game/`; installed versions remain intact. Opening a
 world to other machines can still require an initial Windows Firewall permission.
 The launcher does not create firewall rules or change network-profile settings.
+
+## Find your best graphics settings
+
+From the title screen, open **Options → Video Settings → Graphics Benchmark**.
+The benchmark changes only two settings: render distance and graphics API. GPU culling
+stays on Auto during every trial and is never changed, and so do far terrain, shaders,
+render resolution, simulation distance, present mode, workers and budgets.
+
+**Find my best settings** compares every graphics API this system offers (Vulkan and
+OpenGL on Linux, DirectX 12, Vulkan and OpenGL on Windows, Metal on macOS) at one
+render distance, then measures the best API at a second distance. It fits frame time
+against render distance to predict where each preset's target is met and checks that
+distance with a real trial. **Run thorough benchmark** measures up to render distance 64
+and repeats every measurement. Render distances it tries are multiples of 4 from 8 up.
+Each trial is its own game process, so a crash in one API only skips that trial. An API the
+GPU has no adapter for is shown as "Not supported by this GPU" and skipped next time.
+
+The first run generates a benchmark world once ("Preparing benchmark world") and keeps
+it under `graphics-benchmark/` in the game folder; every trial gets a copy. A new game
+build generates it again. Quick generates out to render distance 32 and times it: if
+the extra chunks to reach 64 would take under a minute at that speed, it goes on to
+64, so quick can measure real trials up to 64. Otherwise it stays at 32 and labels
+anything higher as an estimate. Quick also stops at 32 when an RD 32 trial loaded
+slowly. Thorough always goes to 64.
+
+Three presets come out of it, shown side by side with the render distance and a few
+words each, and the full reason when you point at one:
+
+- **Performance**: the highest frame rate, at render distance 8 unless even that
+  cannot hold 60 FPS.
+- **Balanced**: the highest render distance where the 1% low holds 60 FPS and the
+  average holds your display's refresh rate.
+- **Quality**: the highest render distance (up to 64) where the 1% low holds 60 FPS.
+
+If no render distance reaches 60 FPS, the page says so and offers the fastest option.
+Two APIs whose speeds differ by less than the measurement noise are not ranked: the
+one Horizon already uses stays. Each trial is listed below the presets as "average FPS |
+1% low FPS", green when the 1% low holds 60, orange from 30 and red below; point at
+one for its range, stutters and whether the CPU or GPU holds it back. Leave Horizon at the title while it measures: another
+world or game can distort the comparison.
+
+The benchmark opens separate worker windows with their own settings. If a trial
+crashes or times out, Horizon skips that combination. If you close Horizon or it
+crashes, the next title screen resumes where it stopped. Saved results are local to
+the instance, GPU, driver and game build. After an update, run again to get a current
+recommendation.
+
+Nothing changes until you press a preset. A new graphics API takes effect the next
+time you start the game. **Undo benchmark settings** restores the previous settings
+if they have not been manually changed since applying.
 
 ## musl Linux: manual installation
 
@@ -39,7 +89,7 @@ and cannot be loaded by this build; see [Alpine's GPU requirements](https://wiki
 Resource preparation needs a **musl-compatible system JDK 25** (including `java` and `javac`). Mojang's bundled
 Linux Java runtime needs glibc. Install JDK 25 from your distribution or another musl-compatible provider,
 set `JAVA_HOME` to that JDK, and check `"$JAVA_HOME/bin/java" -version`. You also need your own Minecraft Java
-Edition 26.3 installation and its server jar. Download the server jar yourself from the `downloads.server.url`
+Edition 26.4.1 installation and its server jar. Download the server jar yourself from the `downloads.server.url`
 in that version's launcher JSON. Horizon's preparer does not download it.
 
 Extract the archive and, inside its folder, run the following with your actual paths:
@@ -47,7 +97,7 @@ Extract the archive and, inside its folder, run the following with your actual p
 ```sh
 ./horizon-prepare --prepare --minecraft-dir /path/to/minecraft --server-jar /path/to/server.jar
 ./horizon-prepare sounds --minecraft-dir /path/to/minecraft
-./horizon-client --resources "$PWD/.local/horizon-client/26.3"
+./horizon-client --resources "$PWD/.local/horizon-client/26.4.1"
 ```
 
 The sounds command copies the sounds from your Minecraft installation's asset store. If that store is
@@ -63,12 +113,12 @@ glibc. An absent musl archive is not a reason to install the glibc archive on a 
 
 Use current stable Rust (1.90+) and JDK 25 (Python 3.11+ only for the development
 harnesses). A checkout never
-downloads the game: resource preparation imports **your own copy** (the 26.3
-client from your official launcher install, and the 26.3 server jar you
-downloaded yourself; see [Build from source](#run-from-a-checkout)),
+downloads the game: resource preparation imports **your own copy** (the 26.4
+client from your official launcher install, and the 26.4 server jar you
+downloaded yourself),
 verifies it against the pinned checksums, runs vanilla's data generator and small
 exporters against those jars, and extracts the jar's assets and data into ignored
-`.local/horizon-client/26.3/`. Sounds (about 380 MB) are copied from your
+`.local/horizon-client/26.4.1/`. Sounds (about 380 MB) are copied from your
 launcher's asset store by `horizon-prepare sounds`, each file checked against the asset
 index's SHA-1. Preparation also tries to replace the JAR's gray 1×1 title panorama
 placeholders with the full textures from that asset store. If the store is missing or
@@ -121,6 +171,12 @@ cargo run --release -p horizon-game -- --render-distance 12
 
 Development builds that link quickly: `cargo build --profile fast -p horizon-game`.
 
+On Windows, with the build prerequisites and prepared resources above and `python` on `PATH`, run
+`tools\build-and-run.bat --world "Dev World" --render-distance 8` from the checkout.
+It builds `target\fast\horizon-client.exe`, passes along game arguments, and prints the new
+temporary run directory. Saves, options and logs stay there by default, not in the checkout
+or in your regular Horizon profile. Each invocation starts with a fresh directory.
+
 `HORIZON_OCCLUSION_PROFILE=1` enables detailed entity-occlusion phase and bounds-scan timings
 in `horizon-ctl stats` and `bench`. The normal benchmark keeps these CPU-clock reads disabled;
 query, cache-hit and cull counters remain available without profiling.
@@ -153,6 +209,9 @@ Worlds autosave every 6000 ticks (5 minutes), when chunks unload and on quit.
 On headless Linux use `vscreen start ./target/release/horizon-client` and
 `vscreen shot`.
 
+Server dialogs replace the visible menu without closing it. Dismissing the
+dialog returns to the open inventory, container, or other screen.
+
 Sound: the game prints the output it opened (`Horizon: audio output ...`) or
 why it has none (`Horizon: no sound: ...`). It opens none with
 `HORIZON_NO_AUDIO` set, nor on a `vscreen`, where tests run beside someone
@@ -170,7 +229,9 @@ default buffer size.
 The native Rust adapter recognizes 26.2, 26.1.x, 1.21.11, 1.21.9/1.21.10,
 1.21.7/1.21.8, 1.21.6, 1.21.5, 1.21.4, 1.21.2/1.21.3, 1.21/1.21.1,
 1.20.5/1.20.6, 1.20.3/1.20.4 and 1.20.2. It is on by default: the server's status ping selects the adapter. Set
-`HORIZON_OLDER_SERVERS=0` before starting the game to turn it off. The client still needs its prepared **26.3** resources.
+`HORIZON_OLDER_SERVERS=0` before starting the game to turn it off. The client still needs its prepared **26.4** resources.
+
+Behind a proxy such as Velocity the status ping reports the client's own protocol, so no adapter is selected. Set `HORIZON_SERVER_PROTOCOL` to the server's protocol number (for example `776` for 26.2) to pin it; the status ping is then skipped.
 
 To turn it off for one run:
 
@@ -281,7 +342,11 @@ selects a separately prepared pin. `--only VERSION...` selects releases while
 still checking pinned constants. `--check` writes no tracked files and fails if
 any output differs; regeneration itself downloads nothing. This checks
 report-derived IDs; gameplay still needs its parity harnesses. When bumping the
-pin, regenerate these files and review the mappings with its reports.
+pin, regenerate these files and review the mappings with its reports. That
+regeneration also rewrites the data component table: `item::component` is the
+generated `data_component_type` module of `pinned_ids.rs` (every component in
+report order, with its `NAMES` table), so a bump that registers, renames or
+renumbers components shows up there rather than in a hand-typed list.
 
 ### Agent control (`horizon-ctl` and MCP)
 
@@ -292,7 +357,7 @@ local socket; under control, losing window focus does not pause the game or
 release held keys, so a script can play while you use other windows.
 
 ```sh
-cargo build --release -p horizon-game -p horizon-client-lib --bins
+cargo build --release -p horizon-game -p horizon-ctl --bins
 C=target/release/horizon-ctl
 $C launch --world Survival --seed 5 --wait   # start the game, open or create the world, wait for it
 $C state                                     # player, world, screen, crosshair target
@@ -351,8 +416,8 @@ client language; use `ui` to discover IDs for other widgets
   `dimension`, `world` (opened, closed). Take `last` from `events` before an
   action whose event you then `wait-for --since` it, so a fast one isn't missed.
 - **Screens:** `open-inventory`, `click-slot SLOT [right] [shift]` (0-8 hotbar,
-  9-35 inventory, 100+ crafting grid, 200 result, 300+ containers, 500-503
-  armor, 504 offhand, 600+ stations), `close`, `click-button LABEL` (any
+  9-35 inventory, 100+ crafting grid, 200 result, 300+ containers, 560-563
+  armor, 564 offhand, 600+ stations), `close`, `click-button LABEL` (any
   button of any screen or title menu, by its label),
   `click-at X Y`, `type TEXT` (on the create-world screen `--field name|seed
   --replace`), `chat`, `command`, `respawn`, `pause`, `resume`.
@@ -402,7 +467,10 @@ argument `mcp` (`--socket PATH` before `mcp` to pick a socket).
 `$HORIZON_CONTROL`, else `$XDG_RUNTIME_DIR/horizon-control.sock` (without a runtime
 directory and with a temporary directory every user shares, as `/tmp`,
 `horizon-<uid>/horizon-control.sock` in it, a folder only that user may open), or
-`--control-socket PATH` (`horizon-ctl --socket PATH`). Windows has no Unix
+`--control-socket PATH` (`horizon-ctl --socket PATH`). The socket file is made owner-only
+(0600) whatever the umask, and its folder must be this user's (or root's) and not
+world-writable without the sticky bit, so neither a permissive umask nor a shared
+folder exposes the console it carries. Windows has no Unix
 sockets: there the game listens on a random `127.0.0.1` port and writes
 `{"transport":"tcp","port":N,"token":"..."}` to the endpoint path
 (`%TEMP%\horizon-control.json` by default), readable only by its user; the
@@ -470,5 +538,5 @@ private.
 ## How it fits together
 
 Where each subsystem lives (game loop, rendering, streaming, light, meshing, saves) is in
-[AGENTS.md](../AGENTS.md#horizon-client-where-things-live) and [architecture.md](architecture.md). Every vanilla
+[architecture.md](architecture.md#horizon-client-where-things-live). Every vanilla
 comparison is a harness in `tools/` ([parity-workflow.md](parity-workflow.md)).

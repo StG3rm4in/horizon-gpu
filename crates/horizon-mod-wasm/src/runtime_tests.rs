@@ -12,6 +12,39 @@ mod nested_worker;
 mod calls;
 
 #[test]
+fn wasm_clipboard_imports_are_denied_without_a_host() {
+    use crate::boundary::{import_by_name, import_name};
+
+    let read = import_name("ClientHost", "clipboard_text").unwrap();
+    let write = import_name("ClientHost", "set_clipboard_text").unwrap();
+    let mut cx = Cx::default();
+    let mut reply = Writer::new();
+
+    // SAFETY: the context is live and exclusively borrowed. It has no native frame,
+    // so a regression that tries to acquire a clipboard-capable host will fail here.
+    unsafe { serve(import_by_name(read).unwrap(), &mut cx, &[], &mut reply) }.unwrap();
+    assert_eq!(
+        Reader::decode::<Option<String>>(reply.bytes()).unwrap(),
+        None
+    );
+
+    let mut input = Writer::new();
+    input.put("sample");
+    reply.clear();
+    // SAFETY: same live context, and input and reply use separate buffers.
+    unsafe {
+        serve(
+            import_by_name(write).unwrap(),
+            &mut cx,
+            input.bytes(),
+            &mut reply,
+        )
+    }
+    .unwrap();
+    assert!(!Reader::decode::<bool>(reply.bytes()).unwrap());
+}
+
+#[test]
 fn released_queue_empty_fast_path_does_not_wait_for_its_mutex() {
     let releases = Arc::new(Releases::<Id>::default());
     let guard = releases.entries.lock().unwrap();
@@ -344,7 +377,10 @@ fn an_oversized_guest_log_line_is_cut_before_it_is_copied() {
             Frame::default(),
             0,
             None,
-            |w| w.put(&format!("oversized-log-line {long}")),
+            |w| {
+                w.put(&3u8);
+                w.put(&format!("oversized-log-line {long}"));
+            },
             |r| r.take::<()>(),
         );
         assert_eq!(answer, Some(()));
@@ -1022,6 +1058,21 @@ fn nested_load_calls_do_not_extend_the_outer_deadline() {
         let entered = Cell::new(false);
         let mut random = Random(|| {
             entered.set(true);
+            // Busy-spinning exhausts the outer thread CPU budget so a nested Load cannot replenish it.
+            let cpu_start = thread_cpu();
+            let spin_cap = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < spin_cap {
+                let exhausted = matches!(
+                    cpu_start,
+                    Some(start)
+                        if thread_cpu()
+                            .is_some_and(|now| now.saturating_sub(start) >= Duration::from_millis(150))
+                );
+                if exhausted {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
             for _ in 0..1000 {
                 epoch.increment_epoch();
             }
@@ -2033,7 +2084,7 @@ fn a_guest_call_that_answers_nothing_names_why() {
             100,
             &mut Limits::new("a+b".into(), 64)
         ),
-        "epoch deadline: the call ran past its budget of 100 ticks (about 100 ms)"
+        "epoch deadline: the call ran past its budget of 100 ms of thread CPU time or the wall-clock backstop"
     );
     assert_eq!(
         fault_reason(
@@ -2374,4 +2425,160 @@ fn shared_memory_and_atomics_are_refused_and_an_ordinary_member_links() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn epoch_ticker_parks_while_idle_and_interrupts_active_guest_calls() {
+    crate::test_stack::on_guest_stack(|| {
+        let ticker = Arc::new(EpochTicker::new());
+        let engine = Engine::new(&engine_config()).unwrap();
+        {
+            let mut state = ticker.state.lock().unwrap();
+            state.engines.push(engine.weak());
+            state.started = true;
+        }
+        let thread = std::thread::spawn({
+            let ticker = Arc::clone(&ticker);
+            move || ticker.run()
+        });
+
+        // No active guest call: the ticker stays parked and records zero ticks.
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(ticker.ticks(), 0, "epoch ticker must not tick while idle");
+
+        // An active guest call wakes the ticker and interrupts a runaway loop.
+        let bytes = wat::parse_str(r#"(module (func (export "spin") (loop br 0)))"#).unwrap();
+        let module = wasmtime::Module::new(&engine, &bytes).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(10);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let spin = instance
+            .get_typed_func::<(), ()>(&mut store, "spin")
+            .unwrap();
+
+        let guard = ticker.enter();
+        let started = Instant::now();
+        let err = spin.call(&mut store, ()).unwrap_err();
+        drop(guard);
+
+        assert_eq!(
+            err.downcast_ref::<wasmtime::Trap>(),
+            Some(&wasmtime::Trap::Interrupt),
+            "expected epoch interrupt trap, got {err:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let ticks_after_call = ticker.ticks();
+        assert!(
+            ticks_after_call >= 10,
+            "expected >= 10 ticks, got {ticks_after_call}"
+        );
+
+        // Once the guard drops, the ticker parks again and stops ticking.
+        std::thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            ticker.ticks(),
+            ticks_after_call,
+            "epoch ticker must stop ticking once idle again"
+        );
+
+        ticker.stop();
+        thread.join().unwrap();
+    });
+}
+
+#[test]
+fn hook_budget_counts_cpu_time_not_wall_time() {
+    // A descheduled or sleeping hook: wall time far past the 100 ms budget,
+    // almost no CPU spent, so the group is not stopped.
+    assert!(deadline_continue(
+        100,
+        Some(Duration::from_millis(2)),
+        Duration::from_millis(850)
+    ));
+    // A genuinely looping hook spends its CPU budget and traps.
+    assert!(!deadline_continue(
+        100,
+        Some(Duration::from_millis(100)),
+        Duration::from_millis(100)
+    ));
+    // The wall-clock backstop interrupts at the next guest epoch check after a host call returns;
+    // it cannot end a synchronous host call while it is blocked.
+    assert!(!deadline_continue(
+        100,
+        Some(Duration::ZERO),
+        Duration::from_secs(5)
+    ));
+    // Without a thread CPU clock, wall time decides as before.
+    assert!(!deadline_continue(100, None, Duration::from_millis(100)));
+    assert!(deadline_continue(100, None, Duration::from_millis(50)));
+    // Load budgets keep wall-time semantics.
+    assert!(!deadline_continue(
+        horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS,
+        Some(Duration::ZERO),
+        Duration::from_millis(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS)
+    ));
+}
+
+#[test]
+#[ignore = "daily"]
+fn looping_constructor_of_an_import_less_group_hits_the_load_deadline() {
+    crate::test_stack::on_guest_stack(|| {
+        let engine = engine().unwrap();
+        let bytes = wat::parse_str(
+            r#"(module (@custom "dylink.0" "\01\04\00\00\00\00")
+            (func (export "__wasm_call_ctors") (loop br 0)))"#,
+        )
+        .unwrap();
+        let refusal = WasmMod::instantiate(
+            &engine,
+            DEFAULT_GROUP_MEMORY_MIB,
+            &[Member {
+                name: "spin",
+                module: &bytes,
+            }],
+            None,
+        )
+        .err()
+        .expect("a constructor that never returns must be interrupted");
+        assert!(
+            format!("{refusal:?}").contains("__wasm_call_ctors"),
+            "{refusal:?}"
+        );
+    })
+}
+
+fn host_log_payload(level: Option<u8>, text: &str) -> Vec<u8> {
+    let mut writer = Writer::new();
+    if let Some(level) = level {
+        writer.put(&level);
+    }
+    writer.put_str(text);
+    writer.into_bytes()
+}
+
+#[test]
+fn host_log_line_keeps_the_level_it_carries_and_falls_back_for_a_bare_string() {
+    assert_eq!(
+        super::host_log_line(&host_log_payload(Some(3u8), "a levelled line"), false).unwrap(),
+        (log::Level::Info, "a levelled line".to_owned())
+    );
+    assert_eq!(
+        super::host_log_line(&host_log_payload(Some(2u8), "a warning"), false).unwrap(),
+        (log::Level::Warn, "a warning".to_owned())
+    );
+    assert_eq!(
+        super::host_log_line(&host_log_payload(None, "a legacy bare line"), false).unwrap(),
+        (log::Level::Error, "a legacy bare line".to_owned())
+    );
+}
+
+#[test]
+fn host_log_line_keeps_a_truncated_head_and_refuses_trailing_bytes() {
+    let payload = host_log_payload(Some(3u8), "a head that runs past the copy");
+    let truncated = super::host_log_line(&payload, true).unwrap();
+    assert_eq!(truncated.0, log::Level::Error);
+    assert!(truncated.1.ends_with("(truncated)"));
+    let mut trailing = host_log_payload(Some(3u8), "a line");
+    trailing.push(7);
+    assert!(super::host_log_line(&trailing, false).is_err());
 }

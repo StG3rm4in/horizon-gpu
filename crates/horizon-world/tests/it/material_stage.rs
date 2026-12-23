@@ -184,6 +184,7 @@ fn density_context_survives_success_binding_failure_and_partial_chunk_failure() 
                 filler_gap: Arc::new(ConstantSampler(-1.)),
                 roots: None,
                 positive_y: [i32::MIN, i32::MAX],
+                two_d: [false, false, false],
             }
         } else {
             MaterialRule::Block(BlockStateId(3))

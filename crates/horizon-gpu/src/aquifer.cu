@@ -1,10 +1,11 @@
-// Horizon's aquifers (NoiseBasedAquifer, 26.3), operation by operation.
+// Horizon's aquifers (NoiseBasedAquifer, 26.4), operation by operation.
 // Fields evaluated like sample_value: AQ_BARRIER, AQ_FLOOD, AQ_SPREAD, AQ_LAVA, AQ_EXCL, AQ_SURFACE
 // (#defines to the generated functions). Double arithmetic like the CPU, without FMA contraction.
 //
 // Block code: 0 = density > 0 (default block, written in runs by fill_noise), 1 = air, 2 = default
-// fluid, 3 = lava, 8 = default block decided by the aquifer (pressure), plus 4 if the fluid update
-// is scheduled (should_schedule_fluid_update); -1 outside the grid.
+// fluid, 3 = lava, 8 = default block decided by the aquifer (pressure), plus 4 on a fluid whose
+// update is scheduled (should_schedule_fluid_update); -1 outside the grid. Never on air: the CPU's
+// fluid bands (for_terrain) answer air without knowing, and neither the fill nor the carving asks.
 #define AQ_NONE 0
 #define AQ_AIR 1
 #define AQ_WATER 2
@@ -160,7 +161,11 @@ __device__ __forceinline__ Status aq_status(const AqGrid &g, int i) {
   return s;
 }
 
-// compute_substance (closest then resolve); -1 if a cell falls outside the grid
+// A candidate with its scheduled update, which air does not carry
+__device__ __forceinline__ int aq_code(int candidate, bool plan) { return candidate | (plan && candidate != AQ_AIR ? 4 : 0); }
+
+// compute_substance (closest then resolve; the CPU's fluid bands are shortcuts to the same
+// substances); -1 if a cell falls outside the grid
 __device__ int aq_substance(int x, int y, int z, float density_f, int skip, const AqGrid &g, int sea) {
   double density = (double)density_f;
   if (density > 0.0) return AQ_NONE;
@@ -197,7 +202,7 @@ __device__ int aq_substance(int x, int y, int z, float density_f, int skip, cons
   int candidate = aq_a(a, y);
   if (s01 <= 0.0) {
     bool plan = s01 >= FLOWING_UPDATE_SIMILARITY ? !aq_equal(a, aq_status(g, idx[1])) : false;
-    return candidate | (plan ? 4 : 0);
+    return aq_code(candidate, plan);
   }
   if (candidate == AQ_WATER && aq_a(aq_picker(y - 1, sea), y - 1) == AQ_LAVA_FLUID) return candidate | 4;
   double memo = __longlong_as_double(0x7ff8000000000000ll);
@@ -212,7 +217,7 @@ __device__ int aq_substance(int x, int y, int z, float density_f, int skip, cons
               (s02 >= FLOWING_UPDATE_SIMILARITY && !aq_equal(a, c)) ||
               (s02 >= FLOWING_UPDATE_SIMILARITY && aq_similarity(dist[0], dist[3]) >= FLOWING_UPDATE_SIMILARITY &&
                !aq_equal(a, aq_status(g, idx[3])));
-  return candidate | (plan ? 4 : 0);
+  return aq_code(candidate, plan);
 }
 
 // ---------- kernels ----------
@@ -259,8 +264,8 @@ extern "C" __global__ void kaq_skip(int *SKIP, const int *S, int qx0, int qz0, i
   int grid = fdiv(max_surface + 12, 12) + 1;
   SKIP[c] = grid * 12 + 11 - 1;
 }
-// One thread per block: chunks one after the other (chunk = cz * nchx + cx), fill_noise order
-// within the chunk
+// One thread per block: chunks one after the other (chunk = cz * nchx + cx), DensityVolume's order
+// within the chunk (column z + x * 16, then Y)
 extern "C" __global__ void kaq_blocks(const float *DENS, signed char *CODES, const int *P, const int *ST, const int *SKIP,
                                      int chx0, int chz0, int nchx, int nch, int miny, int h, int cx0, int cy0, int cz0,
                                      int ncx, int ncy, int ncz, int sea) {
@@ -269,7 +274,7 @@ extern "C" __global__ void kaq_blocks(const float *DENS, signed char *CODES, con
   if (i >= per_chunk * nch) return;
   int c = (int)(i / per_chunk), r = (int)(i % per_chunk);
   int lc = r / h, ly = r % h;
-  int x = (chx0 + c % nchx) * 16 + (lc & 15), z = (chz0 + c / nchx) * 16 + (lc >> 4), y = miny + ly;
+  int x = (chx0 + c % nchx) * 16 + (lc >> 4), z = (chz0 + c / nchx) * 16 + (lc & 15), y = miny + ly;
   AqGrid g;
   g.P = P;
   g.ST = ST;
@@ -283,7 +288,7 @@ extern "C" __global__ void kaq_blocks(const float *DENS, signed char *CODES, con
 }
 
 // A region of the engine: density and codes in the layout of the block grid
-// (index ((z - Z0) * GX + (x - X0)) * h + (y - miny)); SKIP per chunk of the region (cz * nchx +
+// (index ((x - X0) * GZ + (z - Z0)) * h + (y - miny)); SKIP per chunk of the region (cz * nchx +
 // cx).
 extern "C" __global__ void kaq_blocks_region(const float *DENS, signed char *CODES, const int *P, const int *ST, const int *SKIP,
                                             int X0, int Z0, int GX, int GZ, int nchx, int miny, int h, int cx0, int cy0, int cz0,
@@ -291,7 +296,7 @@ extern "C" __global__ void kaq_blocks_region(const float *DENS, signed char *COD
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= (long)GX * GZ * h) return;
   long column = i / h;
-  int iy = (int)(i % h), ix = (int)(column % GX), iz = (int)(column / GX);
+  int iy = (int)(i % h), ix = (int)(column / GZ), iz = (int)(column % GZ);
   AqGrid g;
   g.P = P;
   g.ST = ST;
@@ -303,13 +308,13 @@ extern "C" __global__ void kaq_blocks_region(const float *DENS, signed char *COD
   g.ncz = ncz;
   CODES[i] = (signed char)aq_substance(X0 + ix, miny + iy, Z0 + iz, DENS[i], SKIP[(iz >> 4) * nchx + (ix >> 4)], g, sea);
 }
-// The codes of one chunk of the region, in fill_noise order (column x + z * 16, then Y)
-extern "C" __global__ void kaq_chunk(const signed char *CODES, signed char *OUT, int lx, int lz, int GX, int h) {
+// The codes of one chunk of the region, in DensityVolume's order (column z + x * 16, then Y)
+extern "C" __global__ void kaq_chunk(const signed char *CODES, signed char *OUT, int lx, int lz, int GZ, int h) {
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= 256L * h) return;
   int lc = (int)(i / h), iy = (int)(i % h);
-  int ix = lx * 16 + (lc & 15), iz = lz * 16 + (lc >> 4);
-  OUT[i] = CODES[((long)iz * GX + ix) * h + iy];
+  int ix = lx * 16 + (lc >> 4), iz = lz * 16 + (lc & 15);
+  OUT[i] = CODES[((long)ix * GZ + iz) * h + iy];
 }
 
 // ---------- Beardifier (terrain around structures), Horizon's Beardifier::sample_unchecked
@@ -365,14 +370,14 @@ __device__ float bd_value(int x, int y, int z, const int *PC, int np, const int 
 // Z = box of the affected blocks (6 integers); with_zone = 0 if the beardifier is empty.
 extern "C" __global__ void kbeard_chunk(const float *DENS, signed char *OUT, const int *PC, int np, const int *JC, int nj,
                                         const float *K, const int *Z, int with_zone, const int *P, const int *ST, int skip,
-                                        int lx, int lz, int X0, int Z0, int GX, int miny, int h, int cx0, int cy0, int cz0,
+                                        int lx, int lz, int X0, int Z0, int GZ, int miny, int h, int cx0, int cy0, int cz0,
                                         int ncx, int ncy, int ncz, int sea) {
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= 256L * h) return;
   int lc = (int)(i / h), iy = (int)(i % h);
-  int ixr = lx * 16 + (lc & 15), izr = lz * 16 + (lc >> 4);
+  int ixr = lx * 16 + (lc >> 4), izr = lz * 16 + (lc & 15);
   int x = X0 + ixr, y = miny + iy, z = Z0 + izr;
-  float d = DENS[((long)izr * GX + ixr) * h + iy];
+  float d = DENS[((long)ixr * GZ + izr) * h + iy];
   float b = 0.0f;
   if (with_zone && x >= Z[0] && y >= Z[1] && z >= Z[2] && x <= Z[3] && y <= Z[4] && z <= Z[5]) b = bd_value(x, y, z, PC, np, JC, nj, K);
   AqGrid g;

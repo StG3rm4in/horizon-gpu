@@ -16,6 +16,10 @@
 //! pressed, so a window and its installer can be different versions and this command line can't
 //! change. The SHA-256 travels in [`SHA256_ENV`], which an older installer ignores; an older window
 //! gives none, and a file that can't be checked doesn't go in.
+//!
+//! One exception, the bridge from the stopgap mirror launchers ([`bridge_target`]): their windows
+//! start the staged build itself as the installer, told the file to replace in [`TARGET_ENV`]. It
+//! puts only a copy of itself over an older mirror launcher ([`install_bridge`]).
 use crate::backend::{self, Staged};
 use std::ffi::OsString;
 use std::fs;
@@ -27,6 +31,22 @@ use std::time::Duration;
 pub const COMMAND: &str = "apply-update";
 const RESTART: &str = "--restart";
 const SHA256_ENV: &str = "HORIZON_LAUNCHER_UPDATE_SHA256";
+/// The launcher file to replace, set only by the windows of the mirror launchers
+/// (0.2.109-mirror.2 to mirror.4): for a `-mirror` update they start the staged build as its own
+/// installer, from its stage, and the SHA-256 in [`SHA256_ENV`] is the one their mirror key
+/// signed. No launcher from main sets it, and every command its update route starts goes without
+/// both ([`without_handoff_env`]). Read only by [`bridge_target`], and only in a mirror build.
+///
+/// The cost: the bridge stays while a mirror.2-4 launcher may hand over this way. Those take the
+/// newest `-mirror` tag they are offered, so every `-mirror` build published for them must keep
+/// it; it can go once no `-mirror` tag is published for them any more.
+const TARGET_ENV: &str = "HORIZON_LAUNCHER_UPDATE_TARGET";
+
+/// `cmd` without the handoff's variables this process may have been given: a launcher it starts
+/// never takes them for its own ([`TARGET_ENV`]).
+pub(crate) fn without_handoff_env(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove(TARGET_ENV).env_remove(SHA256_ENV)
+}
 /// On a launcher started by a restart for links.json's `min_launcher` (`min_launcher`): the new
 /// one, or the old one again after a failure, or this one when the new one was already in place.
 /// That launcher doesn't restart for the minimum again. The window gives it to its installer,
@@ -171,7 +191,8 @@ fn installer_command(
     window_args: impl IntoIterator<Item = OsString>,
 ) -> Command {
     let mut cmd = crate::process::command(installer);
-    cmd.args(installer_args(staged, restart, window_args))
+    without_handoff_env(&mut cmd)
+        .args(installer_args(staged, restart, window_args))
         .env(SHA256_ENV, &staged.sha256);
     if for_minimum {
         cmd.env(MIN_RESTARTED_ENV, "1");
@@ -184,7 +205,9 @@ fn installer_command(
 /// for the minimum.
 fn restart_command(target: &Path, args: Vec<OsString>, for_minimum: bool) -> Command {
     let mut cmd = crate::process::command(target);
-    cmd.args(args).env_remove(SHA256_ENV).stdin(Stdio::null());
+    without_handoff_env(&mut cmd)
+        .args(args)
+        .stdin(Stdio::null());
     if for_minimum {
         cmd.env(MIN_RESTARTED_ENV, "1");
     }
@@ -257,21 +280,282 @@ pub fn run() -> Option<i32> {
         );
         return Some(2);
     };
+    let own = backend::own_tag();
+    let bridge = bridge_target(
+        std::env::var_os(TARGET_ENV),
+        &request.staged.tag,
+        &own,
+        MIRROR_SYSTEM,
+    );
     wait_for_window(WAIT);
-    let result = install(&request.staged);
+    let (result, startable) = match &bridge {
+        Ok(None) => (install(&request.staged), true),
+        Ok(Some(target)) => {
+            let Bridged { result, startable } = match running_binary_sha256() {
+                Ok(running) => install_bridge(
+                    &request.staged,
+                    target,
+                    &Installer {
+                        work: &backend::update_work_dir(),
+                        own: &own,
+                        running: &running,
+                    },
+                    bridge_version,
+                    backend::place_staged_at,
+                ),
+                Err(e) => Bridged {
+                    result: Err(format!("{} was not installed: {e}", request.staged.tag)),
+                    startable: false,
+                },
+            };
+            (result, startable)
+        }
+        Err(refused) => (Err(refused.clone()), false),
+    };
     // Gone either way: a failed update is downloaded again at the next try. Other launchers' stages
     // are theirs.
     backend::remove_stage(&backend::update_work_dir(), &request.staged.payload);
     if let Err(e) = &result {
         record_failure(&request.staged.tag, e);
     }
-    if let Some(args) = request.restart {
-        let mut cmd = restart_command(&backend::update_target(), args, min_restarted());
+    if let (Some(args), Some(target)) = (request.restart, restart_target(&bridge, startable)) {
+        let mut cmd = restart_command(&target, args, min_restarted());
         if let Err(e) = cmd.spawn() {
-            record_failure(&request.staged.tag, &format!("{e}"));
+            record_failure(&request.staged.tag, &not_restarted(&result, &e));
         }
     }
     Some(i32::from(result.is_err()))
+}
+
+/// The failure to record when the launcher couldn't be started again after `result`: the
+/// install's own failure stays, with this one after it.
+fn not_restarted(result: &Result<(), String>, spawn: &std::io::Error) -> String {
+    match result {
+        Ok(()) => spawn.to_string(),
+        Err(first) => format!("{first}\nThe launcher could not be started again either: {spawn}"),
+    }
+}
+
+/// Whether mirror launchers were built for this system: Linux and Windows only.
+const MIRROR_SYSTEM: bool = cfg!(any(target_os = "linux", windows));
+
+/// The bridge from the mirror launchers' windows ([`TARGET_ENV`]): `given` is that variable,
+/// `tag` the staged update's and `own` this build's tag. Ok(None) without it, and in a build that
+/// isn't a mirror build or on a `system` no mirror launcher was built for (no mirror launcher
+/// hands over to one, and so no list-checked update is ever turned into this): the usual handoff. With it, this build is the staged update and
+/// installs itself, but only over an absolute path to a file that exists, and only as its own
+/// tag; anything else is refused. The list check ([`backend::offered_stage`]) is skipped there:
+/// the mirror launcher's home has no lists yet, and a list never offers a build as an update of
+/// itself. What it checks instead is in [`install_bridge`].
+fn bridge_target(
+    given: Option<OsString>,
+    tag: &str,
+    own: &str,
+    system: bool,
+) -> Result<Option<PathBuf>, String> {
+    let Some(given) = given.filter(|_| system && mirror_version(own).is_some()) else {
+        return Ok(None);
+    };
+    let target = PathBuf::from(&given);
+    if !target.is_absolute() || !target.is_file() {
+        return Err(format!(
+            "{tag} was not installed: {TARGET_ENV} is {}, not the absolute path of a launcher file.",
+            target.display()
+        ));
+    }
+    if tag != own {
+        return Err(format!(
+            "{tag} was not installed: the installer the window started is {own}, not that update."
+        ));
+    }
+    Ok(Some(target))
+}
+
+/// `X.Y.Z` and N of a mirror launcher's version or tag (`0.2.109-mirror.4`,
+/// `launcher@0.2.109-mirror.4`), and nothing else: numbers only, nothing after N.
+fn mirror_version(version: &str) -> Option<(&str, u64)> {
+    let version = version
+        .strip_prefix(backend::LAUNCHER_TAG_PREFIX)
+        .unwrap_or(version);
+    let (core, n) = version.split_once("-mirror.")?;
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = core.split('.');
+    if parts.clone().count() != 3 || !parts.all(number) || !number(n) {
+        return None;
+    }
+    Some((core, n.parse().ok()?))
+}
+
+/// Whether the launcher in place, `installed` (its `--version`), is one the bridge may replace:
+/// a mirror launcher of this build's `X.Y.Z` and an older N. That is exactly the one migration
+/// the bridge is for (mirror.2-4 to this build); anything else, even a newer launcher or one
+/// whose version can't be read, stays as it is.
+fn older_mirror(installed: Option<&str>, own: &str) -> Result<(), String> {
+    let theirs = installed.and_then(mirror_version);
+    match (theirs, mirror_version(own)) {
+        (Some((core, n)), Some((own_core, own_n))) if core == own_core && n < own_n => Ok(()),
+        _ => Err(format!(
+            "{own} was not installed: the launcher it would replace is {}, not a mirror launcher \
+             older than this one.",
+            installed.unwrap_or("not a launcher whose version could be read")
+        )),
+    }
+}
+
+/// What the installer starts again after it ran. On the usual handoff, the launcher in place. On
+/// the bridge, the file the window named, never this build, whose stage is gone by then: the new
+/// launcher, or after a refusal the old one, unchanged, when it was `startable` (it read as a
+/// launcher and is still the same file). After a refused [`TARGET_ENV`], nothing.
+fn restart_target(bridge: &Result<Option<PathBuf>, String>, startable: bool) -> Option<PathBuf> {
+    match bridge {
+        Ok(None) => Some(backend::update_target()),
+        Ok(Some(target)) => startable.then(|| target.clone()),
+        Err(_) => None,
+    }
+}
+
+/// How long the bridge waits for the target's `--version`. A mirror launcher answers at once; a
+/// file that hasn't by then is not taken for one.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a `--version` run that succeeded has, at least, to hand its output over.
+const PROBE_GRACE: Duration = Duration::from_secs(1);
+
+/// The version of the launcher the bridge would replace: only from a run that ends in time and
+/// succeeds ([`backend::launcher_version_within`]). Main's own route waits as long as it takes
+/// ([`backend::installed_launcher_version`]).
+fn bridge_version(target: &Path) -> Option<String> {
+    backend::launcher_version_within(target, PROBE_LIMIT, PROBE_GRACE)
+}
+
+/// The SHA-256 of the binary this process runs: through the running image itself on Linux
+/// (`/proc/self/exe`, even when the path was replaced since), by its path elsewhere.
+fn running_binary_sha256() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    let path = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let path = std::env::current_exe().map_err(|e| e.to_string())?;
+    backend::file_sha256(&path)
+}
+
+/// Where the bridge's installer runs: the update folder, its own tag and the SHA-256 of its own
+/// binary.
+struct Installer<'a> {
+    work: &'a Path,
+    own: &'a str,
+    running: &'a str,
+}
+
+/// What the bridge did, and whether the file it names may be started again ([`restart_target`]).
+#[derive(Debug, PartialEq)]
+struct Bridged {
+    result: Result<(), String>,
+    startable: bool,
+}
+
+/// A file as the system knows it: replaced, even by one of the same size, it is another one.
+#[derive(Debug, PartialEq)]
+struct FileId {
+    volume: u64,
+    index: u64,
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl FileId {
+    #[cfg(unix)]
+    fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path)?;
+        Ok(FileId {
+            volume: m.dev(),
+            index: m.ino(),
+            size: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+        })
+    }
+
+    #[cfg(windows)]
+    fn of(path: &Path) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let file = fs::File::open(path)?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // An OS-owned output buffer; `file` keeps the handle live.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let wide = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+        Ok(FileId {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            index: wide(info.nFileIndexHigh, info.nFileIndexLow),
+            size: wide(info.nFileSizeHigh, info.nFileSizeLow),
+            modified: (
+                i64::from(info.ftLastWriteTime.dwHighDateTime),
+                i64::from(info.ftLastWriteTime.dwLowDateTime),
+            ),
+        })
+    }
+}
+
+/// The bridge's install of `staged` over `target`, under that file's update lock, the lock the
+/// mirror launchers take too. Nothing goes in unless all of these hold:
+/// - the launcher there (`version` of it, read under the lock) is a mirror launcher older than
+///   this build ([`older_mirror`]);
+/// - the stage's archive still has the window's signed SHA-256, and what goes in is unpacked from
+///   it again ([`backend::place_checked`]);
+/// - that binary is byte for byte the one running as this installer (`running`): the bridge only
+///   ever puts a copy of itself in, the build the mirror launcher checked with its mirror key
+///   before it started it. So a stage left on disk, or a caller setting the variables, can't get
+///   any other code in: at most a copy of the very binary it already runs;
+/// - `target` is still the file whose version was read ([`FileId`]), checked again as the last
+///   thing before the swap.
+fn install_bridge(
+    staged: &Staged,
+    target: &Path,
+    installer: &Installer,
+    version: impl FnOnce(&Path) -> Option<String>,
+    place: impl FnOnce(&Staged, &Path, &dyn Fn(&Path) -> std::io::Result<()>) -> Result<(), String>,
+) -> Bridged {
+    let refused = |why: String| Bridged {
+        result: Err(why),
+        startable: false,
+    };
+    let _lock = match backend::lock_update(&backend::update_lock_file(target)) {
+        Ok(lock) => lock,
+        Err(e) => return refused(e),
+    };
+    let checked = match FileId::of(target) {
+        Ok(id) => id,
+        Err(e) => return refused(format!("{}: {e}", target.display())),
+    };
+    let installed = version(target);
+    let result = older_mirror(installed.as_deref(), installer.own).and_then(|()| {
+        backend::place_checked(installer.work, staged, |new| {
+            place(new, target, &|copy| {
+                let bytes = backend::file_sha256(copy).map_err(std::io::Error::other)?;
+                if bytes != installer.running {
+                    return Err(std::io::Error::other(format!(
+                        "{} is not the build this installer runs",
+                        staged.tag
+                    )));
+                }
+                if FileId::of(target)? != checked {
+                    return Err(std::io::Error::other(format!(
+                        "{} was replaced while this update was checked",
+                        target.display()
+                    )));
+                }
+                Ok(())
+            })
+        })
+    });
+    // Started again: the new launcher, or the old one when it is a launcher and still that file.
+    let startable = result.is_ok()
+        || (installed.is_some() && FileId::of(target).is_ok_and(|now| now == checked));
+    Bridged { result, startable }
 }
 
 fn wait_for_window(limit: Duration) {
@@ -283,15 +567,40 @@ fn wait_for_window(limit: Duration) {
     let _ = rx.recv_timeout(limit);
 }
 
+/// The handoff is an operation of its own, on its own snapshot: a staged update goes in only while
+/// the releases list still offers it, proven again with today's roles ([`backend::offered_stage`]).
 fn install(staged: &Staged) -> Result<(), String> {
+    let work = backend::update_work_dir();
     let target = backend::update_target();
+    let installed = backend::installed_launcher_version(&target);
+    let Some(staged) = still_wanted(installed.as_deref(), staged, || {
+        let snapshot = crate::dist::snapshot()?;
+        backend::offered_stage(&snapshot, &work, staged, &backend::own_tag())
+            .map_err(|why| format!("{} was not installed: {why}", staged.tag))
+    })?
+    else {
+        return Ok(());
+    };
     install_locked(
         &backend::update_lock_file(&target),
         || backend::installed_launcher_version(&target),
-        staged,
-        &backend::update_work_dir(),
+        &staged,
+        &work,
         backend::place_staged,
     )
+}
+
+/// `staged` as `offered` proves it, or None, unasked, when the launcher in place is already that
+/// version or a newer one: nothing to install, and nothing to say.
+fn still_wanted(
+    installed: Option<&str>,
+    staged: &Staged,
+    offered: impl FnOnce() -> Result<Staged, String>,
+) -> Result<Option<Staged>, String> {
+    if backend::already_in_place(installed, &staged.tag) {
+        return Ok(None);
+    }
+    offered().map(Some)
 }
 
 /// [`install_over`] under the update lock ([`backend::lock_update`]), with the version in place
@@ -358,372 +667,4 @@ fn failure_to_show(text: &str, version: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A failure is shown to the launcher it failed to replace, and not to one already at that
-    /// release or past it; a file without the tag line, from an older installer, still shows.
-    #[test]
-    fn a_failure_is_not_shown_once_its_release_is_in() {
-        let file = "launcher@0.2.41\nCould not replace the launcher: denied";
-        assert_eq!(
-            failure_to_show(file, "0.2.40").as_deref(),
-            Some("Could not replace the launcher: denied")
-        );
-        assert_eq!(failure_to_show(file, "0.2.41"), None);
-        assert_eq!(failure_to_show(file, "0.3.0"), None);
-        assert_eq!(
-            failure_to_show("Could not start it\nsecond line", "9.9.9").as_deref(),
-            Some("Could not start it\nsecond line")
-        );
-        assert_eq!(failure_to_show("launcher@0.2.41\n  ", "0.2.40"), None);
-    }
-
-    fn staged() -> Staged {
-        Staged {
-            tag: "launcher@0.2.41".into(),
-            payload: PathBuf::from("/data/.launcher-update/1-ab/unpacked/Horizon.app"),
-            sha256: "abc".into(),
-        }
-    }
-
-    fn os(args: &[&str]) -> Vec<OsString> {
-        args.iter().map(OsString::from).collect()
-    }
-
-    /// What the window starts is what the installer reads back, the SHA-256 and the window's own
-    /// arguments included (even one that looks like the installer's flags).
-    #[test]
-    fn the_installer_reads_the_command_line_the_window_gives_it() {
-        let window = os(&["--restart", "play"]);
-        let cmd = installer_command(
-            Path::new("horizon-launcher"),
-            &staged(),
-            true,
-            false,
-            window.clone(),
-        );
-        let sha256 = cmd
-            .get_envs()
-            .find(|(name, _)| name.to_str() == Some(SHA256_ENV))
-            .and_then(|(_, value)| value?.to_str())
-            .unwrap()
-            .to_owned();
-        assert_eq!(
-            parse(cmd.get_args().map(OsString::from), sha256),
-            Some(Request {
-                staged: staged(),
-                restart: Some(window),
-            })
-        );
-        // Closing the window: no restart.
-        let args = installer_args(&staged(), false, os(&["play"]));
-        assert_eq!(
-            parse(args, "abc".into()),
-            Some(Request {
-                staged: staged(),
-                restart: None,
-            })
-        );
-    }
-
-    /// Closing installs a staged update, without the restart, only where this copy replaces
-    /// itself; elsewhere it is dropped. A data move drops it before the window quits.
-    #[test]
-    fn closing_installs_a_staged_update_only_where_the_launcher_updates_itself() {
-        assert_eq!(close_with(None, true), Close::Nothing);
-        assert_eq!(close_with(Some(staged()), true), Close::Install(staged()));
-        let args = installer_args(&staged(), false, os(&["play"]));
-        assert!(!args.iter().any(|a| a == RESTART));
-        assert_eq!(parse(args, "abc".into()).unwrap().restart, None);
-        assert_eq!(close_with(Some(staged()), false), Close::Drop(staged()));
-        assert!(installs_when(true, false));
-        for (allowed, package_managed) in [(false, false), (true, true), (false, true)] {
-            assert!(!installs_when(allowed, package_managed));
-        }
-        // The data move: `forget` empties what the close would hand over.
-        set_pending(Some(Staged {
-            payload: std::env::temp_dir().join("horizon-no-stage"),
-            ..staged()
-        }));
-        forget();
-        let left = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-        assert_eq!(close_with(left, true), Close::Nothing);
-    }
-
-    fn env_of(cmd: &Command, name: &str) -> Option<Option<String>> {
-        cmd.get_envs()
-            .find(|(key, _)| key.to_str() == Some(name))
-            .map(|(_, value)| value.and_then(|v| v.to_str()).map(str::to_owned))
-    }
-
-    /// A restart for links.json's minimum is marked from the window to its installer and from the
-    /// installer to the launcher it starts, the new one or the old one after a failure; any other
-    /// restart is not.
-    #[test]
-    fn a_restart_for_the_minimum_is_marked_through_the_installer() {
-        let marked = Some(Some("1".to_owned()));
-        let installer = |for_minimum| {
-            installer_command(Path::new("i"), &staged(), true, for_minimum, os(&["play"]))
-        };
-        assert_eq!(env_of(&installer(true), MIN_RESTARTED_ENV), marked);
-        assert_eq!(env_of(&installer(false), MIN_RESTARTED_ENV), None);
-
-        let restart = restart_command(Path::new("horizon-launcher"), os(&["play"]), true);
-        assert_eq!(env_of(&restart, MIN_RESTARTED_ENV), marked);
-        assert_eq!(env_of(&restart, SHA256_ENV), Some(None));
-        assert_eq!(
-            restart.get_args().collect::<Vec<_>>(),
-            [std::ffi::OsStr::new("play")]
-        );
-        let plain = restart_command(Path::new("horizon-launcher"), os(&["play"]), false);
-        assert_eq!(env_of(&plain, MIN_RESTARTED_ENV), None);
-    }
-
-    #[test]
-    fn other_command_lines_are_not_the_installer() {
-        let parse = |args: Vec<OsString>| parse(args, String::new());
-        assert_eq!(parse(os(&["update"])), None);
-        assert_eq!(parse(os(&[COMMAND, "launcher@0.2.41"])), None);
-        assert_eq!(parse(os(&[COMMAND, "t", "/p", "--force"])), None);
-        assert_eq!(parse(os(&[COMMAND, "t", "/p", RESTART, "x"])), None);
-    }
-
-    const OLD: Option<&str> = Some("0.2.40");
-    const TAG: &str = "launcher@0.2.41";
-    const NEW_LAUNCHER: &[u8] = b"the new launcher";
-
-    /// A work folder under the temporary folder holding one stage: `horizon-launcher` packed in a
-    /// `.tar.gz` and unpacked beside it, as a window leaves it.
-    fn stage(name: &str) -> (PathBuf, PathBuf, Staged) {
-        let work = std::env::temp_dir().join(format!("horizon-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&work);
-        let stage = backend::new_stage_folder(&work).unwrap();
-
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::default(),
-        ));
-        let mut header = tar::Header::new_gnu();
-        header.set_size(NEW_LAUNCHER.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        tar.append_data(&mut header, "top/horizon-launcher", NEW_LAUNCHER)
-            .unwrap();
-        let archive = tar.into_inner().unwrap().finish().unwrap();
-        fs::write(stage.join("download.tar.gz"), &archive).unwrap();
-
-        let payload = stage.join("unpacked").join("top").join("horizon-launcher");
-        fs::create_dir_all(payload.parent().unwrap()).unwrap();
-        fs::write(&payload, NEW_LAUNCHER).unwrap();
-        let staged = Staged {
-            tag: TAG.into(),
-            payload,
-            sha256: horizon_release_sign::sha256_hex(&archive),
-        };
-        (work, stage, staged)
-    }
-
-    /// Runs the installer on a stage with a stand-in for placing it: what would have gone in.
-    fn placed_by(
-        installed: Option<&str>,
-        staged: &Staged,
-        work: &Path,
-    ) -> (Result<(), String>, Option<Vec<u8>>) {
-        let placed = std::cell::RefCell::new(None);
-        let result = install_over(installed, staged, work, |new| {
-            *placed.borrow_mut() = Some(fs::read(&new.payload).unwrap());
-            Ok(())
-        });
-        (result, placed.into_inner())
-    }
-
-    /// The installer puts in only what a launcher staged in its own update folder: a command line
-    /// naming any other file, or leaving its stage through `..`, changes nothing.
-    #[test]
-    fn the_installer_takes_only_a_staged_update() {
-        let (work, stage, staged) = stage("not-staged");
-        let elsewhere = work.with_extension("elsewhere");
-        fs::write(&elsewhere, b"not a launcher").unwrap();
-        for payload in [elsewhere.clone(), stage.join("..").join("z")] {
-            let (result, placed) = placed_by(
-                OLD,
-                &Staged {
-                    payload,
-                    ..staged.clone()
-                },
-                &work,
-            );
-            assert!(result.is_err_and(|e| e.contains("not a launcher update")));
-            assert_eq!(placed, None);
-        }
-        assert!(elsewhere.exists());
-        let _ = fs::remove_file(elsewhere);
-        let _ = fs::remove_dir_all(work);
-    }
-
-    /// The window can sit on a stage for days. An archive that no longer has its signed SHA-256 (a
-    /// partial file, say) never goes in, and neither does one with no SHA-256 to check, as from
-    /// a window older than this check.
-    #[test]
-    fn bytes_that_do_not_match_are_not_placed() {
-        let (work, stage, staged) = stage("tampered");
-        let archive = stage.join("download.tar.gz");
-
-        let no_hash = Staged {
-            sha256: String::new(),
-            ..staged.clone()
-        };
-        let (result, placed) = placed_by(OLD, &no_hash, &work);
-        assert!(result.is_err());
-        assert_eq!(placed, None);
-
-        let whole = fs::read(&archive).unwrap();
-        fs::write(&archive, &whole[..whole.len() / 2]).unwrap();
-        let (result, placed) = placed_by(OLD, &staged, &work);
-        assert!(result.is_err_and(|e| e.contains("signed checksum")));
-        assert_eq!(placed, None);
-        let _ = fs::remove_dir_all(work);
-    }
-
-    /// What goes in comes from the bytes just checked: a damaged unpacked copy doesn't.
-    #[test]
-    fn the_new_launcher_comes_from_the_checked_archive() {
-        let (work, _, staged) = stage("damaged-copy");
-        fs::write(&staged.payload, b"half a launc").unwrap();
-        let (result, placed) = placed_by(OLD, &staged, &work);
-        assert_eq!(result, Ok(()));
-        assert_eq!(placed.as_deref(), Some(NEW_LAUNCHER));
-        let _ = fs::remove_dir_all(work);
-    }
-
-    /// An AppImage is the archive itself, with nothing to unpack.
-    #[test]
-    fn an_appimage_is_checked_as_it_is() {
-        let (work, stage, staged) = stage("appimage");
-        let image = stage.join("download.AppImage");
-        fs::remove_file(stage.join("download.tar.gz")).unwrap();
-        fs::write(&image, NEW_LAUNCHER).unwrap();
-        let mut appimage = Staged {
-            payload: image,
-            sha256: horizon_release_sign::sha256_hex(NEW_LAUNCHER),
-            ..staged
-        };
-        let (result, placed) = placed_by(OLD, &appimage, &work);
-        assert_eq!(result, Ok(()));
-        assert_eq!(placed.as_deref(), Some(NEW_LAUNCHER));
-
-        appimage.sha256 = horizon_release_sign::sha256_hex(b"another AppImage");
-        let (result, placed) = placed_by(OLD, &appimage, &work);
-        assert!(result.is_err());
-        assert_eq!(placed, None);
-        let _ = fs::remove_dir_all(work);
-    }
-
-    /// Closing a window after `horizon-launcher update`: no failure and no downgrade, even when
-    /// the stage is unusable by now. A launcher with no readable version gets the update.
-    #[test]
-    fn a_launcher_already_current_is_left_alone() {
-        let (work, _, staged) = stage("already-current");
-        let gone = Staged {
-            payload: PathBuf::from("/nowhere"),
-            ..staged.clone()
-        };
-        for current in ["0.2.41", "0.2.42", "0.3.0"] {
-            assert_eq!(placed_by(Some(current), &gone, &work), (Ok(()), None));
-        }
-        let (result, placed) = placed_by(None, &staged, &work);
-        assert_eq!(result, Ok(()));
-        assert_eq!(placed.as_deref(), Some(NEW_LAUNCHER));
-        let _ = fs::remove_dir_all(work);
-    }
-
-    /// Two windows staged the same release and closed: their installers go one after the other,
-    /// and the second, which reads nothing before it has the lock, sees the first one's launcher
-    /// and changes nothing.
-    #[test]
-    fn a_second_installer_waits_and_then_changes_nothing() {
-        let (work, _, staged) = stage("two-installers");
-        let lock = work.join("horizon-launcher.lock");
-        let in_place = std::sync::Arc::new(Mutex::new(OLD.map(str::to_owned)));
-        let held = backend::lock_update(&lock).unwrap();
-        let second = std::thread::spawn({
-            let (lock, work, staged, in_place) =
-                (lock.clone(), work.clone(), staged.clone(), in_place.clone());
-            move || {
-                let placed = std::cell::Cell::new(false);
-                let result = install_locked(
-                    &lock,
-                    || in_place.lock().unwrap().clone(),
-                    &staged,
-                    &work,
-                    |_| {
-                        placed.set(true);
-                        Ok(())
-                    },
-                );
-                (result, placed.get())
-            }
-        });
-        // The first installer, holding the lock, puts the release in.
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            !second.is_finished(),
-            "the second installer waits for the lock"
-        );
-        *in_place.lock().unwrap() = Some("0.2.41".into());
-        drop(held);
-        assert_eq!(second.join().unwrap(), (Ok(()), false));
-        let _ = fs::remove_dir_all(work);
-    }
-
-    /// The startup cleanup leaves an installer's files alone while it holds the lock, and removes
-    /// what is left once no installer does.
-    #[test]
-    fn the_cleanup_waits_for_an_installer() {
-        let dir = std::env::temp_dir().join(format!("horizon-cleanup-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let name = "horizon-launcher.exe";
-        let lock = backend::update_lock_file(&dir.join(name));
-        let aside = [format!("{name}.old-7-0"), format!("{name}.update-7")];
-        for file in &aside {
-            fs::write(dir.join(file), b"x").unwrap();
-        }
-        fs::write(dir.join(name), b"the launcher").unwrap();
-        let held = backend::lock_update(&lock).unwrap();
-        assert!(!backend::remove_replaced_once(&dir, name, 1, &lock));
-        assert!(aside.iter().all(|file| dir.join(file).exists()));
-        // Unlocked, not only closed: a process another test is starting right now can still hold
-        // a copy of the descriptor until its exec, and on Unix that copy keeps the lock.
-        held.unlock().unwrap();
-        drop(held);
-        assert!(backend::remove_replaced_once(&dir, name, 1, &lock));
-        assert!(aside.iter().all(|file| !dir.join(file).exists()));
-        assert!(dir.join(name).exists() && lock.exists());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    /// A window from before stage folders hands the installer its old command line, with no SHA-256
-    /// and a path in the old layout. Its restart still works, whatever becomes of the update.
-    #[test]
-    fn an_older_windows_command_line_is_still_understood() {
-        let request = parse(
-            os(&[
-                COMMAND,
-                TAG,
-                "/data/.launcher-update/unpacked/x",
-                RESTART,
-                "--",
-                "play",
-            ]),
-            String::new(),
-        )
-        .unwrap();
-        assert_eq!(request.restart, Some(os(&["play"])));
-        let work = Path::new("/data/.launcher-update");
-        let (result, placed) = placed_by(OLD, &request.staged, work);
-        assert!(result.is_err());
-        assert_eq!(placed, None);
-    }
-}
+mod tests;

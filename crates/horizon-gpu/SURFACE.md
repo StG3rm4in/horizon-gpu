@@ -1,5 +1,9 @@
 # Surface rules on the GPU: porting plan
 
+Minecraft 26.4 has no surface stage any more: one walk per column fills, dresses and carves
+(`material_stage::build_terrain_fused`). These kernels follow 26.3 and stay off, their test mode
+included (`src/proved.rs`). What follows describes them as they were.
+
 Goal: compute Horizon's surface step (`material_stage::build_columns`) on the GPU, bit for bit, and
 return the final state of each block of the chunk after filling and surface.
 Starting measurement (14/11/2026, profile with call graph, density and aquifers on the GPU):

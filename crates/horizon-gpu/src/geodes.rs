@@ -1,6 +1,6 @@
 //! Batched classification of the cells of admitted vanilla geodes.
 use crate::cuda::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
-use crate::{Context, context, load_module};
+use crate::{Context, Stage, StageMode, context, load_module, proved};
 use horizon_core::noise::NoiseStack;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -258,6 +258,8 @@ impl GeodeGpu {
         if BROKEN.load(Relaxed) {
             return Err("a previous geode batch failed".into());
         }
+        let mode = if test { StageMode::Test } else { StageMode::On };
+        proved::admit_as(Stage::Geodes, mode)?;
         let ctx = context()?;
         static ARCH: OnceLock<&'static str> = OnceLock::new();
         let (major, minor) = ctx.compute_capability().ctx("GPU compute capability")?;

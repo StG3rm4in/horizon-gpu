@@ -2,15 +2,21 @@
 //! in their list order, with everything the loop keeps for them: their snapshot and its indexes,
 //! the pushes and events their ticks give, the level random they draw from, the players they see
 //! and what dies. A group holds the mobs no mob outside it can reach this tick. Each turn is the
-//! turn of the borrowed loop (`borrowed_tick.rs`) for a level without native mods, the only
-//! levels whose ticks run in groups (`mob_islands`): the steps that only a mod can reach (despawn
-//! events, target listeners, section observers), a fox about to eat and removed vehicles keep the
-//! tick serial instead.
+//! turn of the borrowed loop (`borrowed_tick.rs`), step for step, for a tick in which no mod can
+//! run code between or inside the turns, the only ticks that run in groups (`mob_islands`): the
+//! steps that only a mod can reach (despawn events, target, breathing and per-entity tick
+//! listeners, a template mob's own tick, section observers), a fox about to eat, a lingering
+//! cloud's dose between two turns and removed vehicles keep the tick serial instead.
 use super::*;
 use horizon_client::{
     fast_hash::{FxHashMap, FxHashSet},
     join_seq::JoinList,
-    mobs::{PendingPushes, seen_grid::SeenGrid, spawning::LocalDifficulty},
+    mobs::{
+        PendingPushes,
+        player_selection::{PlayerSelection, TickPlayer},
+        seen_grid::SeenGrid,
+        spawning::LocalDifficulty,
+    },
 };
 use horizon_core::random::LevelRandom;
 
@@ -19,11 +25,17 @@ pub(super) struct Shared<'a> {
     pub uuid: Option<[i32; 4]>,
     pub level_id: &'static str,
     /// The blocks whose collision changed since the last tick: mobs re-path around them.
-    pub path_changes: &'a [[i32; 3]],
+    pub path_changes: &'a [([i32; 3], i64)],
     /// The guests' entity ids by connection, for the events a mob sends the guest it sees.
     pub guest_ids: &'a [(u32, u32)],
     /// The guests' identities by connection (`Game::guest_identity`), read on the server thread.
     pub guest_identities: &'a [(u32, ([i32; 4], u32))],
+    /// `lastHurtByPlayer` of the mobs, for the players here: the victim's and the player's entity
+    /// ids, as the loop starts.
+    pub credits: &'a [(u32, u32)],
+    /// The living entities outside the list among those the mobs last hurt
+    /// (`Game::hurt_target_alive`), asked on the server thread.
+    pub hurt_targets: &'a FxHashSet<u32>,
     pub items: &'a horizon_client::items::Items,
     pub registry: &'a horizon_world::registry::BlockRegistry,
     pub block_registries: &'a horizon_client::command::args::Registries,
@@ -73,8 +85,9 @@ pub(super) struct Group {
     pub corpses: Vec<Mob>,
     pub gone: Vec<Gone>,
     pub guest_events: Vec<(u32, u32, MobEvent)>,
-    /// The mobs whose last-hurt-by-player credit ran out in their turn: the game forgets who it
-    /// credits for them at the join, as the borrowed loop does at the turn (no turn reads it).
+    /// The mobs whose last-hurt-by-player credit ran out in their turn, or that left the list with
+    /// one: the game forgets who it credits for them at the join, as the borrowed loop does at the
+    /// turn (no turn reads it: [`Shared::credits`] is as the loop started in both).
     pub credit_expired: Vec<u32>,
     /// Whether each turn draws its level-random rolls from a stream of its own, so that it waits
     /// for no other lane (`parallel::mobs_own_random`, read once where the group is made).
@@ -98,17 +111,63 @@ pub(super) fn own_random() -> bool {
 /// What decides each turn besides the group, read at the turn as the serial loop reads it.
 pub(super) struct Turns<'t, 'w> {
     pub base: &'t MobWorld<'w>,
-    /// Whether a block column is in an entity-ticking chunk.
+    /// Whether a block column is in an entity-ticking chunk within the simulation distance.
     pub ticking: &'t dyn Fn(i32, i32) -> bool,
+    /// Whether a block column's mobs are in the level's tick list (`Game::entity_tick_list_area`):
+    /// past the simulation distance they are only checked for despawning.
+    pub listed: &'t dyn Fn(i32, i32) -> bool,
+    /// Whether a mob rides a vehicle chain that does not tick this tick, so that it isn't ticked
+    /// on its own (`ServerLevel.tickPassenger`).
+    pub lazy: &'t (dyn Fn(u32) -> bool + Sync),
     pub nearest: &'t super::prep::MobsNearest<'t>,
     /// The one player's position, when the level has one: every mob's nearest.
     pub single_player: Option<Option<Vec3>>,
     /// Whether a mod canceled a mob's tick.
     pub canceled: &'t (dyn Fn(u32) -> bool + Sync),
-    /// `getCurrentDifficultyAt` a position.
-    pub difficulty: &'t (dyn Fn([f64; 3]) -> LocalDifficulty + Sync),
-    /// The last chunk's difficulty: mobs come in runs of one chunk.
-    pub cached_difficulty: Option<((i32, i32), LocalDifficulty)>,
+    /// `getCurrentDifficultyAt` a position, under a moon of this brightness.
+    pub difficulty: &'t (dyn Fn([f64; 3], Option<f32>) -> LocalDifficulty + Sync),
+    /// `ServerLevel.getMoonBrightness` at a position: it depends only on the biome there, the
+    /// clocks and the weather, which no turn changes.
+    pub moon: &'t (dyn Fn([f64; 3]) -> Option<f32> + Sync),
+    /// The last chunk's and biome's difficulty: mobs come in runs of one chunk.
+    pub cached_difficulty: Option<(((i32, i32), Option<u16>), LocalDifficulty)>,
+    /// The moon of each biome met so far.
+    pub cached_moon: Vec<(u16, Option<f32>)>,
+}
+
+impl Turns<'_, '_> {
+    /// `getCurrentDifficultyAt(blockPosition())` of a mob at `at`, as the borrowed loop finds it:
+    /// the mob's own chunk and biome.
+    fn difficulty_at(&mut self, at: Vec3) -> LocalDifficulty {
+        let [x, y, z] = [at.x, at.y, at.z].map(|v| v.floor() as i32);
+        let chunk = (x >> 4, z >> 4);
+        let biome = self
+            .base
+            .world
+            .chunks
+            .get(&chunk)
+            .map(|chunk| chunk.biome(x, y, z));
+        if let Some((key, difficulty)) = self.cached_difficulty
+            && key == (chunk, biome)
+        {
+            return difficulty;
+        }
+        let at = [at.x, at.y, at.z];
+        let moon =
+            biome.and_then(
+                |biome| match self.cached_moon.iter().find(|(id, _)| *id == biome) {
+                    Some(&(_, moon)) => moon,
+                    None => {
+                        let moon = (self.moon)(at);
+                        self.cached_moon.push((biome, moon));
+                        moon
+                    }
+                },
+            );
+        let difficulty = (self.difficulty)(at, moon);
+        self.cached_difficulty = Some(((chunk, biome), difficulty));
+        difficulty
+    }
 }
 
 /// What a group starts from besides its mobs and their snapshot.
@@ -253,6 +312,9 @@ impl Group {
     ) {
         // A panic in a turn still lets the other groups finish (the threads' join passes it on).
         let _done = self.random.lane_done();
+        let selection = self.players_here(turns.base.player_identity, shared);
+        // A cloud that joined before a mob keeps the tick serial (`HostSerial::cloud_doses`), and
+        // the serial loop gives its doses (`Game::run_cloud_doses`); no group has one to give.
         for i in 0..self.mobs.len() {
             let at = self.at(i);
             self.random.begin_item(at);
@@ -260,9 +322,9 @@ impl Group {
             super::mob_islands::inject_turn_failure(at);
             if let Some(foreign) = foreign {
                 foreign.reader.set(at);
-                foreign.in_seed_order(at, || self.turn(i, turns, shared));
+                foreign.in_seed_order(at, || self.turn(i, turns, shared, selection.as_ref()));
             } else {
-                self.turn(i, turns, shared);
+                self.turn(i, turns, shared, selection.as_ref());
             }
             let ends = [
                 self.events.len(),
@@ -280,32 +342,83 @@ impl Group {
         self.random.finish_lane();
     }
 
+    /// The views of every player of the level, for the goals and sensors that scan them all
+    /// (`mobs/level_players.rs`): the host's own player, then the guests the tick can name, as the
+    /// borrowed loop makes them. None with fewer than two. Each group has its own, as a turn
+    /// moves its selection.
+    fn players_here(
+        &self,
+        host: Option<([i32; 4], u32)>,
+        shared: &Shared,
+    ) -> Option<PlayerSelection> {
+        let mut players = Vec::new();
+        if let (Some(view), Some((_, entity_id))) = (&self.player, host) {
+            players.push(TickPlayer {
+                entity_id,
+                connection: None,
+                view: view.clone(),
+            });
+        }
+        for (conn, view) in self.guests.iter() {
+            if let Some(&(_, (_, entity_id))) =
+                shared.guest_identities.iter().find(|g| g.0 == *conn)
+            {
+                players.push(TickPlayer {
+                    entity_id,
+                    connection: Some(*conn),
+                    view: view.clone(),
+                });
+            }
+        }
+        if players.len() < 2 {
+            return None;
+        }
+        PlayerSelection::new(players, None).map(|s| s.with_credits(shared.credits.to_vec()))
+    }
+
+    /// Mob `i`'s snapshot entry once it left the list.
+    fn left(&mut self, i: usize) {
+        // A villager's entry the village index may hold, as the borrowed loop marks it.
+        self.village.mark(i, &self.snapshot[i], &self.snapshot[i]);
+        self.snapshot[i].alive = false;
+        // `removed` is the view's authoritative gone (arismoko/horizon#795).
+        self.snapshot[i].removed = true;
+    }
+
     /// Mob `i`'s turn, decided as the borrowed loop decides it: a removed mob leaves the list, a
-    /// mob in an unloaded chunk is kept or despawns, one outside the entity-ticking chunks stays
-    /// as it is, the others tick.
-    fn turn(&mut self, i: usize, turns: &mut Turns, shared: &Shared) {
+    /// mob in an unloaded chunk is kept or despawns, one outside the level's tick list or on a
+    /// vehicle that does not tick stays as it is, one past the simulation distance is only checked
+    /// for despawning, the others tick.
+    fn turn(
+        &mut self,
+        i: usize,
+        turns: &mut Turns,
+        shared: &Shared,
+        selection: Option<&PlayerSelection>,
+    ) {
+        let id = self.mobs[i].id;
         if self.mobs[i].removed {
             self.keep.push(false);
-            // A villager's entry the village index may hold, as the borrowed loop marks it.
-            self.village.mark(i, &self.snapshot[i], &self.snapshot[i]);
-            self.snapshot[i].alive = false;
-            // `removed` is the view's authoritative gone (arismoko/horizon#795).
-            self.snapshot[i].removed = true;
+            // Any kill already consumed its credit, and no later turn would clear it.
+            self.credit_expired.push(id);
+            self.left(i);
             return;
         }
         let position = self.mobs[i].position;
         let (bx, bz) = (position.x.floor() as i32, position.z.floor() as i32);
-        if self.static_mannequin_turn(i, bx, bz, turns, shared) {
+        let lazy = (turns.lazy)(id);
+        if !lazy && self.static_mannequin_turn(i, bx, bz, turns, shared) {
             return;
         }
-        let seen_guest = self.bind_guest(i);
+        let (seen_guest, pinned) = self.bind_guest(i);
         if !turns.base.world.loaded(bx, bz) {
             self.unloaded(i);
             return;
         }
-        // ServerLevel.tick: entities outside entity-ticking chunks do not tick
-        // and do not check despawn (#16749).
-        if !(turns.ticking)(bx, bz) {
+        // ServerLevel's EntityTickList: a mob outside its chunks neither ticks nor checks
+        // despawning (#16749). `ServerLevel.tickPassenger`: nor does one whose vehicle chain does
+        // not tick this tick, even in a ticking chunk of its own.
+        if !(turns.listed)(bx, bz) || lazy {
             self.keep.push(true);
             return;
         }
@@ -314,24 +427,37 @@ impl Group {
             .unwrap_or_else(|| turns.nearest.at(self.at(i), position));
         let controlling = self.controlling(i);
         // A mod canceled its tick: it stays as it is.
-        if (turns.canceled)(self.mobs[i].id) {
+        if (turns.canceled)(id) {
             self.mobs[i].despawn = mod_api::Despawn::default();
             self.keep.push(true);
             return;
         }
         // getCurrentDifficultyAt(blockPosition()): the mob's own chunk,
         // not the local player's (a server thread has no player).
-        let chunk_key = (bx >> 4, bz >> 4);
-        let difficulty = match turns.cached_difficulty {
-            Some((key, difficulty)) if key == chunk_key => difficulty,
-            _ => {
-                let difficulty = (turns.difficulty)([position.x, position.y, position.z]);
-                turns.cached_difficulty = Some((chunk_key, difficulty));
-                difficulty
+        let difficulty = turns.difficulty_at(position);
+        // In the tick list but past the simulation distance: `ServerLevel.tick` runs
+        // `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
+        if !(turns.ticking)(bx, bz) {
+            let mut w = turns.base.despawn_view();
+            (w.difficulty, w.nearest_player) = (difficulty, nearest_player);
+            let kept = horizon_client::mobs::ai::despawn_check(&mut self.mobs[i], &w);
+            self.keep.push(kept);
+            if !kept {
+                self.died.remove(&id);
+                self.left(i);
             }
-        };
+            self.mobs[i].despawn = mod_api::Despawn::default();
+            return;
+        }
         let player = (seen_guest, nearest_player, controlling);
-        self.tick(i, player, difficulty, turns.base, shared);
+        self.tick(
+            i,
+            player,
+            (selection, pinned),
+            difficulty,
+            turns.base,
+            shared,
+        );
     }
 
     /// The borrowed loop's shortcut, before any guest binding or full-tick preparation.
@@ -359,6 +485,7 @@ impl Group {
                     [m.width().to_bits(), m.height().to_bits()],
                 ))
             || mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
+            || mod_api::__private::listened(mod_api::HookId::LivingBreathe)
         {
             return false;
         }
@@ -379,9 +506,10 @@ impl Group {
             dx * dx + dy * dy + dz * dz < reach
         };
         if turns.nearest.at(at, position).is_some_and(near)
-            || self.player.as_ref().is_some_and(|p| {
-                p.alive && !p.spectator && near(p.position)
-            })
+            || self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.alive && !p.spectator && near(p.position))
         {
             return false;
         }
@@ -411,19 +539,21 @@ impl Group {
         true
     }
 
-    /// The guest mob `i` sees now, kept in the bindings: none while no guest is on.
-    pub(super) fn bind_guest(&mut self, i: usize) -> Option<u32> {
-        if self.guests.is_empty() {
-            return None;
+    /// The guest mob `i` sees now, kept in the bindings, and whether a rule binds the mob to the
+    /// player it sees, so that its goals don't pick another: none while no guest is on.
+    pub(super) fn bind_guest(&mut self, i: usize) -> (Option<u32>, bool) {
+        if self.guests.is_empty() && self.bindings.is_empty() {
+            return (None, false);
         }
         let m = &self.mobs[i];
         let bound = self.bindings.get(&m.id).copied();
-        let conn = super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
+        let (conn, pinned) =
+            super::super::lan_mobs::player_for(m, self.player.as_ref(), &self.guests, bound);
         match conn {
             Some(conn) => self.bindings.insert(m.id, conn),
             None => self.bindings.remove(&m.id),
         };
-        conn
+        (conn, pinned)
     }
 
     /// Mob `i`'s turn when its chunk isn't loaded: it is kept as it is, unless it would despawn.
@@ -454,7 +584,8 @@ impl Group {
 
     /// Mob `i`'s own tick, then what the loop does with what it did, in the borrowed loop's
     /// order. `players`: the guest it sees (none: the host's player), its nearest player, and the
-    /// velocity of the player controlling it as a mount ([`Self::controlling`]).
+    /// velocity of the player controlling it as a mount ([`Self::controlling`]). `selection`: every
+    /// player's view, when the level has two or more, and whether the mob is bound to its own.
     fn tick(
         &mut self,
         i: usize,
@@ -463,13 +594,30 @@ impl Group {
             Option<Vec3>,
             Option<Vec3>,
         ),
+        (selection, pinned): (Option<&PlayerSelection>, bool),
         difficulty: LocalDifficulty,
         base: &MobWorld,
         shared: &Shared,
     ) {
+        horizon_client::mobs::apply_mob_pushes(&mut self.mobs[i], &mut self.pushes);
+        // `LivingEntity.baseTick`: the last mob it hurt is forgotten once it is dead or gone. One
+        // of this list is in this group (`mob_islands`' links), as the turns before this one left
+        // it; any other entity was asked about on the server thread.
+        if let Some((target, _)) = self.mobs[i].last_hurt_mob {
+            let alive = match self.index.get(&target) {
+                Some(&slot) => {
+                    let slot = slot as usize;
+                    self.keep.get(slot).copied().unwrap_or(true)
+                        && self.mobs[slot].alive()
+                        && !self.mobs[slot].removed
+                }
+                None => shared.hurt_targets.contains(&target),
+            };
+            if !alive {
+                self.mobs[i].last_hurt_mob = None;
+            }
+        }
         let m = &mut self.mobs[i];
-        horizon_client::mobs::apply_mob_pushes(m, &mut self.pushes);
-        horizon_client::mobs::blocks_changed(m, shared.path_changes);
         // LivingEntity.aiStep -> EntityEquipment.tick, before movement.
         super::super::inventory_tick::equipment_inventory_tick(
             base.world,
@@ -490,6 +638,9 @@ impl Group {
                 .map(|stand_in| std::mem::replace(&mut self.guests[k].1, stand_in)),
             (Some(_), None) => None,
         };
+        if let (Some(conn), Some(view)) = (seen_guest, &active_player) {
+            m.ai.guest_identity = Some((conn, view.uuid));
+        }
         let active_identity = match seen_guest {
             None => base.player_identity,
             Some(conn) => shared
@@ -497,6 +648,13 @@ impl Group {
                 .iter()
                 .find(|g| g.0 == conn)
                 .map(|g| g.1),
+        };
+        // The views of every player of the level, starting with this mob's own.
+        let tick_selection = match (selection, active_identity) {
+            (Some(selection), Some((_, entity_id))) if selection.reset(entity_id, pinned) => {
+                Some(selection)
+            }
+            _ => None,
         };
         let mut w = MobWorld {
             others: &self.snapshot,
@@ -510,23 +668,27 @@ impl Group {
             nearest_player,
             player: active_player,
             player_identity: active_identity,
-            player_selection: None,
+            player_selection: tick_selection,
             teams: std::sync::Arc::clone(&base.teams),
             hot_tags: base.hot_tags.clone(),
             section_writer: None,
             ..*base
         };
         w.controlling_player_movement = controlling_player_movement;
+        horizon_client::mobs::blocks_changed(m, &w, shared.path_changes);
         let id = self.mobs[i].id;
         let credit_expiring = self.mobs[i].ai.last_hurt_by_player == 1;
         self.ticked.insert(id);
-        let sampled = super::super::tick_profile::start_mob(&self.mobs[i].kind);
+        let sampled =
+            super::super::tick_profile::start_mob(&self.mobs[i].kind, self.mobs[i].position);
         // The level's stream is one for every lane: a turn that draws from it waits for the
         // turns before it. On its own stream it waits for none.
         let mut own = self.own_random.then(|| {
             LevelRandom::for_level(horizon_client::parallel::mob_turn_random(id, w.game_time))
         });
-        // The group's random is its mobs' level random for the turn, and comes back after it.
+        // The group's random is its mobs' level random for the turn, and comes back after it. The
+        // level carries no attribute catalog, world epoch or entity attachments: only a hook reads
+        // them, and one that can run in a turn keeps the tick serial.
         let mut lent_level = horizon_client::health::LentLevel::lane(std::mem::replace(
             &mut self.random,
             LevelRandom::for_level(horizon_core::random::LegacyRandom::new(0)),
@@ -546,38 +708,64 @@ impl Group {
             };
             use horizon_client::mobs::ai::TickProgress;
 
-            match horizon_client::mobs::riders::tick_until_consumption(
+            let mut progress = horizon_client::mobs::riders::tick_until_consumption(
                 &mut self.mobs,
                 i,
                 &w,
                 &mut level,
                 &mut self.events,
-            ) {
-                TickProgress::Complete(kept) => kept,
-                progress @ TickProgress::Consumption { was_on_fire, .. } => {
-                    // The game serves meals in the borrowed loop. Finish this turn with the
-                    // meal deferred if the scheduling check missed it.
-                    static LOG_MISSED_MEAL: std::sync::Once = std::sync::Once::new();
-                    LOG_MISSED_MEAL.call_once(|| {
-                        log::error!("Fox {id} reached consumption in a grouped turn");
-                    });
-                    debug_assert!(
-                        !matches!(progress, TickProgress::Consumption { .. }),
-                        "fox {id} reached consumption after passing the island meal check"
-                    );
-                    horizon_client::mobs::riders::resume_after_consumption(
-                        &mut self.mobs,
-                        i,
-                        &w,
-                        &mut level,
-                        was_on_fire,
-                        &mut self.events,
-                    )
+            );
+            loop {
+                match progress {
+                    TickProgress::Complete(kept) => break kept,
+                    // Only a `living_breathe` listener pauses a turn here, and one keeps the tick
+                    // serial (`HostSerial::hooks`): vanilla's own answer, unchanged.
+                    TickProgress::Breathing(pause) => {
+                        progress = horizon_client::mobs::riders::resume_after_breathing(
+                            &mut self.mobs,
+                            i,
+                            &w,
+                            &mut level,
+                            pause,
+                            Some(pause.decision.step.breath),
+                            &mut self.events,
+                        );
+                    }
+                    TickProgress::Consumption { was_on_fire, .. } => {
+                        // The game serves meals in the borrowed loop. Finish this turn with the
+                        // meal deferred if the scheduling check missed it.
+                        static LOG_MISSED_MEAL: std::sync::Once = std::sync::Once::new();
+                        LOG_MISSED_MEAL.call_once(|| {
+                            log::error!("Fox {id} reached consumption in a grouped turn");
+                        });
+                        debug_assert!(
+                            false,
+                            "fox {id} reached consumption after passing the island meal check"
+                        );
+                        break horizon_client::mobs::riders::resume_after_consumption(
+                            &mut self.mobs,
+                            i,
+                            &w,
+                            &mut level,
+                            was_on_fire,
+                            &mut self.events,
+                        );
+                    }
                 }
             }
         };
         super::super::tick_profile::end_mob(shared.level_id, sampled);
         let m = &mut self.mobs[i];
+        // A goal switched to another player: the mob keeps seeing that one.
+        if let Some(selection) = tick_selection
+            && selection.has_switched()
+            && let Some(player) = selection.selected()
+        {
+            match player.connection {
+                Some(conn) => self.bindings.insert(m.id, conn),
+                None => self.bindings.remove(&m.id),
+            };
+        }
         m.despawn = mod_api::Despawn::default();
         if credit_expiring && m.ai.last_hurt_by_player == 0 {
             self.credit_expired.push(m.id);
@@ -590,8 +778,13 @@ impl Group {
                 .map(|v| std::mem::replace(&mut self.guests[k].1, v));
         }
         // A killed mob's body is removed: its effects that act on
-        // death run (`LivingEntity.remove` with KILLED).
-        if !kept && !m.alive() && !m.removed && !m.extra.effects.is_empty() {
+        // death run (`LivingEntity.remove` with KILLED). A sulfur cube whose fuse ran out is
+        // discarded the same tick and joins the corpses with its effects or its lead.
+        if !kept
+            && ((!m.alive() && !m.removed && !m.extra.effects.is_empty())
+                || (m.extra.fuse_discarded
+                    && (!m.extra.effects.is_empty() || m.extra.leash.is_some())))
+        {
             self.corpses.push(m.clone());
         }
         horizon_client::mobs::take_mob_pushes(&mut self.events, from, &mut self.pushes);
@@ -622,11 +815,15 @@ impl Group {
             m.id,
         );
         // Killed during its own tick (drowning, burning, falling...).
-        if !m.alive() && !m.removed && self.died.insert(m.id) {
+        let died_now = !m.alive() && !m.removed && self.died.insert(m.id);
+        if died_now {
             self.dead.push(m.clone());
         }
         if !kept {
             self.died.remove(&m.id);
+            if !died_now {
+                self.credit_expired.push(m.id);
+            }
         }
         self.keep.push(kept);
         // ServerLevel ticks entities one after another: the ones
@@ -634,13 +831,17 @@ impl Group {
         let fresh = seen(m, shared.uuid, shared.items);
         self.village.mark(i, &self.snapshot[i], &fresh);
         let reclassified = self.snapshot[i].species != fresh.species;
-        self.snapshot[i] = fresh;
+        horizon_client::mobs::refresh_seen(&mut self.snapshot[i], fresh);
         if reclassified {
             self.species_slots =
                 horizon_client::mobs::species_slots::SpeciesSlots::new(&self.snapshot);
         }
         self.snapshot[i].alive &= kept;
         self.snapshot[i].removed |= !kept;
+        let index = &self.index;
+        horizon_client::mobs::count_collisions(m, i, &mut self.snapshot, |id| {
+            index.get(&id).map(|&slot| slot as usize)
+        });
         self.grid.update(i, self.snapshot[i].bounds);
         {
             let mut level = horizon_client::health::DamageLevel::lent(
@@ -673,7 +874,8 @@ mod tests {
     #[test]
     #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
     fn a_group_prepared_on_its_lane_is_the_group_made_whole() {
-        let mut game = super::super::super::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = super::super::super::native_machines::tests::server_game(&mut resources);
         let kinds = [
             "cow", "villager", "pig", "villager", "sheep", "cow", "chicken",
         ];

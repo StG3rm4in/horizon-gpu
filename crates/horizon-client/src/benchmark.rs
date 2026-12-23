@@ -3,8 +3,8 @@
 //! same control commands `horizon-ctl` would, through the game's own command queue, and writes a
 //! report (docs/benchmark-report.md) to `benchmarks/` in the game folder.
 //!
-//! The scenes, the world (seed 1234, creative) and every step and figure match `tools/perf_bench.py`,
-//! so reports from the two can be compared.
+//! The standard and individual flight scenes match `tools/perf_bench.py`.
+//! The autotune scenarios drive their own fixed workloads and keep reports local.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
@@ -16,6 +16,9 @@ use horizon_bench::{App, Frames, Kind, Report};
 use serde_json::Value;
 
 use crate::control::Request;
+
+mod autotune;
+pub use autotune::{WORLD_GENERATION_FILE, WORLD_PROGRESS_FILE, WORLD_SCENARIO, WorldGeneration};
 
 pub const SEED: i64 = 1234;
 /// The world the benchmark creates under `saves/`, replaced on every run.
@@ -111,6 +114,10 @@ pub enum Scenario {
     Travel,
     /// The flight with the switch's B applied, then its two values interleaved B A A B.
     Ab(&'static Switch),
+    /// Three fixed graphics workloads for a local settings trial.
+    Autotune { thorough: bool },
+    /// Generates the settings trials' world out to a render distance and saves it.
+    World { radius: u32 },
 }
 
 impl Scenario {
@@ -118,6 +125,15 @@ impl Scenario {
         match name {
             "standard" => Ok(Scenario::Scenes(SCENES.to_vec())),
             "travel" => Ok(Scenario::Travel),
+            "autotune-quick" => Ok(Scenario::Autotune { thorough: false }),
+            "autotune-thorough" => Ok(Scenario::Autotune { thorough: true }),
+            name if name.starts_with(autotune::WORLD_SCENARIO) => name
+                [autotune::WORLD_SCENARIO.len()..]
+                .parse()
+                .ok()
+                .filter(|radius| (2..=128).contains(radius))
+                .map(|radius| Scenario::World { radius })
+                .ok_or_else(|| format!("{name}: expected a render distance from 2 to 128")),
             name if name.starts_with("ab:") => SWITCHES
                 .iter()
                 .find(|s| s.name == &name[3..])
@@ -134,7 +150,7 @@ impl Scenario {
                 .find(|s| s.0 == name)
                 .map(|s| Scenario::Scenes(vec![*s]))
                 .ok_or_else(|| {
-                    format!("unknown benchmark {name}: standard, village, forest, ocean, mountain, travel or ab:SWITCH ({})", SWITCHES.map(|s| s.name).join(", "))
+                    format!("unknown benchmark {name}: standard, village, forest, ocean, mountain, travel, autotune-quick, autotune-thorough, autotune-world-N or ab:SWITCH ({})", SWITCHES.map(|s| s.name).join(", "))
                 }),
         }
     }
@@ -157,6 +173,7 @@ pub fn parse_set(value: &str) -> Result<(String, String), String> {
 /// What the game knows about the run before it starts.
 pub struct Setup {
     pub scenario: String,
+    /// The process's start: `startup.title_ms` and `startup.world_ms` count from it.
     pub started: Instant,
     pub app: App,
     pub simulation_distance: u32,
@@ -190,18 +207,23 @@ struct Control(Sender<Request>);
 
 impl Control {
     fn call(&self, line: &str) -> Result<Value, String> {
-        let (reply, response) = mpsc::channel();
-        self.0
-            .send(Request {
-                line: line.to_owned(),
-                reply,
-            })
-            .map_err(|_| "the game has exited".to_owned())?;
-        // Flights and loads reply when they finish.
+        let response = self.send(line)?;
         let text = response
             .recv_timeout(LOAD_LIMIT)
             .map_err(|_| format!("{line}: no reply"))?;
-        let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        Self::decode(line, &text)
+    }
+
+    fn send(&self, line: &str) -> Result<mpsc::Receiver<String>, String> {
+        let (reply, response) = mpsc::channel();
+        self.0
+            .send(Request::new(line.to_owned(), reply))
+            .map_err(|_| "the game has exited".to_owned())?;
+        Ok(response)
+    }
+
+    fn decode(line: &str, text: &str) -> Result<Value, String> {
+        let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         match value.get("error").and_then(Value::as_str) {
             Some(e) => Err(format!("{line}: {e}")),
             None => Ok(value),
@@ -261,7 +283,29 @@ fn run(control: &Control, setup: Setup) -> Result<PathBuf, String> {
         s["screen"] == "title" && !s["renderer"].is_null()
     })?;
     report.metric("startup.title_ms", &[ms(setup.started.elapsed())]);
+    if let Scenario::World { radius } = &scenario {
+        return autotune::build_world(control, &setup, *radius);
+    }
     let renderer = &title["renderer"];
+    if matches!(scenario, Scenario::Autotune { .. }) {
+        let graphics = crate::graphics::Graphics::load(&setup.game_dir);
+        if !setup.offscreen
+            && graphics.present_mode != crate::graphics::PresentMode::Auto
+            && !renderer["present_mode"]
+                .as_str()
+                .is_some_and(|active| active.eq_ignore_ascii_case(graphics.present_mode.name()))
+        {
+            return Err(format!(
+                "the requested {} present mode is not supported by this surface",
+                graphics.present_mode.name()
+            ));
+        }
+        if graphics.gpu_culling == crate::graphics::GpuCullingMode::On
+            && renderer["gpu_culling"].as_bool() != Some(true)
+        {
+            return Err("the requested GPU culling mode is not active on this adapter".into());
+        }
+    }
     report.hardware.gpu = Some(horizon_bench::Gpu {
         name: text(&renderer["gpu"]),
         vendor: match text(&renderer["vendor"]) {
@@ -317,6 +361,8 @@ fn run(control: &Control, setup: Setup) -> Result<PathBuf, String> {
         Scenario::Travel => (HOLD_BLOCKS, None),
         Scenario::Ab(_) => (2 * PAIRS, Some(WARMUP_SECONDS)),
         Scenario::Scenes(_) => (1, Some(SETTLE.as_secs_f64())),
+        Scenario::Autotune { thorough } => (autotune::repeats(thorough), None),
+        Scenario::World { .. } => unreachable!("a world run returns before its report"),
     };
     (c.repeats, c.warmup_s) = (Some(repeats), warmup);
     if let Some(bytes) = renderer["gpu_allocated_bytes"].as_f64() {
@@ -341,7 +387,9 @@ fn run(control: &Control, setup: Setup) -> Result<PathBuf, String> {
     if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
         report.metric("game.binary_bytes", &[meta.len() as f64]);
     }
-    crate::telemetry::keep_benchmark(&crate::logging::game_home(), &report);
+    if !matches!(scenario, Scenario::Autotune { .. }) {
+        crate::telemetry::keep_benchmark(&crate::logging::game_home(), &report);
+    }
     let written = report
         .write_to(&setup.game_dir.join("benchmarks"))
         .map_err(|e| e.to_string())?;
@@ -375,15 +423,15 @@ fn measure(
         (_, Some((name, value))) => apply_set(control, name, value)?,
         _ => {}
     }
-    replace_world(&setup.game_dir)?;
+    // A settings trial opens the world its supervisor copied in; the others start from scratch.
+    if matches!(scenario, Scenario::Autotune { .. }) {
+        // Reusing the supervisor's copy must not adopt (and later delete) someone else's save.
+        check_world_owned(&setup.game_dir)?;
+    } else {
+        replace_world(&setup.game_dir)?;
+    }
     control.call(&format!("open {WORLD} {SEED} creative"))?;
-    // The world opens on a worker: its folder may not exist yet when `open` replies.
-    std::fs::create_dir_all(setup.game_dir.join("saves").join(WORLD)).map_err(|e| e.to_string())?;
-    std::fs::write(
-        setup.game_dir.join("saves").join(WORLD).join(MARKER),
-        "Created by horizon-client --benchmark; replaced by the next run.\n",
-    )
-    .map_err(|e| e.to_string())?;
+    mark_world(&setup.game_dir)?;
     let loaded = wait_loaded(control, |_| true)?;
     report.metric("startup.world_ms", &[ms(loaded - setup.started)]);
 
@@ -405,6 +453,8 @@ fn measure(
             }
         }
         Scenario::Travel => travel(control, report, steady)?,
+        Scenario::Autotune { thorough } => autotune::measure(control, *thorough, report, steady)?,
+        Scenario::World { .. } => unreachable!("a world run returns before it measures"),
         Scenario::Ab(switch) => {
             trip(control, report, steady)?;
             let plan = Plan {
@@ -465,12 +515,7 @@ fn load_scene(
 ) -> Result<(), String> {
     let meshed = control.status()["meshed_sections"].as_f64().unwrap_or(0.0);
     let generated = control.status()["generated_chunks"].as_f64().unwrap_or(0.0);
-    let [x, y, z] = start;
-    control.call(&format!("tp {x} {y} {z}"))?;
-    let teleported = Instant::now();
-    // A zero-length flight holds the player at the start, flying.
-    control.call(&format!("fly {x} {y} {z} {x} {y} {z} 0.1 {pitch}"))?;
-    control.call(&format!("look {:.3} {pitch}", yaw(start, end)))?;
+    let teleported = hold_scene(control, start, end, pitch)?;
     let loaded = wait_loaded(control, near(start))?;
     let load = loaded - teleported;
     report.metric(&format!("chunks.{name}.load_ms"), &[ms(load)]);
@@ -486,6 +531,21 @@ fn load_scene(
         );
     }
     Ok(())
+}
+
+fn hold_scene(
+    control: &Control,
+    start: [f64; 3],
+    end: [f64; 3],
+    pitch: f64,
+) -> Result<Instant, String> {
+    let [x, y, z] = start;
+    control.call(&format!("tp {x} {y} {z}"))?;
+    let teleported = Instant::now();
+    // A zero-length flight holds the player at the start, flying.
+    control.call(&format!("fly {x} {y} {z} {x} {y} {z} 0.1 {pitch}"))?;
+    control.call(&format!("look {:.3} {pitch}", yaw(start, end)))?;
+    Ok(teleported)
 }
 
 /// Whether a status position is within 2 blocks of `target`.
@@ -680,17 +740,36 @@ fn ab_blocks(
     Ok(())
 }
 
-/// Removes the previous run's world, never one the benchmark didn't create.
-fn replace_world(game_dir: &Path) -> Result<(), String> {
+/// Marks the benchmark's world as its own.
+fn mark_world(game_dir: &Path) -> Result<(), String> {
+    // The world opens on a worker: its folder may not exist yet when `open` replies.
     let world = game_dir.join("saves").join(WORLD);
-    if !world.exists() {
-        return Ok(());
-    }
-    if !world.join(MARKER).exists() {
+    std::fs::create_dir_all(&world).map_err(|e| e.to_string())?;
+    std::fs::write(
+        world.join(MARKER),
+        "Created by horizon-client --benchmark; replaced by the next run.\n",
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Refuses a world of the benchmark's name that it didn't create.
+fn check_world_owned(game_dir: &Path) -> Result<(), String> {
+    let world = game_dir.join("saves").join(WORLD);
+    if world.exists() && !world.join(MARKER).exists() {
         return Err(format!(
             "{} exists and was not created by the benchmark: rename it",
             world.display()
         ));
+    }
+    Ok(())
+}
+
+/// Removes the previous run's world, never one the benchmark didn't create.
+fn replace_world(game_dir: &Path) -> Result<(), String> {
+    check_world_owned(game_dir)?;
+    let world = game_dir.join("saves").join(WORLD);
+    if !world.exists() {
+        return Ok(());
     }
     std::fs::remove_dir_all(&world).map_err(|e| e.to_string())
 }
@@ -726,12 +805,22 @@ const QUIET_MESHES_PER_S: f64 = 100.0;
 /// a second before it starts loading: the counts must change once, or stay full for 5 s, and the
 /// resident chunks reach [`view_chunks`], before "steady" means loaded.
 fn wait_loaded(control: &Control, near: impl Fn(&Value) -> bool) -> Result<Instant, String> {
+    wait_loaded_with(control, near, &mut |_| {})
+}
+
+/// [`wait_loaded`], showing each status it reads to `seen`.
+fn wait_loaded_with(
+    control: &Control,
+    near: impl Fn(&Value) -> bool,
+    seen: &mut dyn FnMut(&Value),
+) -> Result<Instant, String> {
     let deadline = Instant::now() + LOAD_LIMIT;
     let (mut last, mut changed, mut meshing) = (None, Instant::now(), Instant::now());
     let mut previous: Option<(Instant, f64)> = None;
     let (mut first, mut moved, began) = (None, false, Instant::now());
     while Instant::now() < deadline {
         let s = control.status();
+        seen(&s);
         let now = Instant::now();
         let position = &s["player"]["position"];
         if position.is_null()
@@ -862,6 +951,19 @@ mod tests {
         };
         assert_eq!(scenes("standard").len(), 4);
         assert_eq!(scenes("ocean")[0].0, "ocean");
+        assert!(matches!(
+            Scenario::parse("autotune-quick"),
+            Ok(Scenario::Autotune { thorough: false })
+        ));
+        assert!(matches!(
+            Scenario::parse("autotune-thorough"),
+            Ok(Scenario::Autotune { thorough: true })
+        ));
+        assert!(matches!(
+            Scenario::parse("autotune-world-64"),
+            Ok(Scenario::World { radius: 64 })
+        ));
+        assert!(Scenario::parse("autotune-world-1").is_err());
         assert!(matches!(Scenario::parse("travel"), Ok(Scenario::Travel)));
         assert!(matches!(
             Scenario::parse("ab:gpu-culling"),

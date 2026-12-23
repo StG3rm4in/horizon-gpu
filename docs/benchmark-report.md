@@ -2,7 +2,8 @@
 
 Every benchmark Horizon writes uses this one JSON format: `horizon-client --benchmark`, the launcher's own
 measurements, and `tools/perf_bench.py` (which also writes it for vanilla and vanilla with mods). The same
-file is the local log a player can attach to an issue by hand; nothing uploads it. The types, the statistics and the hardware
+format is used for the local file a player can attach to an issue and for opt-in uploads
+([telemetry.md](telemetry.md)). The types, the statistics and the hardware
 detection are in `crates/horizon-bench`; nothing else builds a report by hand.
 
 A report holds summaries and histogram counts, never raw frame streams: a 10-minute run is a few
@@ -103,6 +104,8 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 | `launcher.install_ms`, `launcher.update_ms` | downloading and unpacking a version: a new one, an update |
 | `launcher.prepare_ms` | preparing a version's resources |
 | `launcher.play_to_game_frame_ms` | Play pressed to the game's first frame |
+| `launcher.play.assets_ms`, `.registry_ms`, `.sign_in_ms`, `.profile_ms`, `.jars_ms`, `.pre_launch_ms` | Play's steps before the game's process: the assets checked, registry mods updated, the owner gate and session, the instance's profile applied, the Java jars, the pre-launch command and wrapper |
+| `launcher.play.handoff_ms`, `launcher.play.spawn_to_frame_ms` | the start's thread handing the game to the window; the game's process started to its first frame |
 | `launcher.binary_bytes`, `game.binary_bytes` | size of the executables |
 
 New names can be added without a new version; the table lists the ones the tools write.
@@ -134,12 +137,13 @@ The statistic, in `horizon_bench::compare`, exact and deterministic:
 4. `verdict`: `too_few_pairs`; `within_noise` when the interval holds 0; `negligible` when `|diff| < max(0.05 ms, 2% of a)`; else `slower` (interval above 0) or `faster` (below 0). Lower milliseconds are better.
 5. `noise` is the median distance between neighbouring blocks of the same arm (blocks 1-2, 3-4...), shown next to `diff`.
 
-## Local only
+## Privacy
 
-Nothing in a report identifies the player, the machine's name or the world: no host name, user name, path or
-address. `label` (a name the person running it chose) and `local` (paths of the logs the run wrote next to the
-report) are kept in the file, and an upload leaves them out. A report leaves the machine only when the player
-has turned on benchmark uploads (docs/telemetry.md).
+Reports do not record user names, host names, addresses or world names. Saved reports may
+include a player-chosen `label` and `local` log paths. Automatic uploads require benchmark
+upload consent and send the report as it is after scrubbing, `label` and `local` included, with
+the user folder in paths replaced. See [telemetry](telemetry.md) for what is sent and how to
+preview it.
 
 ## Where reports go
 

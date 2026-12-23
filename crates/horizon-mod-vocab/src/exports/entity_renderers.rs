@@ -1,4 +1,6 @@
 pub use client::entity_renderers::{
-    EntityRenderState, EntityRenderer, EntityRendererRegistry, EntityRenderers, EquipmentArm,
-    LivingEntityDrawContext, LivingRenderState,
+    EntityRenderState, EntityRenderStateModifier, EntityRenderStateModifierRegistry,
+    EntityRenderStateModifiers, EntityRenderStateValues, EntityRenderer, EntityRendererRegistry,
+    EntityRenderers, EntityTransform, EquipmentArm, ItemRenderState, LivingEntityDrawContext,
+    LivingRenderState,
 };

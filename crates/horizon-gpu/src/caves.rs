@@ -6,7 +6,7 @@
 //! as the chunk's region is on the GPU, computes the substance of each carved cell with the aquifer
 //! (`kcv_substance`, in the aquifer module). Everything runs on the batch's stream, off the
 //! worker's critical path; the CPU reads the result when it carves.
-use super::{Context, context, load_module};
+use super::{Context, Stage, context, load_module, proved};
 use crate::cuda::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
@@ -191,6 +191,7 @@ impl CaveGpu {
         if sine.len() != 65536 {
             return Err("sine table".into());
         }
+        proved::admit(Stage::Caves)?;
         let ctx = context()?;
         let (major, min) = ctx.compute_capability().ctx("GPU compute capability")?;
         let arch: &'static str = Box::leak(format!("sm_{major}{min}").into_boxed_str());

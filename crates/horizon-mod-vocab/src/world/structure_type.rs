@@ -343,6 +343,7 @@ pub(crate) struct StructurePlacementInfo {
 }
 
 /// Registered placements for the executable's worldgen integration.
+// hidden: the game's startup adapter reads the registered placements; mods declare them through the registrar.
 #[doc(hidden)]
 pub fn structure_placement_declarations() -> Vec<(String, Arc<dyn ModStructurePlacement>)> {
     crate::parts::installed_structure_placement_list()

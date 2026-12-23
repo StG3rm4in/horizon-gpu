@@ -6,7 +6,8 @@ use horizon_client::mobs::{
     goals::{
         Avoid, AvoidEntity, BreathAir, Breed, ClimbOnTopOfPowderSnow, Cx, EatBlock, FleeSun, Float,
         FollowMob, FollowParent, Goal, HurtByTarget, LeapAtTarget, LookAtPlayer, MeleeAttack,
-        NearestTarget, Panic, Prey, RandomLookAround, RestrictSun, Stroll, Tempt, TryFindWater,
+        MeleeTiming, NearestTarget, Panic, Prey, RandomLookAround, RestrictSun, Stroll, Tempt,
+        TryFindWater,
     },
     nav::NavKind,
 };
@@ -433,6 +434,30 @@ impl Game<'_> {
                 }
                 Some(Box::new(MeleeAttack::new(*speed, *follow_unseen)))
             }
+            GoalSpec::MeleeAttackTimed {
+                speed,
+                follow_unseen,
+                delay,
+                hit_tick,
+                reach_sqr,
+            } => {
+                if !speed.is_finite()
+                    || *speed < 0.0
+                    || !reach_sqr.is_finite()
+                    || *reach_sqr < 0.0
+                    || *delay < 1
+                    || *hit_tick < 1
+                {
+                    return None;
+                }
+                Some(Box::new(MeleeAttack::new(*speed, *follow_unseen).timed(
+                    MeleeTiming {
+                        delay: *delay,
+                        hit_tick: *hit_tick,
+                        reach_sqr: *reach_sqr,
+                    },
+                )))
+            }
             GoalSpec::LeapAtTarget { yd } => {
                 if !yd.is_finite() {
                     return None;
@@ -590,10 +615,27 @@ mod tests {
     fn walk_to_handle_updates_only_the_destination() {
         with_game(|game| {
             let mob = mob_in_game(game, "minecraft:zombie", 501);
-            let spec = GoalSpec::WalkTo { speed: 1.0, stop: 6.0 };
+            let spec = GoalSpec::WalkTo {
+                speed: 1.0,
+                stop: 6.0,
+            };
             assert!(!mob.add_target_goal(game, 4, &spec));
-            assert!(!mob.add_goal(game, 4, &GoalSpec::WalkTo { speed: 4.01, stop: 6.0 }));
-            assert!(!mob.add_goal(game, 4, &GoalSpec::WalkTo { speed: 1.0, stop: f64::NAN }));
+            assert!(!mob.add_goal(
+                game,
+                4,
+                &GoalSpec::WalkTo {
+                    speed: 4.01,
+                    stop: 6.0
+                }
+            ));
+            assert!(!mob.add_goal(
+                game,
+                4,
+                &GoalSpec::WalkTo {
+                    speed: 1.0,
+                    stop: f64::NAN
+                }
+            ));
             game.mobs[0].ai.nav.kind = super::NavKind::Flying;
             assert!(!mob.add_goal(game, 4, &spec));
             assert!(!mob.set_walk_destination(game, Some([8, 65, 9])));
@@ -826,7 +868,10 @@ mod tests {
         with_game(|game| {
             let handle = mob_in_game(game, "minecraft:zombie", 99);
             let printed = |game: &super::super::Game<'_>| {
-                format!("{:?} / {:?}", game.mobs[0].ai.goals, game.mobs[0].ai.targets)
+                format!(
+                    "{:?} / {:?}",
+                    game.mobs[0].ai.goals, game.mobs[0].ai.targets
+                )
             };
             let fresh = printed(game);
             let stopped = Arc::new(AtomicBool::new(false));
@@ -875,7 +920,14 @@ mod tests {
             game.mobs[0].extra.warden.as_mut().unwrap().anger =
                 horizon_client::mobs::warden::AngerManagement::from_saved([(uuid, 90)]);
             assert!(handle.reset_goals(game));
-            let anger: Vec<_> = game.mobs[0].extra.warden.as_ref().unwrap().anger.unloaded().collect();
+            let anger: Vec<_> = game.mobs[0]
+                .extra
+                .warden
+                .as_ref()
+                .unwrap()
+                .anger
+                .unloaded()
+                .collect();
             assert_eq!(anger, vec![(uuid, 90)]);
         });
     }

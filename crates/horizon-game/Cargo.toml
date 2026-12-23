@@ -9,9 +9,13 @@ description = "The game as the platform runs it: the engine's entry with the pla
 [dependencies]
 horizon-guest-stack = { path = "../horizon-guest-stack" }
 horizon-client = { path = "../horizon-client", default-features = false }
+horizon-theme = { path = "../horizon-theme" }
 horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index"] }
 
 horizon-mod-host = { path = "../horizon-mod-host", default-features = false }
+
+# The GameController fallback backend, registered in main() on macOS (docs/layers.md).
+horizon-gamecontroller = { path = "../horizon-gamecontroller", optional = true }
 
 [lints]
 workspace = true
@@ -30,13 +34,14 @@ default = ["audio", "controllers", "horizon-extras", "cuda", "horizon-client/cli
 # `--features cuda`.
 cuda = ["horizon-client/cuda"]
 audio = ["horizon-client/audio"]
-controllers = ["horizon-client/controllers"]
+controllers = ["horizon-client/controllers", "dep:horizon-gamecontroller"]
 horizon-extras = ["horizon-client/horizon-extras"]
 testing = ["horizon-client/testing"]
 friends = ["horizon-client/friends"]
 rng-trace = ["horizon-client/rng-trace"]
 system-allocator = ["horizon-client/system-allocator"]
 alloc-census = ["horizon-client/alloc-census"]
+heap-owner = ["horizon-client/heap-owner"]
 alloc-count = ["horizon-client/alloc-count"]
 windows-mimalloc = ["horizon-client/windows-mimalloc"]
 windows-segment-heap = ["horizon-client/windows-segment-heap"]
@@ -46,6 +51,7 @@ winresource = "0.1"
 
 [dev-dependencies]
 horizon-protocol = { path = "../horizon-protocol" }
+horizon-world = { path = "../horizon-world" }
 tempfile = "3"
 horizon-core = { path = "../horizon-core" }
 serde_json = "1"

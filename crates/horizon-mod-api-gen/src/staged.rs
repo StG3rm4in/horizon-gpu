@@ -42,15 +42,20 @@ const MOB_TURN: &[&str] = &[
     "living_incoming_damage",
     "living_shield_block",
     "living_use_totem",
+    // Neither hand saved it: a stack a mod supplies may.
+    "living_death_protection",
     "living_damage_pre",
     "living_knockback",
-    // Called from a mob's move: farmland it falls on, a content mod's blocks it touches, the block
-    // it lands on, the one it bounces off, and the ones its sweep crosses.
+    // Called from a mob's move: the gate that arms it, farmland it falls on, a content mod's blocks
+    // it touches, the block it lands on, the one it bounces off and how much that one gives back,
+    // and the ones its sweep crosses.
+    "entity_move",
     "trample",
     "farmland_trample",
     "block_step_on",
     "fall_on",
     "bounce_on",
+    "bounce_restitution",
     "entity_inside",
     // Called from that move's own physics: the surface under it, the speeds it travels with, the
     // fluid that pushes it, the ladder it climbs, and the sound its step makes.
@@ -64,8 +69,11 @@ const MOB_TURN: &[&str] = &[
     "living_flying_speed",
     "fluid_flow",
     "sound_type",
+    "sound_type_v2",
     // Called from an enderman's or a shulker's own teleport, in its AI step.
     "ender_entity_teleport",
+    // Called as an effect of the mob counts down to nothing, and its answer may keep the effect.
+    "mob_effect_expired",
     // Asked while a mob ticks: how it types the path it finds, what may see it, and what it may
     // break.
     "block_path_type",
@@ -75,9 +83,12 @@ const MOB_TURN: &[&str] = &[
     "can_entity_destroy",
     "entity_mob_griefing",
 ];
+// A turn also reads a stack's enchantments and attribute modifiers (`get_enchantment_level`,
+// `item_attribute_modifier`). They are left out: their only input is the stack, they are asked
+// from every thread that reads one, and they must answer the same for the same stack.
 /// The hooks a mob's turn calls without waiting: a trait mod hears them after the loop, but a
 /// mixin into them still runs in the turn.
-const MOB_TURN_QUEUED: &[&str] = &["living_jump", "living_damage_post"];
+const MOB_TURN_QUEUED: &[&str] = &["living_jump", "living_jump_velocity", "living_damage_post"];
 
 /// The runtime hook IDs for the same turns the staged-code check examines.
 /// Historical names without a current hook ID are only relevant to staging.
@@ -325,6 +336,11 @@ mod tests {
             (
                 "move",
                 "horizon_client_lib::motion::native_friction",
+                Some("hooked"),
+            ),
+            (
+                "gate",
+                "horizon_client_lib::move_gate::native_entity_move",
                 Some("hooked"),
             ),
             // A block part is asked inside the mob's own move, on landing and on the sweep.

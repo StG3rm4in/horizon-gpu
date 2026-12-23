@@ -1,10 +1,11 @@
 //! A client mod reads and drives replay playback, and the person's gameplay input stays off the
 //! recording while it plays (#19247).
 use super::native_replay::{
-    FileIdentity, open_in_folder, open_recording, recording_path, recordings_folder, take_request,
+    open_in_folder, open_recording, recording_path, recordings_folder, take_request,
 };
+use horizon_client::file_id::FileIdentity;
 use horizon_client::packet_source::PacketSource;
-use horizon_client::studio::mcpr::TimestampedPacket;
+use horizon_client::studio::mcpr::{REPLAY_STUDIO_OWNER, TimestampedPacket};
 use horizon_client::studio::{CameraKeyframe, CameraTrack, ReplayDriver};
 use mod_api::{ClientHost, Hooks, ModEntry, ReplayError};
 use mod_platform::testing::with_mods;
@@ -80,10 +81,8 @@ fn login_packet() -> horizon_protocol::packets::play::Clientbound {
         spawn: play::SpawnInfo {
             dimension_type: 0,
             dimension: "minecraft:overworld".into(),
-            seed: 0,
             game_type: 0,
             previous_game_type: None,
-            debug: false,
             flat: false,
             last_death: None,
             portal_cooldown: 0,
@@ -867,7 +866,6 @@ fn a_replay_open_never_displaces_a_joining_or_multiplayer_session() {
                 recording: "trip".into(),
                 request: 7,
                 archive: None,
-                identity: None,
                 replacing: None,
             },
         });
@@ -1206,6 +1204,220 @@ fn a_replay_with_a_late_login_is_set_up_before_it_is_heard_open() {
     );
 }
 
+#[test]
+#[ignore = "daily"]
+fn an_open_replay_persists_markers_and_owned_data() {
+    use mod_api::{REPLAY_EDIT_MAX_BYTES, ReplayEditError, ReplayMarker};
+    use std::io::Write;
+
+    fn as_mod<T>(id: &'static str, f: impl FnOnce() -> T) -> T {
+        use horizon_client::crash::{ModCall, enter_native_mod};
+        let _scope = enter_native_mod(ModCall {
+            id,
+            hook: "replay fixture",
+            part: None,
+        });
+        f()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("trip.mcpr");
+    write_packets(
+        &path,
+        1_000,
+        vec![
+            (0, login_packet()),
+            (400, chat_packet("from the recording")),
+        ],
+    );
+    let old_keyframe = CameraKeyframe::new(100, [1.0, 2.0, 3.0], 0.0, 0.0, 70.0);
+    let mut track = CameraTrack::default();
+    track.insert(old_keyframe.clone());
+    let legacy = serde_json::to_vec(&track).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut zip = zip::ZipWriter::new_append(file).unwrap();
+    for (name, data) in [
+        ("camera.json", legacy.as_slice()),
+        ("other.dat", &[2, 1, 0]),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let preserved = || {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        [
+            "metaData.json",
+            "recording.tmcpr",
+            "recording.tmcpr.crc32",
+            "other.dat",
+        ]
+        .map(|name| {
+            let index = zip.index_for_name(name).unwrap();
+            let mut raw = Vec::new();
+            zip.by_index_raw(index)
+                .unwrap()
+                .read_to_end(&mut raw)
+                .unwrap();
+            raw
+        })
+    };
+    let original_entries = preserved();
+    let mut stale_request = 0;
+    let marks = [
+        ReplayMarker::new(100, "first"),
+        ReplayMarker::new(100, "tie"),
+        ReplayMarker::new(550, "later"),
+    ];
+    let heard = with_heard(|game| {
+        let host: &mut dyn ClientHost = game;
+        assert_eq!(host.replay_markers(), Err(ReplayEditError::NotOpen));
+        assert_eq!(host.replay_read_mod_data(), Err(ReplayEditError::NotOpen));
+        game.replay.recordings_dir = Some(root.path().to_path_buf());
+        game.replay_open("trip").unwrap();
+        finish_opening(game);
+        assert_eq!(game.studio.freecam.track.keyframes(), [old_keyframe]);
+
+        let host: &mut dyn ClientHost = game;
+        assert_eq!(
+            host.replay_read_mod_data(),
+            Err(ReplayEditError::NoCallingMod)
+        );
+        assert_eq!(
+            as_mod(REPLAY_STUDIO_OWNER, || host.replay_read_mod_data()),
+            Ok(Some(legacy.clone()))
+        );
+        as_mod("editor_a", || {
+            assert_eq!(host.replay_read_mod_data(), Ok(None));
+            host.replay_write_mod_data(Some(vec![0xff, 0x00])).unwrap();
+        });
+        as_mod("editor_b", || {
+            assert_eq!(host.replay_read_mod_data(), Ok(None));
+            host.replay_write_mod_data(Some(Vec::new())).unwrap();
+        });
+        assert_eq!(
+            as_mod("editor_a", || host.replay_read_mod_data()),
+            Ok(Some(vec![0xff, 0x00]))
+        );
+        assert!(host.replay_markers().unwrap().is_empty());
+        let playhead = host.replay_state().unwrap().position_ms;
+        assert_eq!(
+            host.replay_add_marker("bookmark"),
+            Ok(ReplayMarker::new(playhead, "bookmark"))
+        );
+        assert_eq!(
+            host.replay_markers().unwrap(),
+            [ReplayMarker::new(playhead, "bookmark")]
+        );
+        host.replay_replace_markers(vec![marks[2].clone(), marks[0].clone(), marks[1].clone()])
+            .unwrap();
+        assert_eq!(host.replay_markers().unwrap(), marks);
+        assert_eq!(game.studio.timeline.markers[0].label, "first");
+
+        let original = std::fs::read(&path).unwrap();
+        let host: &mut dyn ClientHost = game;
+        assert_eq!(
+            as_mod("editor_a", || host.replay_write_mod_data(Some(vec![
+                0;
+                REPLAY_EDIT_MAX_BYTES
+                    + 1
+            ]))),
+            Err(ReplayEditError::TooLarge)
+        );
+        assert_eq!(
+            host.replay_add_marker(&"x".repeat(REPLAY_EDIT_MAX_BYTES)),
+            Err(ReplayEditError::TooLarge)
+        );
+        assert_eq!(host.replay_markers().unwrap(), marks);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            as_mod(REPLAY_STUDIO_OWNER, || host.replay_read_mod_data()),
+            Ok(Some(legacy.clone()))
+        );
+
+        stale_request = host.replay_open("trip").unwrap();
+        as_mod(REPLAY_STUDIO_OWNER, || {
+            host.replay_write_mod_data(Some(b"{\"keyframes\":[]}".to_vec()))
+        })
+        .unwrap();
+        assert!(
+            game.studio.freecam.track.is_empty(),
+            "the editor sees its updated data"
+        );
+        finish_opening(game);
+        game.replay_open("trip").unwrap();
+        finish_opening(game);
+
+        let host: &mut dyn ClientHost = game;
+        assert_eq!(host.replay_markers().unwrap(), marks);
+        assert_eq!(
+            as_mod("editor_a", || host.replay_read_mod_data()),
+            Ok(Some(vec![0xff, 0x00]))
+        );
+        assert_eq!(
+            as_mod("editor_b", || host.replay_read_mod_data()),
+            Ok(Some(Vec::new()))
+        );
+        assert_eq!(
+            as_mod(REPLAY_STUDIO_OWNER, || host.replay_read_mod_data()),
+            Ok(Some(b"{\"keyframes\":[]}".to_vec()))
+        );
+        as_mod(REPLAY_STUDIO_OWNER, || host.replay_write_mod_data(None)).unwrap();
+        assert_eq!(
+            as_mod(REPLAY_STUDIO_OWNER, || host.replay_read_mod_data()),
+            Ok(None)
+        );
+        assert_eq!(preserved(), original_entries);
+
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        assert!(
+            zip.by_name("camera.json").is_err(),
+            "the legacy value can't reappear"
+        );
+        let markers: serde_json::Value =
+            serde_json::from_reader(zip.by_name("markers.json").unwrap()).unwrap();
+        assert_eq!(
+            markers,
+            serde_json::json!([
+                {"timeMs": 100, "label": "first"}, {"timeMs": 100, "label": "tie"}, {"timeMs": 550, "label": "later"}
+            ])
+        );
+        drop(zip);
+        game.seek_studio_replay(500).unwrap();
+        assert!(
+            game.ui
+                .chat
+                .recent_lines(10)
+                .iter()
+                .any(|line| line == "from the recording")
+        );
+
+        // A new file at this name must not receive either mod data or markers from the replay.
+        write_recording(&path, 2_000, &[]);
+        let replacement = std::fs::read(&path).unwrap();
+        let host: &mut dyn ClientHost = game;
+        assert_eq!(
+            as_mod("editor_b", || host.replay_write_mod_data(None)),
+            Err(ReplayEditError::Stale)
+        );
+        assert_eq!(
+            host.replay_replace_markers(Vec::new()),
+            Err(ReplayEditError::Stale)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
+    });
+    assert!(
+        heard.contains(&format!("failed trip Unavailable #{stale_request}")),
+        "{heard:?}"
+    );
+}
+
 /// A replacement never costs the camera path edited in the replay playing: when it can't be
 /// saved, or the replacement was read from the archive it was just saved into, the replay
 /// playing stays and the request fails with `Unavailable`.
@@ -1231,9 +1443,12 @@ fn a_replacement_keeps_the_replay_whose_camera_edits_it_would_lose() {
         finish_opening(game);
         assert!(!game.studio.camera_track_dirty, "the edits were saved");
         assert_eq!(game.replay_state().unwrap().recording, "trip");
-        let saved = ReplayDriver::open(&path).unwrap();
-        let saved: CameraTrack =
-            serde_json::from_slice(saved.camera_path().expect("a camera path")).unwrap();
+        let saved = ReplayDriver::open(&path)
+            .unwrap()
+            .read_mod_data(REPLAY_STUDIO_OWNER)
+            .unwrap()
+            .expect("a camera path");
+        let saved: CameraTrack = serde_json::from_slice(&saved).unwrap();
         assert_eq!(
             saved.keyframes(),
             std::slice::from_ref(&first),
@@ -1562,6 +1777,7 @@ fn a_replay_sought_forward_in_steps_shows_what_a_rebuild_there_shows() {
                         path: play::PositionPath::Linear([3.5, 64.0, 2.5]),
                         yaw: 0.0,
                         pitch: 0.0,
+                        head_yaw: 0.0,
                         on_ground: true,
                     }),
                 ),
@@ -1990,8 +2206,376 @@ fn a_close_that_cannot_save_the_camera_path_keeps_it_in_a_draft() {
         assert_eq!(draft("trip.camera-draft-2.json").keyframes(), [second]);
         assert!(said(game, "trip.camera-draft-2.json"));
         assert!(
-            ReplayDriver::open(&path).unwrap().camera_path().is_none(),
+            ReplayDriver::open(&path)
+                .unwrap()
+                .read_mod_data(REPLAY_STUDIO_OWNER)
+                .unwrap()
+                .is_none(),
             "the file put in its place is untouched"
         );
+    });
+}
+
+/// A session change while a recording is still being read fails the request on that frame
+/// without waiting for the reading thread to finish, and signals cancellation.
+#[test]
+#[ignore = "daily"]
+fn a_session_change_while_reading_fails_immediately_before_read_finishes() {
+    use super::native_replay::{ReplayOpening, ReplayOrigin};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let _ = release_rx.recv();
+    });
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let mods: mod_api::Mods =
+        vec![ModEntry::new("editor", Box::new(Heard(Arc::clone(&heard))))].into();
+    let request_id = 42;
+    with_mods(mods, || {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let scope = game.replay_scope();
+            game.replay.opening = Some(ReplayOpening {
+                origin: Some(ReplayOrigin {
+                    recording: "slow".into(),
+                    request: request_id,
+                    archive: None,
+                    replacing: None,
+                }),
+                scope,
+                cancel: cancel.clone(),
+                prepared: rx,
+                thread: Some(worker),
+            });
+            // A new connection happened while the recording was still being read.
+            game.replay.connections += 1;
+            game.native_replay_requests();
+            assert!(
+                cancel.load(Ordering::Relaxed),
+                "in-flight read should be cancelled immediately on session change"
+            );
+            assert_eq!(
+                heard.lock().unwrap().as_slice(),
+                [format!("failed slow WorldBusy #{request_id}")],
+                "failure should be reported immediately before the reading thread finishes"
+            );
+            let opening = game
+                .replay
+                .opening
+                .as_ref()
+                .expect("unfinished worker should keep the opening slot occupied until exit");
+            assert!(opening.origin.is_none());
+
+            // Release the worker and wait for it to finish, then poll again to clean up.
+            drop(release_tx);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while game
+                .replay
+                .opening
+                .as_ref()
+                .and_then(|o| o.thread.as_ref())
+                .is_some_and(|t| !t.is_finished())
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for cancelled replay reader worker to exit"
+                );
+                std::thread::yield_now();
+            }
+            game.native_replay_requests();
+            assert!(game.replay.opening.is_none());
+        });
+    });
+    assert_eq!(
+        heard.lock().unwrap().as_slice(),
+        [format!("failed slow WorldBusy #{request_id}")]
+    );
+}
+
+/// Dropping the game while a recording is still being read cancels the in-flight read cleanly.
+#[test]
+#[ignore = "daily"]
+fn dropping_game_with_a_read_in_flight_cancels_the_reading_thread() {
+    use super::native_replay::{ReplayOpening, ReplayOrigin};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (_tx, rx) = std::sync::mpsc::channel();
+    with_heard(|game| {
+        let scope = game.replay_scope();
+        game.replay.opening = Some(ReplayOpening {
+            origin: Some(ReplayOrigin {
+                recording: "inflight".into(),
+                request: 7,
+                archive: None,
+                replacing: None,
+            }),
+            scope,
+            cancel: cancel.clone(),
+            prepared: rx,
+            thread: None,
+        });
+    });
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "dropping Game must cancel an in-flight ReplayOpening"
+    );
+}
+
+/// Split-screen players make `replay_open` unavailable.
+#[test]
+#[ignore = "daily"]
+fn replay_open_fails_when_split_players_are_active() {
+    let root = tempfile::tempdir().unwrap();
+    write_recording(&root.path().join("split.mcpr"), 1_000, &[]);
+    with_heard(|game| {
+        game.replay.recordings_dir = Some(root.path().to_path_buf());
+        game.settings.render_distance = 2;
+        game.settings.simulation_distance = 2;
+        let options = horizon_client::title::WorldOptions {
+            world_type: horizon_client::save::WorldPreset::Flat,
+            ..Default::default()
+        };
+        game.open_integrated(
+            "replay_split",
+            Some("Replay split"),
+            Some(1),
+            true,
+            Some(&options),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !game
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.logged_in && r.joined)
+        {
+            game.poll_remote().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let _split = game
+            .integrated
+            .as_ref()
+            .unwrap()
+            .join_split("split_guest")
+            .unwrap();
+        assert_eq!(game.replay_open("split"), Err(ReplayError::WorldBusy));
+        game.integrated.as_ref().unwrap().leave_split("split_guest");
+        game.close_world().unwrap();
+        while game.pending_save.is_some() || game.integrated.is_some() || game.remote.is_some() {
+            game.poll_closing_save().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    });
+}
+
+/// Opening a replay from a running single-player world queues `PreparedReplay` while the world
+/// saves, and a failed or displaced world entry fails the pending request cleanly.
+#[test]
+#[ignore = "daily"]
+fn opening_from_a_single_player_world_queues_prepared_replay_and_failed_entry_reports_failure() {
+    use super::native_replay::ReplayOrigin;
+    let root = tempfile::tempdir().unwrap();
+    write_recording(&root.path().join("from_sp.mcpr"), 1_000, &[]);
+    let mut ids = Vec::new();
+    let heard = with_heard(|game| {
+        game.replay.recordings_dir = Some(root.path().to_path_buf());
+        game.settings.render_distance = 2;
+        game.settings.simulation_distance = 2;
+        let options = horizon_client::title::WorldOptions {
+            world_type: horizon_client::save::WorldPreset::Flat,
+            ..Default::default()
+        };
+        game.open_integrated(
+            "replay_sp_open",
+            Some("Replay SP open"),
+            Some(1),
+            true,
+            Some(&options),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !game
+            .remote
+            .as_ref()
+            .is_some_and(|r| r.logged_in && r.joined)
+        {
+            game.poll_remote().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        let req = game.replay_open("from_sp").unwrap();
+        ids.push(req);
+        while game.replay.opening.is_some() && game.pending_entry.is_none() {
+            game.native_replay_requests();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(
+            matches!(
+                game.pending_entry,
+                Some(crate::game::PendingWorldEntry::PreparedReplay { .. })
+            ),
+            "single-player world must close before entering PreparedReplay"
+        );
+        // Simulate a failed world-entry transition via `drop_world_entry`.
+        let entry = game.pending_entry.take().unwrap();
+        game.drop_world_entry(entry);
+
+        while game.pending_save.is_some() || game.integrated.is_some() || game.remote.is_some() {
+            game.poll_closing_save().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Also verify `displace_pending_replay` reports its given error.
+        let driver = ReplayDriver::open(&root.path().join("from_sp.mcpr")).unwrap();
+        game.pending_entry = Some(crate::game::PendingWorldEntry::PreparedReplay {
+            driver: Box::new(driver),
+            origin: ReplayOrigin {
+                recording: "displaced".into(),
+                request: 99,
+                archive: None,
+                replacing: None,
+            },
+        });
+        game.displace_pending_replay(ReplayError::WorldBusy);
+    });
+    let [req] = ids[..] else {
+        panic!("expected one request id");
+    };
+    assert_eq!(
+        heard,
+        [
+            format!("failed from_sp Unavailable #{req}"),
+            "failed displaced WorldBusy #99".to_owned(),
+        ]
+    );
+}
+
+/// Mods still hear `input_key` and `mouse_button_pre` while a replay plays.
+#[test]
+#[ignore = "daily"]
+fn mods_hear_input_key_and_mouse_button_pre_during_a_replay() {
+    struct InputRecorder {
+        keys: Arc<Mutex<Vec<String>>>,
+        mouse_pre: Arc<Mutex<Vec<(i32, bool)>>>,
+    }
+    #[mod_api::__subscriptions]
+    impl Hooks for InputRecorder {
+        fn input_key(&self, _: &mut dyn ClientHost, event: &mut mod_api::InputKeyEvent<'_>) {
+            self.keys.lock().unwrap().push(event.key.to_owned());
+        }
+        fn mouse_button_pre(
+            &self,
+            _: &mut dyn ClientHost,
+            event: &mut mod_api::MouseButtonPreEvent,
+        ) -> mod_api::Flow {
+            self.mouse_pre
+                .lock()
+                .unwrap()
+                .push((event.button, event.pressed));
+            mod_api::Flow::Continue
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    write_recording(&root.path().join("input_hooks.mcpr"), 1_000, &[]);
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let mouse_pre = Arc::new(Mutex::new(Vec::new()));
+    let mods: mod_api::Mods = vec![ModEntry::new(
+        "input_rec",
+        Box::new(InputRecorder {
+            keys: Arc::clone(&keys),
+            mouse_pre: Arc::clone(&mouse_pre),
+        }),
+    )]
+    .into();
+    with_mods(mods, || {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let answer = game
+                .open_studio_replay(&root.path().join("input_hooks.mcpr").display().to_string())
+                .unwrap();
+            assert_eq!(answer["ok"], true);
+            game.key_input(
+                Some("key.keyboard.g"),
+                Some("key.keyboard.g"),
+                0,
+                mod_api::KeyAction::Press,
+                0,
+            );
+            let mut canceled = false;
+            game.native_mouse_button_pre(0, true, 0, &mut canceled);
+            assert!(!canceled);
+            game.replay_close().unwrap();
+            game.native_replay_requests();
+        });
+    });
+    assert_eq!(*keys.lock().unwrap(), ["key.keyboard.g"]);
+    assert_eq!(*mouse_pre.lock().unwrap(), [(0, true)]);
+}
+
+/// A standalone replay opens at Normal and a backward seek resets difficulty and packet-opened
+/// screen backing state.
+#[test]
+#[ignore = "daily"]
+fn a_backward_seek_resets_difficulty_and_packet_opened_screen_backing_state() {
+    use horizon_core::nbt::Tag;
+    use horizon_protocol::packets::play;
+    const CRAFTING: i32 = 12;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("extras_reset.mcpr");
+    write_packets(
+        &path,
+        1_000,
+        vec![
+            (0, login_packet()),
+            (
+                400,
+                play::Clientbound::ChangeDifficulty(play::ChangeDifficulty {
+                    difficulty: 3,
+                    locked: true,
+                }),
+            ),
+            (
+                500,
+                play::Clientbound::OpenScreen(play::OpenScreen {
+                    container: 1,
+                    menu: CRAFTING,
+                    title: Tag::String("Crafting".into()),
+                }),
+            ),
+        ],
+    );
+    with_heard(|game| {
+        let answer = game
+            .open_studio_replay(&path.display().to_string())
+            .unwrap();
+        assert_eq!(answer["ok"], true);
+        assert_eq!(
+            game.ui.difficulty, 2,
+            "a fresh standalone replay starts at Normal"
+        );
+        assert!(!game.level.difficulty_locked);
+        game.seek_studio_replay(700).unwrap();
+        assert_eq!(game.ui.difficulty, 3);
+        assert!(game.level.difficulty_locked);
+        assert!(game.remote.as_ref().unwrap().menu.as_ref().is_some());
+
+        game.seek_studio_replay(200).unwrap();
+        assert_eq!(game.replay_state().unwrap().position_ms, 200);
+        assert_eq!(
+            game.ui.difficulty, 2,
+            "a fresh ClientLevel starts at Normal"
+        );
+        assert!(!game.level.difficulty_locked);
+        assert!(game.remote.as_ref().unwrap().menu.as_ref().is_none());
+        assert_eq!(game.screen, crate::game::Screen::Playing);
+
+        game.replay_close().unwrap();
+        game.native_replay_requests();
     });
 }

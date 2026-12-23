@@ -78,10 +78,15 @@ pub fn parse_costs(costs: &Value) -> HashMap<String, SpawnCost> {
         .collect()
 }
 
+mod spawns;
+pub use spawns::{
+    BiomeSpawns, SPAWN_CATEGORY_COUNT, SPAWN_CATEGORY_NAMES, SpawnList, spawn_category_index,
+};
+
 #[derive(Clone, Debug)]
 pub struct BiomeInfo {
-    /// `natural_mob_spawns` by category (creature, monster, ...).
-    pub spawns: HashMap<String, Vec<SpawnEntry>>,
+    /// `natural_mob_spawns` indexed by `MobCategory` (monster, creature, ...).
+    pub spawns: BiomeSpawns,
     /// `natural_mob_spawns` spawn costs by entity type.
     pub spawn_costs: HashMap<String, SpawnCost>,
     /// The `gameplay/creature_world_gen_spawn_probability` attribute.
@@ -129,9 +134,9 @@ impl BiomeInfo {
             .collect()
     }
 
-    /// `Biome.getHeightAdjustedTemperature`: the frozen modifier, then cooler
-    /// with height above `sea_level + 17`.
-    pub fn temperature_at(&self, pos: BlockPos, sea_level: i32) -> f32 {
+    fn temperature_settings(
+        &self,
+    ) -> horizon_world::worldgen::biome_temperature::BiomeTemperatureSettings {
         use horizon_world::worldgen::biome_temperature::{
             BiomeTemperatureSettings, TemperatureModifier,
         };
@@ -145,7 +150,22 @@ impl BiomeInfo {
             has_precipitation: self.precipitation,
             downfall: self.downfall,
         }
-        .height_adjusted(pos, sea_level)
+    }
+
+    /// `Biome.getHeightAdjustedTemperature`: the frozen modifier, then cooler
+    /// with height above `sea_level + 17`.
+    pub fn temperature_at(&self, pos: BlockPos, sea_level: i32) -> f32 {
+        self.temperature_settings().height_adjusted(pos, sea_level)
+    }
+
+    /// `Biome.getPrecipitationAt(pos, seaLevel)`: `None` without precipitation,
+    /// `Rain` when the height-adjusted temperature is at least `0.15`, else `Snow`.
+    pub fn precipitation_at(
+        &self,
+        pos: BlockPos,
+        sea_level: i32,
+    ) -> horizon_world::worldgen::biome_temperature::Precipitation {
+        self.temperature_settings().precipitation_at(pos, sea_level)
     }
     /// `Biome.getPrecipitationAt` in the Overworld (sea level 63): None
     /// without precipitation, else whether it falls as snow
@@ -253,7 +273,7 @@ impl BiomeInfo {
             Some("swamp") => GrassModifier::Swamp,
             _ => GrassModifier::None,
         };
-        let mut spawns: HashMap<String, Vec<SpawnEntry>> = HashMap::new();
+        let mut spawns = BiomeSpawns::default();
         let natural = &attributes["minecraft:gameplay/natural_mob_spawns"];
         // A modifier object ({argument, modifier: overlay}) or the plain value;
         // the overlay over the dimension's empty default is the biome's value.
@@ -306,11 +326,18 @@ impl BiomeInfo {
                         .collect()
                 })
                 .collect(),
-            attributes: horizon_world::environment_attributes::AttributeMap::parse(attributes)
-                .unwrap_or_else(|e| {
-                    log::warn!("biome attributes: {e}");
-                    Default::default()
-                }),
+            attributes: v
+                .get("attributes")
+                .filter(|a| !a.is_null())
+                .map(|a| {
+                    horizon_world::environment_attributes::AttributeMap::parse(a).unwrap_or_else(
+                        |e| {
+                            log::warn!("biome attributes ({name}): {e}");
+                            Default::default()
+                        },
+                    )
+                })
+                .unwrap_or_default(),
             name,
         }
     }
@@ -324,7 +351,7 @@ pub fn identifier_order(a: &str, b: &str) -> std::cmp::Ordering {
     split(a).cmp(&split(b))
 }
 /// The content mods' own biomes (every id outside `minecraft`) from the content root's
-/// `worldgen/biomes.json` bundle (id to file text), in registry order; none when the root has
+/// `worldgen/biomes.json` bundle (id to file text), in identifier order; none when the root has
 /// no bundle. A file that does not parse is warned and left out.
 pub fn mod_biome_files(prepared: &std::path::Path) -> Vec<(String, Value)> {
     let Ok(bytes) = std::fs::read(prepared.join("worldgen/biomes.json")) else {
@@ -465,11 +492,15 @@ impl Biomes {
     pub fn has_packs(&self) -> bool {
         !self.packs.is_empty()
     }
-    /// The biome names in the network registry's order: `RegistryDataLoader`
-    /// sorts a registry's files by `Identifier` (path, then namespace).
+    /// The network registry sorts file identifiers before stripping the extension
+    /// (`ResourceManagerRegistryLoadTask.load`, as in LAN's `file_order`). Thus
+    /// `a-b.json` and `a.b.json` both precede `a.json`, unlike the bare ids.
     pub fn registry_order(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.list.iter().map(|b| b.name.as_str()).collect();
-        names.sort_by(|a, b| identifier_order(a, b));
+        names.sort_by_cached_key(|&name| {
+            let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
+            (format!("{path}.json"), namespace)
+        });
         names
     }
     pub fn id(&self, name: &str) -> u16 {
@@ -491,7 +522,7 @@ impl Biomes {
         if self.list.is_empty() {
             static DEFAULT: OnceLock<BiomeInfo> = OnceLock::new();
             return DEFAULT.get_or_init(|| BiomeInfo {
-                spawns: HashMap::new(),
+                spawns: BiomeSpawns::default(),
                 spawn_costs: HashMap::new(),
                 creature_probability: 0.0,
                 increased_fire_burnout: false,
@@ -590,8 +621,8 @@ impl Biomes {
             .spawns
             .iter()
             .map(|(category, entries)| mod_api::world::biome::BiomeSpawners {
-                category: category.clone(),
-                entries: entries.clone(),
+                category: category.to_owned(),
+                entries: entries.to_vec(),
             })
             .collect();
         categories.sort_by(|a, b| a.category.cmp(&b.category));
@@ -786,7 +817,7 @@ mod pack_tests {
     }
 
     #[test]
-    fn registry_order_is_path_then_namespace() {
+    fn identifier_order_is_path_then_namespace() {
         use std::cmp::Ordering::*;
         assert_eq!(identifier_order("minecraft:a", "minecraft:b"), Less);
         assert_eq!(identifier_order("z:a", "a:b"), Less);
@@ -1251,6 +1282,25 @@ mod climate_tests {
         );
         assert_eq!(biomes.properties("minecraft:nowhere"), None);
         assert_eq!(biomes.properties(""), None);
+
+        use horizon_world::worldgen::biome_temperature::Precipitation;
+        let info = |name: &str| biomes.get(*biomes.index.get(name).unwrap());
+        let cool_hill = BlockPos::new(0, 200, 0);
+        let sea_pos = BlockPos::new(0, 64, 0);
+        assert_eq!(info("minecraft:plains").temperature_at(sea_pos, 63), 0.8);
+        assert!(info("minecraft:plains").temperature_at(cool_hill, 63) < 0.8);
+        assert_eq!(
+            info("minecraft:plains").precipitation_at(sea_pos, 63),
+            Precipitation::Rain
+        );
+        assert_eq!(
+            info("minecraft:desert").precipitation_at(sea_pos, 63),
+            Precipitation::None
+        );
+        assert_eq!(
+            info("minecraft:snowy_plains").precipitation_at(sea_pos, 63),
+            Precipitation::Snow
+        );
     }
 }
 
@@ -1376,5 +1426,35 @@ mod colormap_size_tests {
         let map = super::decode_colormap(crate::hud::grey_png(256, 256)).unwrap();
         assert_eq!(map.len(), 256 * 256);
         assert_eq!(map[0], 0x0080_8080);
+    }
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_null_biome_attributes_default_cleanly() {
+        let maps = Colormaps {
+            grass: Vec::new(),
+            foliage: Vec::new(),
+            dry: Vec::new(),
+        };
+        let no_attrs: Value = serde_json::json!({
+            "temperature": 0.5,
+            "downfall": 0.5,
+            "effects": { "water_color": 0x3F76E4 }
+        });
+        let info = BiomeInfo::from_json("test:no_attrs".into(), &no_attrs, &maps);
+        assert!(info.attributes.is_empty());
+
+        let null_attrs: Value = serde_json::json!({
+            "temperature": 0.5,
+            "downfall": 0.5,
+            "effects": { "water_color": 0x3F76E4 },
+            "attributes": null
+        });
+        let info = BiomeInfo::from_json("test:null_attrs".into(), &null_attrs, &maps);
+        assert!(info.attributes.is_empty());
     }
 }

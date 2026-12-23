@@ -1,18 +1,20 @@
-// Ore blobs (Horizon's OreFeature.doPlace, identical to vanilla): one block of 128 threads per
-// blob. Sphere pruning in the CPU's order, then, for each row (x, y) of the blob's box, the mask of
-// the z whose cell is in a remaining sphere. The order of the cells is not kept: the CPU only uses
-// it for ores without an air exposure test or a per-cell draw.
+// Ore blobs (Horizon's OreFeature::do_place, ore_feature.rs, 26.4): one block of 128 threads per blob.
+// Sphere pruning in the CPU's order, one Y interval per column of the blob's box (the lowest and the
+// highest cell of any remaining sphere there: the cells between two spheres of a column are in it
+// too), then, for each row (x, y) of the box, the mask of the z whose column's interval holds y. The
+// order of the cells is not kept: the CPU only uses it for ores without an air exposure test or a
+// per-cell draw.
 //
-// Input IN (a single upload): BH (nb int4), BS (nb int4), then SP (doubles). Per blob b: BH[b] =
-// {first sphere, number of spheres, first row of MK, sx | sy << 8}; BS[b] = {x_start, y_start,
-// z_start, 0}. SP: x, y, z, r of each sphere (before pruning).
+// Input IN (a single upload): BH (nb int4), BS (nb int4), BL (nb int4), then SP (doubles). Per blob b:
+// BH[b] = {first sphere, number of spheres, first row of MK, sx | sy << 8}; BS[b] = {x_start, y_start,
+// z_start, 0}; BL[b] = {the length of a segment (a double, low word first), the level's lowest and
+// highest Y}. SP: x, y, z, r of each sphere (before pruning).
 // Output OUT (a single readback): ER (nb int) then MK, sx * sy masks per blob (row x * sy + y, bit
-// z). ER[b] != 0: a cell outside the box (the CPU would have raised WorkLimit), the blob must go
-// through the CPU.
+// z). ER[b] != 0: a sphere or a cell outside the box, the blob must go through the CPU.
 
-#define MS_MAX 64   // spheres per blob (size <= 64)
-#define MS_AXIS 12   // values per axis and per sphere: floor(c + r) - floor(c - r) + 1 <= 2r + 2, r < 4.5
-#define MS_ROWS (26 * 14)  // sx <= 26, sy <= 14 for size <= 64
+#define MS_MAX 64    // spheres per blob (size <= 64)
+#define MS_SIDE 32   // sx <= 26 for size <= 64; a row's mask has 32 bits
+#define MS_NONE 2147483647
 
 extern "C" __global__ void kore_blobs(const unsigned *IN, unsigned *OUT, int nb)
 {
@@ -21,22 +23,25 @@ extern "C" __global__ void kore_blobs(const unsigned *IN, unsigned *OUT, int nb)
         return;
     const int4 *BH = (const int4 *)IN;
     const int4 *BS = (const int4 *)(IN + 4 * (long)nb);
-    const double *SP = (const double *)(IN + 8 * (long)nb);
+    const int4 *BL = (const int4 *)(IN + 8 * (long)nb);
+    const double *SP = (const double *)(IN + 12 * (long)nb);
     int *ER = (int *)OUT;
     unsigned *MK = OUT + nb;
     const int4 h = BH[b];
     const int4 s = BS[b];
+    const int4 l = BL[b];
+    const double segment = __hiloint2double(l.y, l.x);
     const int n = h.y, sx = h.w & 255, sy = (h.w >> 8) & 255;
     const int t = threadIdx.x;
     __shared__ double C[MS_MAX][3];
     __shared__ double R[MS_MAX];
-    __shared__ int LO[MS_MAX][3];
-    __shared__ int NB[MS_MAX][3];
-    __shared__ double Q[MS_MAX][3][MS_AXIS];
-    __shared__ unsigned M[MS_ROWS];
+    // Per sphere: its first column (x, z) and how many it spans along each
+    __shared__ int BX[MS_MAX][4];
     __shared__ int START[MS_MAX + 1];
+    // Per column x * sx + z: its Y interval, LOW = MS_NONE when no sphere has a cell there
+    __shared__ int LOW[MS_SIDE * MS_SIDE], HIGH[MS_SIDE * MS_SIDE];
     __shared__ int error;
-    if (n > MS_MAX || sx * sy > MS_ROWS || sx > 32) {
+    if (n > MS_MAX || sx > MS_SIDE) {
         if (t == 0)
             ER[b] = 1;
         return;
@@ -50,14 +55,18 @@ extern "C" __global__ void kore_blobs(const unsigned *IN, unsigned *OUT, int nb)
         C[i][2] = v[2];
         R[i] = v[3];
     }
-    for (int i = t; i < sx * sy; i += blockDim.x)
-        M[i] = 0;
+    for (int i = t; i < sx * sx; i += blockDim.x) {
+        LOW[i] = MS_NONE;
+        HIGH[i] = -MS_NONE - 1;
+    }
     __syncthreads();
 
-    // Pruning: i1 in order. For a fixed i1, the (increasing) i2 loop removes each smaller i2 that
-    // satisfies dr * dr > d up to the first larger i2 that satisfies it, which removes i1: after
-    // that, i1 (radius -1) removes nothing more. The radii the i2 loop reads are those from before
-    // it.
+    // Pruning (prune_spheres): i1 in order. The distance of two spheres is the gap of their indices
+    // times the segment's length, not measured between their centres. For a fixed i1, the (increasing)
+    // i2 loop removes each smaller i2 that satisfies dr * dr > d * d up to the first larger i2 that
+    // satisfies it, which removes i1: after that, i1 (radius -1) removes nothing more. The radii the
+    // i2 loop reads are those from before it. The CPU leaves the loop once d exceeds the largest
+    // radius: from there |dr| < d, so no pair it skips satisfies the test.
     if (t < 32) {
         for (int i1 = 0; i1 + 1 < n; i1++) {
             const double r1 = R[i1];
@@ -69,12 +78,9 @@ extern "C" __global__ void kore_blobs(const unsigned *IN, unsigned *OUT, int nb)
                 if (i2 < n) {
                     const double r2 = R[i2];
                     if (r2 > 0.0) {
-                        const double dx = __dsub_rn(C[i1][0], C[i2][0]);
-                        const double dy = __dsub_rn(C[i1][1], C[i2][1]);
-                        const double dz = __dsub_rn(C[i1][2], C[i2][2]);
+                        const double d = __dmul_rn((double)(i2 - i1), segment);
                         const double dr = __dsub_rn(r1, r2);
-                        const double d = __dadd_rn(__dadd_rn(__dmul_rn(dx, dx), __dmul_rn(dy, dy)), __dmul_rn(dz, dz));
-                        if (__dmul_rn(dr, dr) > d) {
+                        if (__dmul_rn(dr, dr) > __dmul_rn(d, d)) {
                             if (dr > 0.0)
                                 removed = true;
                             else
@@ -99,74 +105,81 @@ extern "C" __global__ void kore_blobs(const unsigned *IN, unsigned *OUT, int nb)
     }
     __syncthreads();
 
-    // Squares per axis (SphereSquares::each_cell): low = max(floor(c - r), start), high =
-    // max(floor(c + r), low)
-    for (int q = t; q < 3 * n; q += blockDim.x) {
-        const int i = q / 3, a = q - 3 * (q / 3);
+    // The columns of each sphere (sphere_box): low = max(floor(c - r), start), high = floor(c + r)
+    // clamped to [low, bound]
+    const int xb = s.x + sx - 1, zb = s.z + sx - 1;
+    for (int i = t; i < n; i += blockDim.x) {
         const double r = R[i];
-        if (r < 0.0) {
-            LO[i][a] = 0;
-            NB[i][a] = 0;
-            continue;
+        int xl = 0, nx = 0, zl = 0, nz = 0;
+        if (!(r < 0.0)) {
+            xl = max(__double2int_rd(__dsub_rn(C[i][0], r)), s.x);
+            zl = max(__double2int_rd(__dsub_rn(C[i][2], r)), s.z);
+            if (xl > xb || zl > zb) {
+                error = 1;
+            } else {
+                nx = min(max(__double2int_rd(__dadd_rn(C[i][0], r)), xl), xb) - xl + 1;
+                nz = min(max(__double2int_rd(__dadd_rn(C[i][2], r)), zl), zb) - zl + 1;
+            }
         }
-        const double c = C[i][a];
-        const int st = a == 0 ? s.x : a == 1 ? s.y : s.z;
-        const int size = a == 1 ? sy : sx;
-        int lo = __double2int_rd(__dsub_rn(c, r));
-        if (lo < st)
-            lo = st;
-        int hi = __double2int_rd(__dadd_rn(c, r));
-        if (hi < lo)
-            hi = lo;
-        int nv = hi - lo + 1;
-        if (nv > MS_AXIS || hi - st >= size) {
-            error = 1;
-            nv = 0;
-        }
-        LO[i][a] = lo;
-        NB[i][a] = nv;
-        for (int v = 0; v < nv; v++) {
-            const double d = __ddiv_rn(__dsub_rn(__dadd_rn((double)(lo + v), 0.5), c), r);
-            Q[i][a][v] = __dmul_rn(d, d);
-        }
+        BX[i][0] = xl;
+        BX[i][1] = nx;
+        BX[i][2] = zl;
+        BX[i][3] = nz;
     }
     __syncthreads();
     if (t == 0) {
         int acc = 0;
         for (int i = 0; i < n; i++) {
             START[i] = acc;
-            acc += NB[i][0] * NB[i][1];
+            acc += BX[i][1] * BX[i][3];
         }
         START[n] = acc;
     }
     __syncthreads();
 
-    // Rows: xd * xd < 1, then xd * xd + yd * yd < 1, then (xd * xd + yd * yd) + zd * zd < 1
+    // The interval of a sphere in a column (sphere_column_range), clamped to the level, joined to the
+    // column's
     const int total = START[n];
     for (int w = t; w < total; w += blockDim.x) {
         int i = 0;
         while (START[i + 1] <= w)
             i++;
-        const int k = w - START[i];
-        const int ny = NB[i][1];
-        const int ix = k / ny, iy = k - ny * (k / ny);
-        const double xd2 = Q[i][0][ix];
-        if (!(xd2 < 1.0))
+        const int k = w - START[i], nz = BX[i][3];
+        const int x = BX[i][0] + k / nz, z = BX[i][2] + k % nz;
+        const double r = R[i];
+        const double dx = __dsub_rn(__dadd_rn((double)x, 0.5), C[i][0]);
+        const double rx = __dsub_rn(__dmul_rn(r, r), __dmul_rn(dx, dx));
+        if (rx <= 0.0)
             continue;
-        const double xy = __dadd_rn(xd2, Q[i][1][iy]);
-        if (!(xy < 1.0))
+        const double dz = __dsub_rn(__dadd_rn((double)z, 0.5), C[i][2]);
+        const double rxz = __dsub_rn(rx, __dmul_rn(dz, dz));
+        if (rxz <= 0.0)
             continue;
-        const int z0 = LO[i][2] - s.z;
-        unsigned bits = 0;
-        for (int iz = 0; iz < NB[i][2]; iz++)
-            if (__dadd_rn(xy, Q[i][2][iz]) < 1.0)
-                bits |= 1u << (z0 + iz);
-        if (bits)
-            atomicOr(&M[(LO[i][0] - s.x + ix) * sy + (LO[i][1] - s.y + iy)], bits);
+        const double dy = __dsqrt_rn(rxz), cy = __dsub_rn(C[i][1], 0.5);
+        const int lo = max(__double2int_rd(__dsub_rn(cy, dy)) + 1, l.z);
+        const int hi = min(__double2int_ru(__dadd_rn(cy, dy)) - 1, l.w);
+        if (lo > hi)
+            continue;
+        const int column = (x - s.x) * sx + (z - s.z);
+        atomicMin(&LOW[column], lo);
+        atomicMax(&HIGH[column], hi);
     }
     __syncthreads();
-    for (int r = t; r < sx * sy; r += blockDim.x)
-        MK[h.z + r] = M[r];
+
+    for (int i = t; i < sx * sx; i += blockDim.x)
+        if (LOW[i] != MS_NONE && (LOW[i] < s.y || HIGH[i] - s.y >= sy))
+            error = 1;
+    for (int r = t; r < sx * sy; r += blockDim.x) {
+        const int x = r / sy, y = s.y + r % sy;
+        unsigned bits = 0;
+        for (int z = 0; z < sx; z++) {
+            const int column = x * sx + z;
+            if (LOW[column] <= y && y <= HIGH[column])
+                bits |= 1u << z;
+        }
+        MK[h.z + r] = bits;
+    }
+    __syncthreads();
     if (t == 0)
         ER[b] = error;
 }

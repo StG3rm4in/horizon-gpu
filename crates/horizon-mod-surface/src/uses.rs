@@ -614,7 +614,6 @@ fn file_facts<'t>(file: &str, text: &'t str) -> Result<FileFacts<'t>, ScanError>
 
 /// Every `use` statement's imports, which tokens lie in one, and whether one holds a
 /// metavariable; a `use` nested deeper than [`MAX_USE_NESTING`] cannot be judged.
-#[allow(clippy::type_complexity)]
 fn use_statements<'t>(file: &str, tokens: &Tokens<'t>) -> Result<UseStatements<'t>, ScanError> {
     let mut in_use = vec![false; tokens.len()];
     let mut imports = Vec::new();
@@ -706,7 +705,6 @@ fn impl_order(syntax: &Syntax<'_>) -> Vec<(usize, Option<usize>)> {
 
 /// What macro bodies write, which the parser leaves as tokens: paths, the structs, enums and
 /// unions they define, and `type` aliases.
-#[allow(clippy::type_complexity)]
 fn macro_bodies<'t>(
     tokens: &Tokens<'t>,
     in_macro: &[bool],
@@ -796,7 +794,6 @@ fn macro_bodies<'t>(
 
 /// Every macro call (its path, or `["$"]` for one named by a metavariable), every attribute's
 /// token range, and every `macro_rules!` name.
-#[allow(clippy::type_complexity)]
 fn calls<'t>(
     tokens: &Tokens<'t>,
     path_starts: &[usize],
@@ -2496,6 +2493,12 @@ pub enum ItemKind {
     Type,
     Variant,
     Field,
+    /// A game function targeted by `[[native.mixin]]` (`game:fn:<path>`).
+    GameFunction,
+    /// A declared game internal (`game:internal:<kind>:<path>`).
+    GameInternal,
+    /// A published game loop slot (`game:loop:<name>`).
+    GameLoop,
 }
 
 impl ItemKind {
@@ -2514,8 +2517,31 @@ impl ItemKind {
             Self::Type => "type",
             Self::Variant => "variant",
             Self::Field => "field",
+            Self::GameFunction => "game function",
+            Self::GameInternal => "game internal",
+            Self::GameLoop => "game loop",
         }
     }
+}
+
+/// The `uses.json` entry id for a mixin target function (`game:fn:<path>`).
+pub fn game_fn_id(path: &str) -> String {
+    format!("game:fn:{path}")
+}
+
+/// The `uses.json` entry id for a declared game internal (`game:internal:<kind>:<path>`).
+pub fn game_internal_id(kind: &str, path: &str) -> String {
+    format!("game:internal:{kind}:{path}")
+}
+
+/// The `uses.json` entry id for a published game loop (`game:loop:<name>`).
+pub fn game_loop_id(name: &str) -> String {
+    format!("game:loop:{name}")
+}
+
+/// Whether `id` is a game-code fingerprint entry (`game:fn:*`, `game:internal:*:*`, `game:loop:*`).
+pub fn is_game_code_id(id: &str) -> bool {
+    id.starts_with("game:")
 }
 
 /// An id's kind and the name a mod writes for it (`hook:player_logged_in` is the hook
@@ -2544,6 +2570,17 @@ pub fn item(id: &str) -> Option<(ItemKind, String)> {
             Some((owner, member)) => (ItemKind::Field, format!("{owner}.{member}")),
             None => (ItemKind::Type, rest.to_owned()),
         },
+        "game" => {
+            if let Some(path) = rest.strip_prefix("fn:") {
+                (ItemKind::GameFunction, path.to_owned())
+            } else if let Some(spec) = rest.strip_prefix("internal:") {
+                let name = spec.split_once(':').map_or(spec, |(_, path)| path);
+                (ItemKind::GameInternal, name.to_owned())
+            } else {
+                let name = rest.strip_prefix("loop:")?;
+                (ItemKind::GameLoop, name.to_owned())
+            }
+        }
         _ => return None,
     })
 }
@@ -2568,6 +2605,16 @@ pub enum Fit {
 /// every type keeps its impls, every struct the mod builds can still be built (and keeps its
 /// field set when built in full), and every named hook version is unchanged.
 pub fn fits<'a>(entries: impl IntoIterator<Item = &'a Entry>, target: &Surface) -> Fit {
+    fits_with_game(entries, target, &BTreeMap::new())
+}
+
+/// Like [`fits`], also checking `game:*` entries (`game:fn:<path>`, `game:internal:<kind>:<path>`,
+/// `game:loop:<name>`) against the target build's `game` fingerprint map.
+pub fn fits_with_game<'a>(
+    entries: impl IntoIterator<Item = &'a Entry>,
+    target: &Surface,
+    game: &BTreeMap<String, String>,
+) -> Fit {
     let hashes: BTreeMap<&str, &str> = target.entries().collect();
     let types: BTreeMap<&str, &Type> = target.types.iter().map(|t| (t.id.as_str(), t)).collect();
     let versions: BTreeMap<&str, u64> = target
@@ -2588,13 +2635,12 @@ pub fn fits<'a>(entries: impl IntoIterator<Item = &'a Entry>, target: &Surface) 
     for m in &target.macros {
         public_paths.insert(&m.id, &m.paths);
     }
-    let entries: Vec<&Entry> = entries.into_iter().collect();
     // What each trait a member is reached from leads to in the target, along references built
     // once: a table's `reached_from` strings are many and its own, the surface's size is not.
     let refs = target.refs(true);
     let mut leads: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut misfits = Vec::new();
-    for entry in &entries {
+    for entry in entries {
         let id = entry.id.as_str();
         let mut misfit = |change| {
             misfits.push(Misfit {
@@ -2602,6 +2648,14 @@ pub fn fits<'a>(entries: impl IntoIterator<Item = &'a Entry>, target: &Surface) 
                 change,
             })
         };
+        if is_game_code_id(id) {
+            match game.get(id) {
+                None => misfit(Change::Removed),
+                Some(hash) if hash != &entry.hash => misfit(Change::Changed),
+                Some(_) => {}
+            }
+            continue;
+        }
         let Some(hash) = hashes.get(id) else {
             misfit(Change::Removed);
             continue;

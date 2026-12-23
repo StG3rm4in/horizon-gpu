@@ -9,7 +9,7 @@
 //! with `ClimateSearch::find_entry_from_first`, which answers what its own search would. Other
 //! callers with an order of their own (the stronghold rings' squares, with their draws) can use
 //! the same two calls. See locate.cu.
-use super::{Context, codegen, context, load_module, priority_stream};
+use super::{Context, Stage, codegen, context, load_module, priority_stream, proved};
 use crate::cuda::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice,
     PushKernelArg,
@@ -122,6 +122,7 @@ impl LocateGpu {
         spaces: &[[i64; 13]],
         links: &[(u32, u32)],
     ) -> Result<Self, String> {
+        proved::admit(Stage::Locate)?;
         let n = links.len();
         if n == 0 || spaces.len() != n {
             return Err("climate tree".into());

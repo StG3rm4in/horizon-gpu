@@ -29,8 +29,9 @@ But for a *plannable* ore:
 Each feature is reseeded by `set_feature_seed`. The draws of an attempt (position, then direction and
 heights of the ends, then `size` × `next_double` for the spheres) then only depend on the world
 through the column lookup (`OCEAN_FLOOR_WG` under the blob), which decides whether the sphere draws
-happen. In vanilla Minecraft 26.3, this covers dirt, gravel, granite, diorite, andesite, tuff,
-coal_upper, iron (×3), copper (×2), redstone (×2), lapis, emerald, gold_extra, infested and clay.
+happen. In vanilla Minecraft 26.4.1, this covers dirt, gravel, granite, diorite, andesite, tuff,
+coal_upper, iron (×3), copper (×2), redstone (×2), lapis, emerald, gold_extra, infested and clay, and
+the ice caves' own ores (`ice_cave_ore_*`), new in 26.4: all have a zero chance.
 Excluded: coal_lower, gold, gold_lower and the diamonds, with a chance strictly between 0 and 1, as
 well as lapis_buried and diamond_buried, at 1.
 
@@ -49,9 +50,11 @@ one wrote.
 2. **GPU** (`ores.cu`, `kore_blobs`, one block of 128 threads per blob):
    - sphere pruning in the CPU's exact order, with the `i2` loop cut into packs of 32 within a warp.
      The first `i2` that removes `i1` stops the loop, since a removed `i1` removes nothing more;
-   - per-axis squares `((v + 0.5) − c) / r` squared, over the bounds `max(floor(c ∓ r), start)`;
-   - for each row (x, y), the mask of the z such that `(xd² + yd²) + zd² < 1`, merged by `atomicOr`
-     in shared memory.
+   - since Minecraft 26.4, the distance of two spheres is the gap of their indices times the length
+     of a segment (`OreAttempt::segment`), and a column (x, z) has one Y interval, from the lowest to
+     the highest cell of any sphere left (`sphere_column_range`, clamped to the level): the kernel
+     joins the intervals by `atomicMin` and `atomicMax` in shared memory;
+   - for each row (x, y), the mask of the z whose column's interval holds y.
 
    Everything is computed in double with the `__d*_rn` intrinsics, without contraction
    (`--fmad=false`). As output, `size_xz × size_y` masks per blob, plus an error flag if a cell falls

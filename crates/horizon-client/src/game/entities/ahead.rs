@@ -16,6 +16,7 @@ use horizon_client::{
     world::World,
 };
 use horizon_core::geometry::{Aabb, Vec3, border::BorderGeometry};
+use horizon_core::position::BlockPos;
 use horizon_world::{block_collision::BlockCollisionRegistry, registry::BlockRegistry};
 
 /// From this many items their moves go to the helper threads.
@@ -27,6 +28,7 @@ pub(in crate::game) struct ItemTables<'a> {
     facts: &'a BlockFacts,
     collision: &'a BlockCollisionRegistry<'a>,
     motion: &'a MotionResources,
+    blocks: &'a horizon_world::movement_properties::BoundMovementProperties,
     registry: &'a BlockRegistry,
     border: &'a BorderGeometry,
     context: &'a horizon_world::native_load_context::LoopContext,
@@ -39,6 +41,7 @@ impl<'w> Game<'w> {
             facts: self.res.facts(),
             collision: self.collision,
             motion: self.res.motion(),
+            blocks: self.world_movement(),
             registry: self.pack.assets.registry,
             border: self.border.geometry(),
             context: &self.loop_context,
@@ -56,8 +59,7 @@ impl ItemTables<'_> {
         entity_boxes: &[Aabb],
         splash: &mut impl FnMut(ItemSplash),
     ) -> (ItemStep, Landed) {
-        let (mut step, splashed) =
-            self.move_before_fall(item, escape_speed, entity_boxes, splash);
+        let (mut step, splashed) = self.move_before_fall(item, escape_speed, entity_boxes, splash);
         let landed = self.check_fall(item, &mut step, splashed);
         (step, landed)
     }
@@ -88,7 +90,7 @@ impl ItemTables<'_> {
             heights,
             entity_boxes,
             Some(self.border),
-            Some(&self.motion.blocks),
+            Some(self.blocks),
             self.context,
         );
         (step, splashed)
@@ -120,17 +122,36 @@ impl ItemTables<'_> {
         no_physics: bool,
         step: ItemStep,
         splash: &mut impl FnMut(ItemSplash),
+        bubble_surfaces: &mut Vec<BlockPos>,
     ) -> bool {
         item.finish_move_block_effects(
             self.world,
             self.facts,
             no_physics,
-            Some(&self.motion.blocks),
+            Some(self.blocks),
             step,
             self.context,
         );
-        item.push_by_bubble_column(self.world, self.registry, self.facts, self.collision);
-        let alive = item.tick_settle(self.world, self.facts, no_physics, step, self.context);
+        // The surface columns this push passes are the ones the item tick
+        // reports after the move, at the same box: handed back instead of
+        // scanning the same blocks again there.
+        item.push_by_bubble_column_over(
+            self.world,
+            self.registry,
+            self.facts,
+            self.collision,
+            |pos| {
+                bubble_surfaces.push(pos);
+            },
+        );
+        let alive = item.tick_settle(
+            self.world,
+            self.facts,
+            no_physics,
+            step,
+            Some(self.blocks),
+            self.context,
+        );
         // ItemEntity.tick refreshes immersion and splashes on water entry.
         let before = item.velocity;
         let (water, _) = item.push_by_fluid(self.world, &self.motion.fluids, self.context);
@@ -148,8 +169,17 @@ pub(super) fn reach(item: &ItemEntity) -> Aabb {
 }
 
 /// An item's move as its turn makes it: without physics (inside a block), alive, discarded, its
-/// splashes, where it landed, and the original displacement of a physics move.
-pub(super) type Moved = (bool, bool, bool, Vec<ItemSplash>, Landed, Option<Vec3>);
+/// splashes, where it landed, the original displacement of a physics move, and the bubble
+/// column surfaces its settle passed.
+pub(super) type Moved = (
+    bool,
+    bool,
+    bool,
+    Vec<ItemSplash>,
+    Landed,
+    Option<Vec3>,
+    Vec<BlockPos>,
+);
 
 /// `Entity.checkFallDamage`'s landing: the fall, the item's position and box, and how many of the
 /// tick's splashes came before it (`Entity.baseTick`'s; the water entry after the move comes
@@ -188,15 +218,13 @@ fn move_alone(
     // A fall ray can populate the shared first-query fluid shape cache. Keep
     // those queries in turn order when enabling work-ahead for loaded mods.
     if keep_fall_rays_at_turn
-        && step
-            .fall_move
-            .is_some_and(|(_, delta, applied)| {
-                applied
-                    && !matches!(
-                        delta.length_squared().partial_cmp(&1.0),
-                        Some(std::cmp::Ordering::Less)
-                    )
-            })
+        && step.fall_move.is_some_and(|(_, delta, applied)| {
+            applied
+                && !matches!(
+                    delta.length_squared().partial_cmp(&1.0),
+                    Some(std::cmp::Ordering::Less)
+                )
+        })
     {
         return None;
     }
@@ -209,9 +237,17 @@ fn move_alone(
             splashes,
             landed,
             step.original_movement(),
+            Vec::new(),
         ));
     }
-    let alive = tables.settle_item(item, no_physics, step, &mut |s| splashes.push(s));
+    let mut bubble_surfaces = Vec::new();
+    let alive = tables.settle_item(
+        item,
+        no_physics,
+        step,
+        &mut |s| splashes.push(s),
+        &mut bubble_surfaces,
+    );
     Some((
         no_physics,
         alive,
@@ -219,6 +255,7 @@ fn move_alone(
         splashes,
         landed,
         step.original_movement(),
+        bubble_surfaces,
     ))
 }
 
@@ -241,7 +278,10 @@ fn ahead() -> bool {
 
 /// Installed callbacks that can run while preparing or consuming item moves.
 fn item_turn_listened() -> bool {
-    use mod_api::{HookId, __private::{has_part_hook, listened}};
+    use mod_api::{
+        __private::{has_part_hook, listened},
+        HookId,
+    };
 
     // At preparation, or at turn boundaries that can expose or change the
     // world while there are still prepared moves waiting to be used.
@@ -310,9 +350,9 @@ impl Moves {
             let (mut found, mut near) = (Vec::new(), Vec::new());
             for &i in part {
                 let mut moved = items[i].clone();
-                let Some(result) =
-                    move_alone(&tables, obstacles, &mut moved, &mut found, &mut near, modded)
-                else {
+                let Some(result) = move_alone(
+                    &tables, obstacles, &mut moved, &mut found, &mut near, modded,
+                ) else {
                     continue;
                 };
                 let started = started(&items[i]);
@@ -393,8 +433,12 @@ mod tests {
         }
     }
 
-    fn with_subscriptions<R>(subscriptions: &'static [Option<HookId>], run: impl FnOnce() -> R) -> R {
-        let entry = mod_api::ModEntry::new("item-turn-probe", Box::new(Subscriptions(subscriptions)));
+    fn with_subscriptions<R>(
+        subscriptions: &'static [Option<HookId>],
+        run: impl FnOnce() -> R,
+    ) -> R {
+        let entry =
+            mod_api::ModEntry::new("item-turn-probe", Box::new(Subscriptions(subscriptions)));
         mod_platform::testing::with_mods(vec![entry].into(), run)
     }
 
@@ -402,7 +446,10 @@ mod tests {
     fn item_turn_gate_uses_installed_subscriptions() {
         let cases: &[(&'static [Option<HookId>], bool)] = &[
             (&[], false),
-            (&[Some(HookId::ServerTick), Some(HookId::EntityJoinLevel)], false),
+            (
+                &[Some(HookId::ServerTick), Some(HookId::EntityJoinLevel)],
+                false,
+            ),
             (&[Some(HookId::EntityMove)], true),
             (&[Some(HookId::FluidFlow)], true),
             (&[Some(HookId::EntityEnteringSection)], true),
@@ -422,7 +469,9 @@ mod tests {
 
     /// One item tick with the moves worked out ahead leaves every item, and the level's random,
     /// as the tick that moves each item at its turn: items escaping a block (their own random),
-    /// floating in water, falling, and merging into a later item before its turn (whose move
+    /// floating in water, ending a move at the top of a bubble column they started above
+    /// (so the surfaces handed back from ahead are that column, not the empty scan at their
+    /// starting box), falling, and merging into a later item before its turn (whose move
     /// is then made at its turn).
     #[test]
     #[ignore = "daily"]
@@ -446,6 +495,7 @@ mod tests {
         let registry = game.pack.assets.registry;
         let stone = registry.default_state("minecraft:stone").unwrap();
         let water = registry.default_state("minecraft:water").unwrap();
+        let bubble = registry.default_state("minecraft:bubble_column").unwrap();
         let mut escaping = Vec::new();
         for x in 0..16 {
             for z in 0..16 {
@@ -465,6 +515,18 @@ mod tests {
                     2 => {
                         let _ = game.spawn_item(stack(1), [fx, 66.0, fz], [0.0; 3], 0);
                         let _ = game.spawn_item(stack(5), [fx, 66.0, fz], [0.0; 3], 0);
+                    }
+                    3 => {
+                        // In air above the surface column at 65, falling into it this
+                        // move; iron, so no neighbouring stone stack merges it away
+                        // before its turn.
+                        game.world.set(x, 65, z, bubble).unwrap();
+                        let _ = game.spawn_item(
+                            ItemStack::new("minecraft:iron_ingot", 1),
+                            [fx, 66.0, fz],
+                            [0.0; 3],
+                            10,
+                        );
                     }
                     _ => {
                         let _ = game.spawn_item(stack(1), [fx, 67.0, fz], [0.1, 0.2, -0.1], 10);

@@ -5,6 +5,7 @@
 use super::mob_group::{Shared, Start, Turns};
 use super::mob_islands::{HostSerial, Islands};
 use super::*;
+use horizon_client::fast_hash::FxHashSet;
 use horizon_core::random::{LegacyRandom, LevelRandom};
 
 /// What the borrowed loop hands back: the level's random and attachments, and a panic for the
@@ -21,25 +22,31 @@ impl Game<'_> {
         &mut self,
         mut state: borrowed_tick::BorrowedMobTick<'a>,
     ) -> std::result::Result<Finished, Box<borrowed_tick::BorrowedMobTick<'a>>> {
-        if !super::mob_islands::may_group() {
+        // A remote client's clocks are its server's: only a server's own level runs in islands.
+        if !super::mob_islands::may_group() || self.remote.is_some() {
             return Err(Box::new(state));
         }
         // As the borrowed loop does before each of its passes.
-        self.leash_boats = self
-            .boats
-            .iter()
-            .map(super::super::boat_leads::boat_state)
-            .collect();
-        let round = state.round;
+        self.leash_boats.clear();
+        self.leash_boats
+            .extend(self.boats.iter().map(super::super::boat_leads::boat_state));
+        self.stand_targets = self.armor_stand_targets();
+        let round = &*state.round;
         let (rows, outcome) = {
             let mut base = self.mob_world_base(&[]);
             base.section_writer = None;
             base.passenger_objects = state.passenger_objects;
+            // The template mobs whose mod ticks them after their turn (`template_tick.rs`).
+            let mut template_ticks = super::template_tick::TemplateTicks::resolve();
             let host = HostSerial {
                 hooks: super::mob_islands::listens_to_mob_turn()
                     || round.sections()
+                    || round.has_each()
                     || mod_api::__private::listened(mod_api::HookId::MobDespawn)
                     || mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
+                    || mod_api::__private::listened(mod_api::HookId::LivingBreathe)
+                    || state.mobs.iter().any(|m| template_ticks.hears(&m.kind))
+                    || base.asks_is_ladder
                     || base.mob_hooks.is_some()
                     || base.goal_host.is_some()
                     || base.asks_animal_tame
@@ -53,6 +60,7 @@ impl Game<'_> {
                     .mobs
                     .iter()
                     .any(|m| horizon_client::mobs::fox::may_reach_meal(m, &base)),
+                cloud_doses: state.doses.between_turns(&state.mobs[..]),
             };
             let islands = Islands {
                 uuid: self
@@ -61,6 +69,7 @@ impl Game<'_> {
                     .then_some(self.level.player_uuid)
                     .flatten(),
                 ticking: &|| Box::new(self.entity_ticking_area()),
+                listed: &|| Box::new(self.entity_tick_list_area()),
                 host,
             };
             if islands.serial_now(&state.mobs[..]) {
@@ -82,20 +91,86 @@ impl Game<'_> {
                 .iter()
                 .filter_map(|(conn, _)| Some((*conn, self.guest_identity(*conn)?)))
                 .collect();
+            // `lastHurtByPlayer` of the mobs, for the players here, when the turns see them all
+            // (`Group::players_here`).
+            let mut players_here: Vec<([i32; 4], u32)> = Vec::new();
+            if let (Some(view), Some((_, entity_id))) = (&base.player, base.player_identity) {
+                players_here.push((view.uuid, entity_id));
+            }
+            for (conn, view) in state.guests.iter() {
+                if let Some((_, (_, entity_id))) = guest_identities.iter().find(|g| g.0 == *conn) {
+                    players_here.push((view.uuid, *entity_id));
+                }
+            }
+            let credits: Vec<(u32, u32)> = if players_here.len() < 2 {
+                Vec::new()
+            } else {
+                state
+                    .player_credit
+                    .iter()
+                    .filter_map(|(&victim, credit)| {
+                        let uuid = horizon_client::lan::playerdata::uuid_ints(credit.0);
+                        players_here
+                            .iter()
+                            .find(|p| p.0 == uuid)
+                            .map(|p| (victim, p.1))
+                    })
+                    .collect()
+            };
+            // The last mob each hurt, when it isn't in the list: no turn changes whether that one
+            // lives, and only the game knows it.
+            let mut hurt_targets: FxHashSet<u32> = state
+                .mobs
+                .iter()
+                .filter_map(|m| m.last_hurt_mob.map(|(id, _)| id))
+                .collect();
+            if !hurt_targets.is_empty() {
+                for m in state.mobs.iter() {
+                    hurt_targets.remove(&m.id);
+                }
+                hurt_targets.retain(|&id| self.hurt_target_alive(id));
+            }
             let shared = Shared {
                 uuid: state.uuid,
                 level_id: state.level_id,
                 path_changes: &path_changes,
                 guest_ids: &state.guest_ids[..],
                 guest_identities: &guest_identities,
+                credits: &credits,
+                hurt_targets: &hurt_targets,
                 items: world_items!(self),
                 registry: self.pack.assets.registry,
                 block_registries: &self.pack.block_registries,
                 damage_hooks: &self.damage_hooks,
             };
             let ticking = self.entity_ticking_area();
+            let listed = self.entity_tick_list_area();
+            let lazy_passengers = state.lazy_passengers;
+            let lazy = |id: u32| lazy_passengers.contains(&id);
+            // `Game::local_difficulty_with_moon` and `Game::moon_brightness_at`, on what they read:
+            // the lanes don't hold the game.
             let world = &self.world;
-            let difficulty = move |at: [f64; 3]| local_difficulty_in(world, at);
+            let dimension = self.dimension_type();
+            let overworld_clock = self.named_clock_time("minecraft:overworld");
+            let difficulty = move |at: [f64; 3], moon: Option<f32>| {
+                local_difficulty_in(world, dimension, at, overworld_clock, moon)
+            };
+            let (environment, _, _) = self.level_environment_in(world, self.dim);
+            let biomes: &horizon_client::biome::Biomes = world_biomes!(self);
+            let weather = self.weather_levels(1.0);
+            let (active_clock, command_clocks) = (self.active_clock(), &self.ui.command_clocks);
+            // As `Game::command_clock_time`.
+            let clock = move |name: &str| -> i64 {
+                if name == active_clock {
+                    world.day_time
+                } else if name == "minecraft:the_end" {
+                    world.end_clock
+                } else {
+                    command_clocks.get(name).map_or(0, |c| c.0)
+                }
+            };
+            let moon =
+                move |at| moon_brightness_in(world, environment, biomes, &clock, weather, at);
             let canceled = |id: u32| round.canceled(id);
             // The level random goes to the groups' lanes and comes back after them; as it was,
             // should a turn panic.
@@ -117,11 +192,15 @@ impl Game<'_> {
             let mut turns = Turns {
                 base: &base,
                 ticking: &ticking,
+                listed: &listed,
+                lazy: &lazy,
                 nearest: &nearest,
                 single_player,
                 canceled: &canceled,
                 difficulty: &difficulty,
+                moon: &moon,
                 cached_difficulty: None,
+                cached_moon: Vec::new(),
             };
             let Some(plan) = islands.plan(&state.mobs[..], &state.snapshot[..], &turns, &start)
             else {

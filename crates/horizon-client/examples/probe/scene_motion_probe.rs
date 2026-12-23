@@ -301,6 +301,8 @@ pub fn main() -> Result<()> {
                 instances.next().expect("unexpected instance allocation")
             }),
         )?;
+        // VanillaSceneMotionOracle gives each actor a stream distinct from the level.
+        player.random.set_seed(!0);
         // The oracle runs block-inside effects only in "snow_tick".
         player.block_effects = false;
         // Entity.portalCooldown and portalProcess, and the entry of the last
@@ -339,6 +341,7 @@ pub fn main() -> Result<()> {
             };
             match op["mode"].as_str().unwrap() {
                 "shift" => world.player.shift_key_down = op["value"].as_bool().unwrap(),
+                "passenger" => world.player.is_passenger = op["value"].as_bool().unwrap(),
                 "pose_tick" => world.update_player_pose()?,
                 "refresh_dimensions" => world.player.refresh_dimensions()?,
                 "refresh_attributes" => world.player.refresh_attributes()?,
@@ -450,7 +453,11 @@ pub fn main() -> Result<()> {
                         amount,
                     )?;
                 }
-                "seed" => world.scene.random.set_seed(op["value"].as_i64().unwrap()),
+                "seed" => {
+                    let seed = op["value"].as_i64().unwrap();
+                    world.scene.random.set_seed(seed);
+                    world.player.random.set_seed(!seed);
+                }
                 "impulse" => world.player.impulse.set_ignore_fall_damage(
                     op["ignore"].as_bool().unwrap(),
                     if op["value"].is_null() {
@@ -496,8 +503,7 @@ pub fn main() -> Result<()> {
                         p[2].as_i64().unwrap() as i32,
                     );
                     let state = world.scene.block(p.x, p.y, p.z);
-                    horizon_world::entity_move::EntityMoveWorld::check_fall_damage(
-                        &mut world,
+                    world.check_fall_damage(
                         number(&op["value"]),
                         op["ground"].as_bool().unwrap(),
                         state,
@@ -512,6 +518,7 @@ pub fn main() -> Result<()> {
                 "air" => world.player.air = op["value"].as_i64().unwrap() as i32,
                 "pitch" => world.player.pitch = single(&op["value"]),
                 "swimming" => world.player.swimming = op["value"].as_bool().unwrap(),
+                "no_gravity" => world.player.no_gravity = op["value"].as_bool().unwrap(),
                 "effect" => {
                     let on = op["value"].as_bool().unwrap();
                     let status = &mut world.player.status;
@@ -521,6 +528,7 @@ pub fn main() -> Result<()> {
                             status.water_breathing = on
                         }
                         "minecraft:breath_of_the_nautilus" => status.breath_of_the_nautilus = on,
+                        "minecraft:freezing" => status.freezing = on,
                         other => return Err(format!("unknown fixture effect {other}").into()),
                     }
                 }

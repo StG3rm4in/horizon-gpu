@@ -1,0 +1,7 @@
+# horizon-gpu's ignored tests that never run in the daily shards, and who runs them (README.md: `manual`).
+# They run a kernel on the card: `cargo test -p horizon-gpu --features cuda on_the_card -- --ignored`.
+horizon-gpu transcript::on_the_card::every_mode_of_an_upscale_hashes_as_in_the_game by-hand manual # needs a CUDA device: the upscaling modes of 26.4's noise volumes, hashed as in the game
+horizon-gpu transcript::on_the_card::the_distance_to_a_climate_is_the_trees by-hand manual # needs a CUDA device: the distance to a climate, as the biome tree computes it
+horizon-gpu transcript::on_the_card::the_nodes_of_26_4_give_the_volumes_of_the_cpu by-hand manual # needs a CUDA device: 26.4's density nodes, volume by volume against the CPU
+horizon-gpu transcript::on_the_card::the_ores_cells_are_the_features by-hand manual # needs a CUDA device: 3,000 ore blobs against the feature's cells
+horizon-gpu transcript::on_the_card::the_sines_of_the_carvers_are_the_games by-hand manual # needs a CUDA device: the carvers' sines against the game's table

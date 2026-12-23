@@ -8,7 +8,7 @@ use horizon_client::{
     containers::{Furnace, FurnaceKind},
     crafting::Recipes,
     furnace::FurnaceCooking,
-    item_data::{canon_stack, parse_stack_with_items},
+    item_data::{canon_stack, parse_stack_in},
     items::Items,
     menu::{Env, Input, Kind, Menu},
 };
@@ -95,10 +95,8 @@ pub fn main() -> horizon_client::Result<()> {
     let input = fs::read_to_string(args.get(2).ok_or("missing INPUT")?)?;
     let defaults = horizon_world::item_defaults::read(root)?;
     let items = Items::catalog(root, &PackOverlay::NONE, &defaults)?;
-    // Stacks as `ItemStack.CODEC` builds them: no value equal to the prototype.
-    // The game's own NBT decode (`item_from_nbt`) has no registry yet, so the
-    // init rows, which print these inputs back, need it here.
-    let parse_stack = |snbt: &str| parse_stack_with_items(snbt, &items);
+    // Stacks decode as the game's world load decodes them: against its item prototypes.
+    let parse_stack = |snbt: &str| parse_stack_in(snbt, &items.component_defaults);
     let recipes = Recipes::load(
         root,
         &items,
@@ -116,7 +114,8 @@ pub fn main() -> horizon_client::Result<()> {
     let enchantments = horizon_client::enchant::Enchantments::load(root, &defaults)?;
     let names = horizon_client::creative::Names::load(
         &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
-    );
+    )
+    .with_item_defaults(defaults.entries(), std::iter::empty());
     let case_maps = CaseMaps::default();
     let env = Env {
         crafting_remainder: None,
@@ -130,6 +129,7 @@ pub fn main() -> horizon_client::Result<()> {
         brewing: &brewing,
         banners: &banners,
         station_recipes: &station_recipes,
+        stonecutting: None,
         enchantments: &enchantments,
         names: &names,
         trade: None,
@@ -138,6 +138,7 @@ pub fn main() -> horizon_client::Result<()> {
         can_equip: None,
         known_recipes: None,
         slot_rules: None,
+        item_names: None,
     };
     // The mob effects' network ids (BeaconMenu.encodeEffect).
     let builtin = horizon_protocol::registry::Builtin::find(root)
@@ -182,6 +183,7 @@ pub fn main() -> horizon_client::Result<()> {
             .collect();
         let mut menu = Menu::new(kind);
         menu.creative = case["creative"].as_bool().unwrap_or(false);
+        menu.throws_left = case["throws_left"].as_u64().map(|n| n as u32);
         menu.levels = case["levels"].as_i64().unwrap_or(0) as i32;
         for (i, slot) in case["slots"].as_array().ok_or("slots")?.iter().enumerate() {
             menu.set_slot(&env, i, parse_stack(slot.as_str().unwrap_or("-"))?);
@@ -253,6 +255,11 @@ pub fn main() -> horizon_client::Result<()> {
                 }
                 _ => {}
             }
+            // `AbstractContainerMenu.clicked` sets the "Container click"
+            // crash details before the click runs; on an error the line
+            // below prints them, as the oracle reads them off the
+            // `ReportedException`.
+            let mut crash_details = None;
             let clicked = if op[2] == "QUICK_MOVE_ALL" {
                 // A Shift double click: lastQuickMoved is the op's fourth field.
                 let moved = parse_stack(op[3].as_str().unwrap_or("-"))?;
@@ -262,6 +269,7 @@ pub fn main() -> horizon_client::Result<()> {
                 }
             } else {
                 let kind = Input::parse(op[2].as_str().unwrap_or_default()).ok_or("input")?;
+                crash_details = Some(menu.crash_details(slot, button, kind));
                 menu.click(&env, slot, button, kind)
             };
             if let Some(f) = furnace.as_mut() {
@@ -270,6 +278,7 @@ pub fn main() -> horizon_client::Result<()> {
                 f.input_clicked(
                     crate::test_resources::server_loop_context(),
                     &recipes,
+                    &items,
                     before,
                 );
                 menu.data[2] = f.cooking_timer;
@@ -277,7 +286,15 @@ pub fn main() -> horizon_client::Result<()> {
             }
             match clicked {
                 Ok(()) => out += &format!("{}\n", state(&menu)),
-                Err(name) => out += &format!("error {name}\n"),
+                Err(name) => {
+                    out += &format!("error {name}");
+                    if let Some(details) = crash_details {
+                        for (key, value) in details {
+                            out += &format!(" | {key}={value}");
+                        }
+                    }
+                    out += "\n";
+                }
             }
         }
         out += "end\n";

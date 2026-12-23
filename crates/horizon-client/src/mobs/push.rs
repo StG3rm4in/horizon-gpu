@@ -1,18 +1,12 @@
 //! The pushes of `LivingEntity.pushEntities`: the stack a mob rides, and the server's cap on how
 //! many mobs one mob pushes per tick (`[entities] max_collisions`, off = vanilla).
-use super::{Mob, MobWorld, Who};
+use super::{Mob, MobWorld, Seen, Who};
 
 /// `Entity.getRootVehicle` of the mob `id` riding `vehicle`: the bottom of
 /// its stack of vehicles (itself when it rides nothing).
 pub(super) fn root_vehicle(w: &MobWorld, id: u32, vehicle: Option<u32>) -> u32 {
-    let (mut root, mut next) = (id, vehicle);
-    // A stack of riders is short; the bound only guards a broken loop.
-    for _ in 0..16 {
-        let Some(v) = next else { break };
-        root = v;
-        next = w.seen(v).and_then(|s| s.vehicle);
-    }
-    root
+    let riders = w.others.len() + w.passenger_objects.len();
+    super::riders::query::root(id, vehicle, riders, |v| w.seen(v).and_then(|s| s.vehicle))
 }
 
 /// `HORIZON_MAX_ENTITY_COLLISIONS` (the server's `[entities] max_collisions`): the most other mobs a
@@ -39,6 +33,30 @@ pub(crate) fn with_cap<T>(cap: u32, f: impl FnOnce() -> T) -> T {
     let out = f();
     TEST_CAP.with(|c| c.set(None));
     out
+}
+
+/// Puts `fresh`, an entry made again from its mob, in the place of `entry`: the collisions counted
+/// so far this tick stay.
+pub fn refresh_seen(entry: &mut Seen, fresh: Seen) {
+    let collisions = std::mem::replace(entry, fresh).collisions;
+    entry.collisions = collisions;
+}
+
+/// Counts the pushes the mob `m` made in its turn (`Cap::record`), once its entry, at `slot`, is
+/// made again: one more for it and for the mob pushed, which the mobs after it see. With the cap
+/// off a turn leaves no push to count.
+pub fn count_collisions(
+    m: &mut Mob,
+    slot: usize,
+    snapshot: &mut [Seen],
+    slot_of: impl Fn(u32) -> Option<usize>,
+) {
+    for id in std::mem::take(&mut m.pushed) {
+        snapshot[slot].collisions += 1;
+        if let Some(other) = slot_of(id) {
+            snapshot[other].collisions += 1;
+        }
+    }
 }
 
 /// What the cap says of the next mob a mob would push.

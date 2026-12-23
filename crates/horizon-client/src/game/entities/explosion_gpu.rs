@@ -277,7 +277,10 @@ impl Game<'_> {
             }
         }
         let mut cursor = self.entity_id_cursor();
-        while let Some((_, handle)) = self.next_entity_id(&mut cursor) {
+        // Out of reach, only a projectile is handed out, and looked at again below.
+        while let Some((_, handle)) =
+            self.next_entity_id(&mut cursor, |p| !reach([p.x, p.y, p.z]))
+        {
             let (feet, b) = with_entity!(self, handle, e => (e.position(), e.explosion_box()));
             if !reach([feet.x, feet.y, feet.z]) {
                 continue;

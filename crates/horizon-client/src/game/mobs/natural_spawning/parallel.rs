@@ -2,7 +2,6 @@
 //! the chunks' spawn attempts, which only read, run in lanes against the caps as the pass found
 //! them, and the server thread then commits what they proposed in the pass's chunk order.
 use super::*;
-use crate::game::creatures::local_difficulty_in;
 use crate::game::creatures::prep;
 use crate::game::structures::structures_reaching_in;
 use horizon_client::mobs::{
@@ -100,7 +99,13 @@ impl FinalizeLevel for LaneFinalize<'_, '_> {
         let Some(b) = self.l.biome(pos[0], pos[1], pos[2]) else {
             return false;
         };
-        self.l.w.data.biome_has(tag, &b.name)
+        // The world's tags with its packs' over the game's own, as the serial
+        // pass reads them; the resource table is the fall-back.
+        self.l
+            .host
+            .registries
+            .biome_has(tag, &b.name)
+            .unwrap_or_else(|| self.l.w.data.biome_has(tag, &b.name))
     }
     fn structures_with_piece_at(&self, pos: [i32; 3]) -> Vec<String> {
         structures_reaching_in(
@@ -115,7 +120,7 @@ impl FinalizeLevel for LaneFinalize<'_, '_> {
         .collect()
     }
     fn moon_phase(&self, _: [i32; 3]) -> usize {
-        (self.l.w.day_time.div_euclid(24000).rem_euclid(8)) as usize
+        self.l.w.dimension_type.moon_phase(self.l.w.day_time)
     }
     fn spawning_monsters(&self) -> bool {
         self.l.host.spawning_monsters
@@ -163,10 +168,10 @@ impl FinalizeLevel for LaneFinalize<'_, '_> {
         finalize::is_halloween()
     }
     fn create(&mut self, kind: &str, _: Reason) -> Option<Mob> {
-        if self.l.w.peaceful() && !finalize::allowed_in_peaceful(kind) {
+        let t = self.l.host.mob_types.get(kind)?.clone();
+        if self.l.w.peaceful() && !t.allowed_in_peaceful() {
             return None;
         }
-        let t = self.l.host.mob_types.get(kind)?.clone();
         Some(Mob::new(self.l.provisional_id(), t, Vec3::ZERO, 0.0))
     }
     fn spawn_data(&self) -> finalize::SpawnData<'_> {
@@ -199,7 +204,13 @@ impl Level<'_, NoGame> {
         } else {
             self.group.borrow().clone()
         };
-        let difficulty = local_difficulty_in(self.w.world, r.position);
+        let difficulty = super::super::creatures::local_difficulty_in(
+            self.w.world,
+            self.w.dimension_type,
+            r.position,
+            self.host.overworld_clock,
+            None,
+        );
         let mut level = LaneFinalize {
             l: self,
             rides: Vec::new(),
@@ -232,7 +243,11 @@ impl Level<'_, NoGame> {
                 school,
                 cluster_size: None,
             },
-            Made { mob, created, rides },
+            Made {
+                mob,
+                created,
+                rides,
+            },
         ))
     }
 }
@@ -263,8 +278,9 @@ pub(super) fn propose(
         (level.nearest.len() > PLAYERS_SCANNED).then(|| PlayerSquares::new(&level.nearest));
     let rebuild = prep::hookless(&level.w);
     let game_time = level.w.game_time;
-    let (host, players, nearest, costed) =
-        (&level.host, &level.players, &level.nearest, &level.costed);
+    // Listed here, once, for every lane (a lazy list is not shared between threads).
+    let (players, nearest): (&Vec<LevelPlayer>, &Vec<[f64; 3]>) = (&level.players, &level.nearest);
+    let (host, costed) = (&level.host, &level.costed);
     let attempts = AtomicU64::new(0);
     let part = |part: &[(i32, i32)], out: &mut Vec<Pack<Made>>| {
         let lane_level = Level {
@@ -274,9 +290,8 @@ pub(super) fn propose(
             shared_squares: squares.as_ref(),
             shared_chickens: Some(&chickens),
             w: rebuild(),
-            last_chunk: Default::default(),
-            players: players.clone(),
-            nearest: nearest.clone(),
+            players: super::ready_list(players.clone()),
+            nearest: super::ready_list(nearest.clone()),
             player_squares: Default::default(),
             pending: Default::default(),
             pending_ids: Default::default(),
@@ -285,12 +300,14 @@ pub(super) fn propose(
             provisional: Default::default(),
             boxes: Default::default(),
             box_queries: Default::default(),
+            last_chunk: Default::default(),
+            last_zoom: Default::default(),
             group: Default::default(),
             costed: costed.clone(),
             structure_starts: Default::default(),
             spawner: None,
+            spawner_active: None,
             checked: Default::default(),
-            spawn_lists: Default::default(),
         };
         let mut lane = Lane::new(state);
         // Whatever an earlier part left on this thread is not this part's.
@@ -436,9 +453,21 @@ mod tests {
         use std::collections::BTreeSet;
 
         let natural = include_str!("../natural_spawning.rs");
-        let worker = between(include_str!("parallel.rs"), "pub(super) struct Made", "fn commit_with_finalizers");
-        let adapter = between(natural, "impl LevelHost for &Game<'_>", "pub(super) struct NoGame");
-        let level = between(natural, "impl<H: LevelHost> SpawnLevel", "impl horizon_client::mobs::spawner::SpawnerLevel");
+        let worker = between(
+            include_str!("parallel.rs"),
+            "pub(super) struct Made",
+            "fn commit_with_finalizers",
+        );
+        let adapter = between(
+            natural,
+            "impl LevelHost for &Game<'_>",
+            "pub(super) struct NoGame",
+        );
+        let level = between(
+            natural,
+            "impl<H: LevelHost> SpawnLevel",
+            "impl horizon_client::mobs::spawner::SpawnerLevel",
+        );
         let finalize = include_str!("../../../mobs/finalize.rs");
         let sources = [
             worker,
@@ -457,9 +486,11 @@ mod tests {
             for line in source.lines() {
                 let line = line.split("//").next().unwrap();
                 for (at, _) in line.match_indices('(') {
-                    let name = line[..at].trim_end().rsplit(|c: char| {
-                        !(c.is_ascii_alphanumeric() || c == '_')
-                    }).next().unwrap();
+                    let name = line[..at]
+                        .trim_end()
+                        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap();
                     if let Some(hook) = name.strip_prefix("native_") {
                         discovered.insert(hook);
                     }
@@ -662,6 +693,186 @@ mod tests {
                 |id| taken.push(id),
             );
             assert_eq!(taken, [1]);
+        });
+    }
+
+    /// A lane finalizes with the world's biome tags over the resource table,
+    /// as the serial pass does: a pack tag the resource files never define
+    /// still holds at the plain.
+    #[test]
+    #[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
+    fn a_lane_reads_the_worlds_biome_tags() {
+        use std::collections::{HashMap, HashSet};
+        with_game(|game| {
+            plain(game);
+            let level = game.natural_level();
+            let biome = level
+                .biome(8, 64, 8)
+                .expect("the plain's biome")
+                .name
+                .clone();
+            let biome_tags = HashMap::from([("mypack:test".to_owned(), HashSet::from([biome]))]);
+            let registries = horizon_client::mobs::finalize::SpawnRegistries::load_with(
+                &std::env::temp_dir().join("horizon-lane-biome-tags-nonexistent"),
+                &horizon_world::loot::PackOverlay::NONE,
+                &HashMap::new(),
+                &biome_tags,
+            );
+            let mut host = level.host.clone();
+            host.registries = &registries;
+            let lane_level = Level {
+                game: NoGame,
+                host,
+                shared_boxes: None,
+                shared_squares: None,
+                shared_chickens: None,
+                w: crate::game::creatures::prep::hookless(&level.w)(),
+                players: super::super::ready_list(Vec::new()),
+                nearest: super::super::ready_list(Vec::new()),
+                player_squares: Default::default(),
+                pending: Default::default(),
+                pending_ids: Default::default(),
+                spawned: Default::default(),
+                rides: Default::default(),
+                provisional: Default::default(),
+                boxes: Default::default(),
+                box_queries: Default::default(),
+                last_chunk: Default::default(),
+                last_zoom: Default::default(),
+                group: Default::default(),
+                costed: Vec::new(),
+                structure_starts: Default::default(),
+                spawner: None,
+                spawner_active: None,
+                checked: Default::default(),
+            };
+            let lane = LaneFinalize {
+                l: &lane_level,
+                rides: Vec::new(),
+            };
+            assert!(lane.biome_tag("mypack:test", [8, 64, 8]));
+            assert!(!lane.biome_tag("mypack:absent", [8, 64, 8]));
+        });
+    }
+
+    /// Parallel natural spawning stays enabled when loaded mods only listen to unrelated hooks
+    /// (such as post-commit `entity_join_level`) or to `finalize_spawn` (the commit replays the chunk
+    /// on the server thread for it), and falls back to serial when any mod listens to one of the
+    /// three hooks a proposal asks or attaches an `EntityPart`.
+    #[test]
+    fn lanes_for_stays_parallel_until_a_spawn_hook_or_entity_part_is_loaded() {
+        struct UnrelatedMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for UnrelatedMod {
+            fn entity_join_level(
+                &self,
+                _: &mut dyn mod_api::ServerHost,
+                _: &mut mod_api::EntityJoinLevelEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Continue
+            }
+        }
+        struct PotentialSpawnsMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PotentialSpawnsMod {
+            fn potential_spawns(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::PotentialSpawnsEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Continue
+            }
+        }
+        struct PlacementCheckMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PlacementCheckMod {
+            fn mob_spawn_placement_check(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::MobSpawnPlacementCheckEvent<'_>,
+            ) {
+            }
+        }
+        struct PositionCheckMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for PositionCheckMod {
+            fn mob_spawn_position_check(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::MobSpawnPositionCheckEvent<'_>,
+            ) {
+            }
+        }
+        struct FinalizeSpawnMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for FinalizeSpawnMod {
+            fn finalize_spawn(
+                &self,
+                _: &dyn mod_api::Host,
+                _: &mut mod_api::FinalizeSpawnEvent<'_>,
+            ) -> mod_api::Flow {
+                mod_api::Flow::Continue
+            }
+        }
+        struct SilentPart;
+        #[mod_api::horizon_part]
+        impl mod_api::EntityPart for SilentPart {}
+        struct EntityPartMod;
+        #[mod_api::__subscriptions]
+        impl mod_api::Hooks for EntityPartMod {
+            fn register(&self, r: &mut dyn mod_api::Registrar, _: &mod_api::RegistrationContext) {
+                r.entity_part("minecraft:zombie", SilentPart);
+            }
+        }
+
+        let _reset = Reset;
+        LANES.with(|l| l.set(Some(4)));
+        assert_eq!(lanes_for(MIN_CHUNKS, &[Category::Creature]), Some(4));
+
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new("unrelated", Box::new(UnrelatedMod))].into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, &[Category::Creature]), Some(4)),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "potential",
+                Box::new(PotentialSpawnsMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, &[Category::Creature]), None),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "placement",
+                Box::new(PlacementCheckMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, &[Category::Creature]), None),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "position",
+                Box::new(PositionCheckMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, &[Category::Creature]), None),
+        );
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "finalize",
+                Box::new(FinalizeSpawnMod),
+            )]
+            .into(),
+            || assert_eq!(lanes_for(MIN_CHUNKS, &[Category::Creature]), Some(4)),
+        );
+        let part_mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+            "entity-part",
+            Box::new(EntityPartMod),
+        )]
+        .into();
+        mod_platform::testing::with_mods(part_mods.clone(), || {
+            crate::game::api_values::install_parts(&part_mods).unwrap();
+            assert_eq!(lanes_for(MIN_CHUNKS, &[Category::Creature]), None);
         });
     }
 }

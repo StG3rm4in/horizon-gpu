@@ -681,6 +681,13 @@ impl Game<'_> {
             && *ON.get_or_init(|| std::env::var_os("HORIZON_TICK_DIGEST").is_some())
     }
 
+    /// Whether this is a fixture run (`HORIZON_TICK_FIXTURE_TICKS`, read once).
+    pub(in crate::game) fn tick_fixture_runs(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        self.options.dedicated.is_some()
+            && *ON.get_or_init(|| std::env::var_os("HORIZON_TICK_FIXTURE_TICKS").is_some())
+    }
+
     /// The end of the tick of a level the server tick puts back out of place before its line is
     /// written (every level but the first, `levels.rs`): its parts under its name
     /// (`the_nether.writes=…`) and its rows (`w@the_nether …`), for that line.
