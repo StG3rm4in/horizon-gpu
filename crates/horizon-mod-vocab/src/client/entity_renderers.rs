@@ -285,6 +285,8 @@ pub struct ItemRenderState {
 
 /// The physical arm holding an item, independent of the entity's main hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// exhaustive: a body has two arms
+// no wire: `LivingEntityDrawContext` is native only.
 pub enum EquipmentArm {
     /// The entity's right arm.
     Right,

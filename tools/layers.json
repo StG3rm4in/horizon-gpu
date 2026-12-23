@@ -113,6 +113,7 @@
     "horizon-mod-host": "platform",
     "horizon-telemetry": "horizon",
     "horizon-telemetry-server": "horizon",
+    "horizon-mod-commands": "engine",
     "horizon-mod-vocab": "engine",
     "horizon-engine-slots": "engine"
   },
