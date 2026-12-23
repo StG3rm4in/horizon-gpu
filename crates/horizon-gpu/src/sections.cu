@@ -1,9 +1,6 @@
-// Compact sections of the fill on the GPU: what Horizon's fill_noise_states (terrain.rs) leaves in
-// a fresh TerrainChunk, from the GPU's final states (END: state on 30 bits, bits 30 and 31 the
-// post-processing marks; (z + x * 16) * h + y).
-//
-// Minecraft 26.3's: 26.4 fills, dresses and carves a column in one walk, `proved.rs` keeps this off
-// until a kernel makes that walk. The cells and the order of the columns (x, then z) are 26.4's.
+// Compact sections of a chunk's terrain on the GPU: what Horizon's fill_noise_states (terrain.rs)
+// leaves in a fresh TerrainChunk, from the final states of the surface's walk (END: state on 30 bits,
+// bits 30 and 31 the post-processing marks; (z + x * 16) * h + y).
 //
 // fill_noise_states writes each non-air cell once, over air, column after column (x then z), from
 // top to bottom; BlockSection::set (and fill_run, its equivalent) then evolves the palette this
@@ -17,7 +14,6 @@
 #define SC_EMPTY 0xFFFFFFFFu
 #define SC_F_AIR 1
 #define SC_F_FLUID 2
-#define SC_F_MOTION 4
 // u32 output words per section: [0] kind | bits << 8 | npal << 16, [1] non_air, [2] uniform state,
 // [3] u64 data words, [4] 1 if entry 0 is free; then SC_K states, SC_K counters, 1024 u32 data
 // words (at most 512 u64 words: 129 entries, 8 bits).
@@ -175,85 +171,53 @@ extern "C" __global__ void ksec_sections(const unsigned *END, const unsigned cha
   }
 }
 
-// Heightmaps of the fill (OCEAN_FLOOR_WG, WORLD_SURFACE_WG: 1 + the highest opaque cell, 0
-// otherwise, from the bottom of the chunk) and number of marks of each column. One block of 128
-// threads per column (x * 16 + z), which read the column at once. HM: 512 integers (ocean,
-// surface), by z * 16 + x as a heightmap; NM: 512 counters by column (bit 31 of the written cells,
-// bit 30 of all of them).
-extern "C" __global__ void ksec_heights(const unsigned *END, const unsigned char *FLAGS, unsigned nflags,
-                                         unsigned air, int h, int *HM, unsigned *NM) {
-  __shared__ int OC, SU;
-  __shared__ unsigned NA, NB;
+// Number of marks of each column (x * 16 + z): its cells with bit 30 or 31 and a block. One block of
+// 128 threads per column, which read it at once. NM: 256 counters.
+extern "C" __global__ void ksec_counts(const unsigned *END, unsigned air, int h, unsigned *NM) {
+  __shared__ unsigned N;
   int c = blockIdx.x, t = threadIdx.x;
-  if (t == 0) {
-    OC = 0;
-    SU = 0;
-    NA = 0;
-    NB = 0;
-  }
+  if (t == 0) N = 0;
   __syncthreads();
   const unsigned *col = END + c * h;
-  int oc = 0, su = 0;
-  unsigned na = 0, nb = 0;
+  unsigned n = 0;
   for (int y = t; y < h; y += blockDim.x) {
     unsigned v = col[y];
-    unsigned st = v & 0x3fffffffu;
-    if (v & 0x40000000u) ++nb;
-    if (st == air) continue;
-    if (v & 0x80000000u) ++na;
-    unsigned f = st < nflags ? FLAGS[st] : 0;
-    if (!(f & SC_F_AIR)) su = y + 1;
-    if (f & SC_F_MOTION) oc = y + 1;
+    if ((v & 0xC0000000u) != 0 && (v & 0x3fffffffu) != air) ++n;
   }
-  if (oc) atomicMax(&OC, oc);
-  if (su) atomicMax(&SU, su);
-  if (na) atomicAdd(&NA, na);
-  if (nb) atomicAdd(&NB, nb);
+  if (n) atomicAdd(&N, n);
   __syncthreads();
-  if (t == 0) {
-    int hc = (c & 15) * 16 + (c >> 4);
-    HM[hc] = OC;
-    HM[256 + hc] = SU;
-    NM[c] = NA;
-    NM[256 + c] = NB;
-  }
+  if (t == 0) NM[c] = N;
 }
 
-// Post-processing marks in fill_noise_states order: first bit 31 of the written cells, then bit 30
-// of all the cells, both by columns x then z, y going down. A mark:
-// section << 16 | x | y << 4 | z << 8. One block of 256 threads, one per column; only the columns
-// that have marks reread them. MQ: [na, nb, marks a, marks b], cap each.
+// Post-processing marks in fill_noise_states' order, the walk's: by columns x then z, y going down. A
+// mark: section << 16 | x | y << 4 | z << 8. One block of 256 threads, one per column; only the
+// columns that have marks reread them. MQ: their number, then cap marks.
 extern "C" __global__ void ksec_marks(const unsigned *END, unsigned air, int h, const unsigned *NM, unsigned *MQ,
                                         int cap, int *ERR) {
-  __shared__ int CA[256], CB[256];
+  __shared__ int START[256];
   int t = threadIdx.x;
   int x = t >> 4, z = t & 15;
-  int na = (int)NM[t], nb = (int)NM[256 + t];
-  CA[t] = na;
-  CB[t] = nb;
+  int n = (int)NM[t];
+  START[t] = n;
   __syncthreads();
   if (t == 0) {
-    int sa = 0, sb = 0;
+    int sum = 0;
     for (int k = 0; k < 256; ++k) {
-      int a = CA[k], b = CB[k];
-      CA[k] = sa;
-      CB[k] = sb;
-      sa += a;
-      sb += b;
+      int c = START[k];
+      START[k] = sum;
+      sum += c;
     }
-    MQ[0] = (unsigned)sa;
-    MQ[1] = (unsigned)sb;
-    if (sa > cap || sb > cap) atomicOr(ERR, SC_E_MARKS);
+    MQ[0] = (unsigned)sum;
+    if (sum > cap) atomicOr(ERR, SC_E_MARKS);
   }
   __syncthreads();
-  if (na == 0 && nb == 0) return;
-  int oa = CA[t], ob = CB[t];
-  unsigned *A = MQ + 2, *B = MQ + 2 + cap;
+  if (n == 0) return;
+  int o = START[t];
   const unsigned *col = END + t * h;
   for (int y = h - 1; y >= 0; --y) {
     unsigned v = col[y];
-    unsigned m = (unsigned)(y >> 4) << 16 | (unsigned)(x | (y & 15) << 4 | z << 8);
-    if ((v & 0x3fffffffu) != air && (v & 0x80000000u) && oa < cap) A[oa++] = m;
-    if ((v & 0x40000000u) && ob < cap) B[ob++] = m;
+    if ((v & 0xC0000000u) == 0 || (v & 0x3fffffffu) == air) continue;
+    if (o < cap) MQ[1 + o] = (unsigned)(y >> 4) << 16 | (unsigned)(x | (y & 15) << 4 | z << 8);
+    ++o;
   }
 }

@@ -63,15 +63,15 @@ __device__ float sf_freeze(double x, double z) {
   v = __fadd_rn(v, __fmul_rn(T_FREEZE_AMP_2, sf_simplex2(PERM[T_FREEZE2], OFF[T_FREEZE2], x * T_FREEZE_FREQ_2, z * T_FREEZE_FREQ_2)));
   return v;
 }
-// base: base temperature of the biome; frozen: Frozen modifier
-__device__ float sf_temperature(float base, int frozen, int x, int y, int z, int sea) {
+// base: base temperature of the biome; frozen: Frozen modifier; start: the highest y at which the
+// biome keeps it (snow_line.rs, which a mod may replace)
+__device__ float sf_temperature(float base, int frozen, int x, int y, int z, int start) {
   if (frozen) {
     double fx = (double)x, fz = (double)z;
     double freeze = (double)__fmul_rn(sf_freeze(fx * 0.05, fz * 0.05), 7.0f);
     double info = (double)sf_simplex2(PERM[T_INFO], OFF[T_INFO], fx * 0.2, fz * 0.2);
     if (freeze + info < 0.3 && (double)sf_simplex2(PERM[T_INFO], OFF[T_INFO], fx * 0.09, fz * 0.09) < 0.8) base = 0.2f;
   }
-  int start = sea + 17;
   if (y > start) {
     float variation = __fmul_rn(sf_simplex2(PERM[T_HEIGHT], OFF[T_HEIGHT], (double)__fdiv_rn((float)x, 8.0f), (double)__fdiv_rn((float)z, 8.0f)), 8.0f);
     return __fsub_rn(base, __fdiv_rn(__fmul_rn(__fsub_rn(__fadd_rn(variation, (float)y), (float)start), 0.05f), 40.0f));
@@ -85,19 +85,29 @@ extern "C" __global__ void ksf_quarters(const int *P, int *Q, int n, long long s
   if (i >= n) return;
   sf_quarter(seed, P[3 * i], P[3 * i + 1], P[3 * i + 2], Q + 3 * i);
 }
-extern "C" __global__ void ksf_temperatures(const int *P, const float *BASES, const int *FROZEN, int nb, float *T, int n, int sea) {
+extern "C" __global__ void ksf_temperatures(const int *P, const float *BASES, const int *FROZEN, int nb, float *T, int n, int start) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n * nb) return;
   int k = i / n, p = i % n;
-  T[i] = sf_temperature(BASES[k], FROZEN[k], P[3 * p], P[3 * p + 1], P[3 * p + 2], sea);
+  T[i] = sf_temperature(BASES[k], FROZEN[k], P[3 * p], P[3 * p + 1], P[3 * p + 2], start);
 }
 
 #ifdef SF_MINY
-// ---------- Column descent (material_stage::build_columns, S3 milestone) ----------
+// ---------- The walk of a column (material_stage::build_terrain_fused) ----------
 // Fill codes: & 3 = 0 solid (and 8), 1 air, 2 or 3 fluid.
 #define SF_SOLID 0
 #define SF_AIR 1
 #define SF_FLUID 2
+#define SF_NONE (-2147483647 - 1)
+// CARVE, one byte per block: the aquifer's code of a cell of the carving mask at density 0 (1 air, 2
+// default fluid, 3 lava, 8 kept, + 4 for a scheduled update) with SF_CARVED (kcv_cells), then what
+// ksf_blocks found there: a solid cell the carvers removed, a dirt cell that ksf_restore must look at.
+#define SF_CARVED 16
+#define SF_REMOVED 32
+#define SF_DIRT 64
+// Errors: a condition that cannot be evaluated, a code of the fill or of the mask that is no code
+#define SF_E_CONDITION 1
+#define SF_E_CODE 2
 struct Ctx {
   int x, y, z, depth, gx, gz, above, below, water, minimum, biome, block, error;
   double secondary;
@@ -122,83 +132,75 @@ __device__ int sf_biome(Ctx &c) {
 }
 
 #ifdef SF_EXT
-// ---------- Extensions (material_extensions.rs, S4 milestone) ----------
-#define SF_NOTHING (-2147483647 - 1)
+// ---------- Extensions (material_extensions.rs) ----------
 __device__ __forceinline__ double sf_jmin_d(double a, double b) {
   if (isnan(a)) return a;
   if (isnan(b)) return b;
   if (a == 0.0 && b == 0.0) return __longlong_as_double(__double_as_longlong(a) | __double_as_longlong(b));
   return a <= b ? a : b;
 }
-// Fill code at y (& 3: 0 default block, 1 air, 2 water, 3 lava); air outside the world.
-__device__ __forceinline__ int sf_code(const signed char *col, int y) {
-  if (y < SF_MINY || y > SF_MINY + SF_H - 1) return 1;
-  return col[y - SF_MINY] & 3;
-}
-// MaterialExtensions::eroded_badlands: the top of the pillar (filled from otop up to this top), or
-// SF_NOTHING.
+// MaterialExtensions::eroded_badlands_column, before the walk: the top of the pillar, which fills the
+// air from the column's first free y (otop) up to it, or SF_NONE.
 __device__ int sf_pillar(const signed char *col, int x, int z, int otop) {
   double dx = (double)x, dz = (double)z;
   double amp = sf_jmin_d(fabs((double)BD_S(dx, 0.0, dz) * 8.25), (double)__fmul_rn(BD_P(dx * 0.2, 0.0, dz * 0.2), 15.0f));
-  if (amp <= 0.0) return SF_NOTHING;
+  if (amp <= 0.0) return SF_NONE;
   double roof = fabs((double)BD_R(dx * 0.75, 0.0, dz * 0.75) * 1.5);
   int high = floor_sat(64.0 + sf_jmin_d(amp * amp * 2.5, ceil(roof * 50.0) + 24.0));
-  if (otop > high) return SF_NOTHING;
-  // The first default or water block below the top: water, no pillar
+  if (high > SF_MINY + SF_H - 1) high = SF_MINY + SF_H - 1;
+  if (otop > high) return SF_NONE;
+  // The first solid or water cell below the top: water, no pillar
   for (int y = high; y >= SF_MINY; --y) {
-    int k = sf_code(col, y);
+    int k = col[y - SF_MINY] & 3;
     if (k == 0) break;
-    if (k == 2) return SF_NOTHING;
+    if (k == 2) return SF_NONE;
   }
   return high;
 }
-// MaterialExtensions::frozen_ocean_with_melt, after the descent: writes packed ice and snow into
-// `output` (state + 1), returns the highest y written (SF_NOTHING if none). b: biome of the column
-// (at its first free y). `top`: the first y of its descent (down to `minimum`) when it has one, for the
-// check of the rule's results (ksf_blocks).
-__device__ int sf_iceberg(const signed char *col, unsigned *output, int x, int z, int otop, int minimum, int b,
-                          unsigned long long RLO, unsigned long long RHI, int *error, int *top) {
+// MaterialExtensions::frozen_ocean_with_melt, after the walk of its column, whose final states it reads
+// (E) and replaces: packed ice and snow over the air and the water that are left, never in a cell of the
+// carving mask (CARVE), whose draws are taken all the same. The marks (bits 30 and 31) stay. b: the
+// biome of the column at its first free y (otop). Returns the number of cells written.
+__device__ int sf_iceberg(unsigned *E, const signed char *CARVE, int x, int z, int otop, int minimum, int b,
+                          unsigned long long RLO, unsigned long long RHI, int *error) {
   double dx = (double)x, dz = (double)z;
   double amp = sf_jmin_d(fabs((double)IC_S(dx, 0.0, dz) * 8.25), (double)__fmul_rn(IC_P(dx * 1.28, 0.0, dz * 1.28), 15.0f));
-  if (amp <= 1.8) return SF_NOTHING;
+  if (amp <= 1.8) return 0;
   double roof = fabs((double)IC_R(dx * 1.17, 0.0, dz * 1.17) * 1.5);
   double h = sf_jmin_d(amp * amp * 1.2, ceil(roof * 40.0) + 14.0);
   if (b >= NTB) {
-    *error = 1;
-    return SF_NOTHING;
+    *error = SF_E_CONDITION;
+    return 0;
   }
   // should_melt_frozen_ocean_iceberg_slightly: temperature at sea level > 0.1
-  if (sf_temperature(__int_as_float((int)TB[b]), TG[b], x, SF_SEA, z, SF_SEA) > 0.1f) h -= 2.0;
-  if (h <= 2.0) return SF_NOTHING;
+  if (sf_temperature(__int_as_float((int)TB[b]), TG[b], x, SF_SEA, z, SF_COOL) > 0.1f) h -= 2.0;
+  if (h <= 2.0) return 0;
   int ilow = (int)((double)SF_SEA - h - 7.0), ihigh = (int)(h + (double)SF_SEA);
   unsigned long long lo, hi;
   aq_at(RLO, RHI, x, 0, z, lo, hi);
   int limit = 2 + aq_next_int_bound(lo, hi, 4);
   int snow_h = (int)((unsigned)SF_SEA + 18u + (unsigned)aq_next_int_bound(lo, hi, 10));
-  int n = 0, plus = SF_NOTHING;
-  int start_y = (int)((unsigned)ihigh + 1u);
-  if (otop > start_y) start_y = otop;
-  *top = start_y;
-  for (int y = start_y; y >= minimum; --y) {
-    int k = sf_code(col, y);
+  int n = 0, written = 0;
+  int y = (int)((unsigned)ihigh + 1u);
+  if (otop > y) y = otop;
+  for (; y >= minimum; --y) {
+    bool inside = y >= SF_MINY && y <= SF_MINY + SF_H - 1;
+    int e = inside ? (int)(E[y - SF_MINY] & 0x3fffffffu) : SF_E_AIR;
     // The draws follow Horizon's short circuits
-    bool fill = k == 1 && y < ihigh && aq_next_double(lo, hi) > 0.01;
-    if (!fill) fill = k == 2 && y > ilow && y < SF_SEA && aq_next_double(lo, hi) > 0.15;
-    if (fill) {
-      int s;
-      if (n <= limit && y > snow_h) {
-        n += 1;
-        s = SF_SNOW;
-      } else {
-        s = SF_ICE;
-      }
-      if (y >= SF_MINY && y <= SF_MINY + SF_H - 1) {
-        output[y - SF_MINY] = (unsigned)s + 1u;
-        if (y > plus) plus = y;
-      }
+    bool fill = sf_is_air(e) && y < ihigh && aq_next_double(lo, hi) > 0.01;
+    if (!fill) fill = sf_is_water(e) && y > ilow && y < SF_SEA && aq_next_double(lo, hi) > 0.15;
+    if (!fill) continue;
+    int s = SF_ICE;
+    if (n <= limit && y > snow_h) {
+      n += 1;
+      s = SF_SNOW;
+    }
+    if (inside && (CARVE[y - SF_MINY] & SF_CARVED) == 0) {
+      E[y - SF_MINY] = (E[y - SF_MINY] & 0xC0000000u) | (unsigned)s;
+      written += 1;
     }
   }
-  return plus;
+  return written;
 }
 #endif
 #endif

@@ -21,7 +21,7 @@ pub enum Stage {
     Density,
     /// The aquifers' substances, with the density (`HORIZON_GPU_AQUIFERS=0` leaves them out)
     Aquifer,
-    /// The surface rules, veins included (`HORIZON_GPU_SURFACE`)
+    /// The walk of the columns: surface rules, veins, carved cells (`HORIZON_GPU_SURFACE`)
     Surface,
     /// Compact sections, built from the surface's states (`HORIZON_GPU_SECTIONS`)
     Sections,
@@ -63,6 +63,10 @@ enum Proof {
     Ported(&'static str),
     /// Written for this version, whose stage no longer exists as such: not even a comparison makes
     /// sense, `test` is refused too.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "every stage exists in this version")
+    )]
     Gone(&'static str),
 }
 
@@ -84,18 +88,18 @@ static KERNELS: [Kernels; 11] = [
         Proof::For("26.4.1"),
     ),
     // 26.4 fuses the fill, the surface rules and the carvers into one walk per column
-    // (`ChunkTerrainBuilder.fillChunk`): surface.cu and sections.cu still follow 26.3.
+    // (`ChunkTerrainBuilder.fillChunk`): the surface's kernels do that whole walk.
     (
         Stage::Surface,
         "surface",
         "HORIZON_GPU_SURFACE",
-        Proof::Gone("26.3"),
+        Proof::For("26.4.1"),
     ),
     (
         Stage::Sections,
         "sections",
         "HORIZON_GPU_SECTIONS",
-        Proof::Gone("26.3"),
+        Proof::For("26.4.1"),
     ),
     (
         Stage::Ores,
@@ -256,14 +260,14 @@ mod tests {
         assert_eq!(wanted(Some("test")), StageMode::Test);
     }
 
-    /// The stages whose kernels are not proved for 26.4.1. The commit that proves a stage takes it
-    /// out of this list.
+    /// Every stage is proved for 26.4.1. A port to another version says here which are not yet.
     #[test]
-    fn the_stages_not_proved_yet_stay_off() {
-        for stage in [Stage::Surface, Stage::Sections] {
-            assert!(
-                decide("26.4.1", line(stage).3, StageMode::On).is_err(),
-                "{stage:?}"
+    fn the_stages_proved_for_this_version_run() {
+        for (_, name, _, proof) in &KERNELS {
+            assert_eq!(
+                decide("26.4.1", *proof, StageMode::On),
+                Ok(StageMode::On),
+                "{name}"
             );
         }
     }

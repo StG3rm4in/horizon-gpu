@@ -6,12 +6,12 @@ World generation on the GPU and a faster server tick, for Horizon.
 
 This is a fork of [Horizon](https://github.com/horizon-rust/horizon), a Rust reimplementation of Minecraft: Java Edition 26.4.1 with a client, server and launcher. The fork aims to preserve vanilla world generation and the serial tick's behavior in `exact` mode.
 
-1. **World generation on the GPU.** The Overworld can use NVIDIA CUDA for final density, aquifers, the beardifier, ore work, amethyst geode cells, carving, lighting for generated chunks and multi-noise biomes. The Nether also supports GPU density, carving and biomes. The End supports GPU density; its biomes stay on the CPU. Both dimensions use the global fluid picker in place of enabled aquifers. **Surface rules and compact sections stay on the CPU for now, in every dimension**: Minecraft 26.4 fills, dresses and carves each column in one walk, and the fork's kernels for them still follow the separate surface stage of 26.3. See the [Nether and End notes](../crates/horizon-gpu/NETHER_END.md).
+1. **World generation on the GPU.** The Overworld can use NVIDIA CUDA for final density, aquifers, the beardifier, surface rules, ore work, amethyst geode cells, carving, compact section construction, lighting for generated chunks and multi-noise biomes. The Nether also supports GPU density, surface rules, carving and biomes. The End supports GPU density; its biomes and its surface, plain end stone, stay on the CPU. Both dimensions use the global fluid picker in place of enabled aquifers. Minecraft 26.4 fills, dresses and carves each column in one walk, and the surface stage does that whole walk. See the [surface notes](../crates/horizon-gpu/SURFACE.md) and the [Nether and End notes](../crates/horizon-gpu/NETHER_END.md).
 2. **A faster dedicated server tick.** The fork measures performance with 100 load-test bots and compares Horizon builds tick by tick in controlled scenes.
 
 ## Results
 
-**Every figure below was measured on Minecraft 26.3.** Nothing has been measured since the move to 26.4.1. The surface rules and the compact sections ran on the GPU then and run on the CPU now, and upstream's CPU generation has changed too, so do not read these figures as the speed of the current build.
+**Every figure below was measured on Minecraft 26.3.** No server figure has been measured since the move to 26.4.1. Upstream's CPU generation has changed since, and so has the surface stage, so do not read these figures as the speed of the current build. The one comparison made on 26.4.1 is the CPU time of a chunk's terrain alone, in the [surface notes](../crates/horizon-gpu/SURFACE.md).
 
 The benchmark server has an Intel i5-10600K (6 cores, 12 threads), 32 GB of dual-channel RAM and an NVIDIA RTX 3080.
 
@@ -66,7 +66,8 @@ Follow the [upstream README](../README.md) for setup. The game build enables `cu
 | Variable | Values | Requires / Precedence | Effect |
 |---|---|---|---|
 | `HORIZON_GPU_DENSITY` | `1`, `wait`, `test` | CUDA runtime | Enables supported GPU final density (with aquifers and beardifier); `1` compiles in the background with CPU fallback meanwhile, `wait` blocks for initialization; `test` compares the densities and the aquifers with the CPU, which builds the chunks |
-| `HORIZON_GPU_SURFACE`, `HORIZON_GPU_SECTIONS` | — | — | No effect on Minecraft 26.4.1: the surface rules and the compact sections stay on the CPU, and the log says so |
+| `HORIZON_GPU_SURFACE` | `1`, `test` | `HORIZON_GPU_DENSITY` with its aquifers | Runs the walk of each column on the GPU: surface rules, carved cells, icebergs |
+| `HORIZON_GPU_SECTIONS` | `1`, `test` | `HORIZON_GPU_SURFACE` | Builds the Overworld's compact sections on the GPU |
 | `HORIZON_GPU_CAVES` | `1`, `test` | `HORIZON_GPU_DENSITY` for carved-cell substance | Enables supported GPU carving (carving masks can run without GPU density) |
 | `HORIZON_GPU_ORES` | `1`, `test` | CUDA runtime | Enables supported GPU ore-blob and underground ore-vein work |
 | `HORIZON_GPU_GEODES` | `1`, `test` | CUDA runtime | Enables GPU classification of amethyst geode cells (the `minecraft:amethyst_geode` decoration only; other geode features stay on the CPU); `test` compares every cell with the CPU |

@@ -4,8 +4,9 @@ The other notes of this folder give results stage by stage. This one says how to
 them again: the tool, the machine they come from, and what each number means.
 
 **Every speed figure of this folder was measured on Minecraft 26.3**, up to 24 November 2026. None was measured
-on 26.4.1, where the surface rules and the compact sections stay on the CPU and upstream's own CPU generation
-has changed: measure again before drawing anything from them.
+on 26.4.1, whose surface is another walk (SURFACE.md) and where upstream's own CPU generation has changed:
+measure again before drawing anything from them. The one exception is the short comparison of CPU time per
+chunk in SURFACE.md, "CPU time on 26.4.1".
 
 ## What is proved on 26.4.1
 
@@ -23,12 +24,15 @@ the stage stays on the CPU and the log says why. On 26.4.1 (December 2026, drive
 | biome searches | 1,075,200 quarts in 6 worlds | 0 |
 | light | 18,543 chunks, and 780 random columns holding all 37,840 block states | 0 |
 | explosion rays | 34,816 exposures or more | 0 |
-| surface, compact sections | no kernels for this version: on the CPU | |
+| surface (the walk of the columns, carved cells included) | the blocks and marks of 10,585 chunks | 0 |
+| compact sections | 8,633 chunks | 0 |
 
 With every one of the nine stages on the GPU, the dumps of 73 zones (seeds 12345 and −4829301746552810377, the
-amplified and large biomes presets) are identical to those of pure upstream Horizon on the CPU. The comparison
-with the vanilla server's jar (`tools/test_chunk_generation_parity.py`: 785 chunks, 27 biomes, 74 structure sites)
-finds no difference either, on the CPU and with density, aquifers, ores, geodes, carvers and biomes on the GPU.
+amplified and large biomes presets) are identical to those of pure upstream Horizon on the CPU. So are the
+6,257 chunks dumped with the surface and the sections on the GPU too. The comparison with the vanilla server's
+jar (`tools/test_chunk_generation_parity.py`: 785 chunks, 27 biomes, 74 structure sites) finds no difference
+either: on the CPU, with density, aquifers, ores, geodes, carvers and biomes on the GPU, and with the surface
+and the sections added.
 
 ## The tool
 
@@ -40,9 +44,10 @@ finds no difference either, on the CPU and with density, aquifers, ores, geodes,
   alone; `--refs DIR` takes dumps of another build, and `--refs-probe` makes them (for example with a
   probe built from pure upstream). Every dimension runs with everything on the GPU and in the GPU test
   modes, which compare every chunk with the CPU inside the probe; the overworld and the Nether also with the
-  carvers in their test mode beside the density, the only run that compares what fills the carved cells. A GPU
+  carvers, the surface and the sections in their test modes beside the density, the only run that compares
+  these two and what fills the carved cells. A GPU
   run where a stage of its dimension shows no work fails: a stage that fell back to the CPU would compare
-  equal and prove nothing. The surface and the compact sections are not asked for.
+  equal and prove nothing. So does a run where the CPU made the surface of one chunk.
 - `verify` runs rustfmt and clippy `-D warnings` (`--lint`: the upstream CI's two commands, and
   horizon-gpu without CUDA), then `probe`, the vanilla parity of `tools/test_chunk_generation_parity.py`
   with everything on the GPU (785 chunks, 27 biomes, 74 structure sites), and the unit tests given with
@@ -64,7 +69,8 @@ so that they do not take the server's CPU.
 |---|---|
 | `HORIZON_GPU_DENSITY` | final_density and the aquifers (`1`; `wait` compiles before the first chunk; `test`) |
 | `HORIZON_GPU_ORES`, `HORIZON_GPU_CAVES`, `HORIZON_GPU_GEODES`, `HORIZON_GPU_BIOMES` | ores, carvers, amethyst geodes, multi-noise biomes (`1`, or `test`) |
-| `HORIZON_GPU_SURFACE`, `HORIZON_GPU_SECTIONS` | the surface rules and the section palettes: no effect on 26.4.1, both stay on the CPU |
+| `HORIZON_GPU_SURFACE` | the walk of the columns: fill, surface rules, carved cells, icebergs (`1`, or `test`; with `HORIZON_GPU_DENSITY`) |
+| `HORIZON_GPU_SECTIONS` | section palettes and marks (`1`, or `test`; with `HORIZON_GPU_SURFACE`) |
 | `HORIZON_GPU_LIGHT` | the light of generated chunks (`1`, or `test`) |
 | `HORIZON_GPU_DEVICE` | the CUDA device (0) |
 | `HORIZON_GPU_MEMORY_MB` | GPU memory of the region cache (half of the free memory by default) |
@@ -132,12 +138,18 @@ The comparison of CPU and GPU worlds also found the one difference that came fro
 oceans, packed ice against water or air under icebergs (40 blocks in one chunk of zone 2, 20 in two
 chunks of zone 1), the same in every pass. The GPU surface builds the iceberg before the rule of its
 column and vanilla after it; SURFACE.md tells the fix. The probe has a frozen ocean zone since, and its
-test mode checked the surface too while the surface ran on the GPU (26.3).
+test mode checks the surface too.
 
 **What `/pregen` guarantees.** The terrain, the surface, the carvers, the features and the biomes do not
 depend on the run nor on the CPU or GPU path: the same seed gives the same blocks, except for fluid states
 (and once a cave vine's age) at a few chunk borders (3 to 16 chunks out of 40,401 here, at most 0.04 %),
 on the CPU as on the GPU.
+
+**On 26.4.1** (23/12/2026, seed 12345, ticks frozen, eleven stages on the GPU), of 9,801 overworld chunks one
+differs between the CPU and the GPU (a water block against air on a chunk's border; the generator gives that
+chunk identical on both) and one between two CPU runs (the spawner and a cobweb of a mineshaft: a spider
+corridor places its spawner in the first of its chunks to be made, so it can depend on the order too). The
+Nether and the End are the same worlds (3,481 chunks each).
 
 ## What the numbers mean
 

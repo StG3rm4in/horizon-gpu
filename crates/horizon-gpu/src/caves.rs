@@ -8,7 +8,8 @@
 //! worker's critical path; the CPU reads the result when it carves.
 use super::{Context, Stage, context, load_module, proved};
 use crate::cuda::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, LaunchConfig, PinnedHostSlice,
+    PushKernelArg,
 };
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -94,6 +95,8 @@ struct CaveStats {
     ns_send: AtomicU64,
     ns_wait: AtomicU64,
     substances: AtomicU64,
+    /// Batches whose mask only the GPU's surface read
+    surface: AtomicU64,
     fallbacks: AtomicU64,
     errors: AtomicU64,
     mask_mismatches: AtomicU64,
@@ -140,6 +143,9 @@ pub struct CaveJob {
     ok: bool,
     /// The region whose aquifer is read, kept until the end of the batch's stream
     region: Option<Arc<dyn Any + Send + Sync>>,
+    /// The surface's kernels alone read the mask (`GpuFinalDensity::chunk_blocks_surface`): nothing
+    /// of it comes back to the host
+    pub(crate) on_gpu_only: bool,
 }
 impl Drop for CaveJob {
     fn drop(&mut self) {
@@ -161,13 +167,14 @@ impl Drop for CaveGpu {
         let s = &self.stats;
         if let Some(n) = std::num::NonZero::new(s.batches.load(Relaxed)) {
             eprintln!(
-                "GPU caves: {n} batches, {} elements and {} cells carved per batch (max {}), upload {} us, wait {} us per batch; {} with the GPU aquifer; {} chunks fell back to the CPU, {} batches failed; mismatches with the CPU (test mode): {} masks, {} substances",
+                "GPU caves: {n} batches, {} elements and {} cells carved per batch (max {}), upload {} us, wait {} us per batch; {} with the GPU aquifer, {} read by the GPU surface alone; {} chunks fell back to the CPU, {} batches failed; mismatches with the CPU (test mode): {} masks, {} substances",
                 s.elements.load(Relaxed) / n,
                 s.cells.load(Relaxed) / n,
                 s.max_cells.load(Relaxed),
                 s.ns_send.load(Relaxed) / n / 1000,
                 s.ns_wait.load(Relaxed) / n / 1000,
                 s.substances.load(Relaxed),
+                s.surface.load(Relaxed),
                 s.fallbacks.load(Relaxed),
                 s.errors.load(Relaxed),
                 s.mask_mismatches.load(Relaxed),
@@ -320,6 +327,7 @@ impl CaveGpu {
             expected: false,
             ok: true,
             region: None,
+            on_gpu_only: false,
         })
     }
     /// Waits for the batch (once) and copies its mask if not done yet; `false` if the GPU failed.
@@ -400,6 +408,12 @@ impl CaveGpu {
     }
     /// Returns the buffers of a batch, after waiting for it if not done yet.
     pub fn finish(&self, mut job: CaveJob) {
+        if job.on_gpu_only && !job.expected {
+            // The surface's stream, which waited for this one, is done already
+            job.ok = job.res.as_ref().is_some_and(|r| r.st.synchronize().is_ok());
+            job.expected = true;
+            self.stats.surface.fetch_add(1, Relaxed);
+        }
         self.wait(&mut job);
         if job.ok
             && let Some(r) = job.res.take()
@@ -411,14 +425,76 @@ impl CaveGpu {
 
 /// The aquifer of a region, for the substance of the carved cells of one of its chunks.
 pub(crate) struct AquiferRegion<'a> {
+    /// `kcv_substance`
     pub f: &'a CudaFunction,
+    /// `kcv_cells`
+    pub carved: &'a CudaFunction,
     pub p: &'a CudaSlice<i32>,
     pub st: &'a CudaSlice<i32>,
     pub grid: [i32; 6],
     pub skip: i32,
     pub sea: i32,
 }
+impl AquiferRegion<'_> {
+    /// Enqueues on `st` the carved cells of a chunk as the surface reads them (`kcv_cells`), into
+    /// `carve` and the status `err`. `mask`: its words, their number, and the carver calls whose
+    /// counters and flags follow them; `rows`: the lowest y and the height it covers; `chunk`: the
+    /// low corner (x, z) of the chunk, the lowest y and the height of its codes.
+    pub fn launch_carved(
+        &self,
+        st: &Arc<CudaStream>,
+        (mask, nw, nc): (&CudaView<'_, u64>, usize, usize),
+        rows: (i32, i32),
+        (carve, err): (&mut CudaSlice<i8>, &mut CudaSlice<i32>),
+        chunk: (i32, i32, i32, i32),
+    ) -> Result<(), String> {
+        let (nw, nc) = (nw as i32, nc as i32);
+        let g = self.grid;
+        let mut l = st.launch_builder(self.carved);
+        l.arg(mask)
+            .arg(&nw)
+            .arg(&nc)
+            .arg(&rows.0)
+            .arg(&rows.1)
+            .arg(carve)
+            .arg(err)
+            .arg(&chunk.2)
+            .arg(&chunk.3)
+            .arg(&chunk.0)
+            .arg(&chunk.1);
+        l.arg(self.p).arg(self.st).arg(&self.skip);
+        l.arg(&g[0])
+            .arg(&g[1])
+            .arg(&g[2])
+            .arg(&g[3])
+            .arg(&g[4])
+            .arg(&g[5])
+            .arg(&self.sea);
+        unsafe { l.launch(config((256 * chunk.3 as usize).div_ceil(128), 128)) }
+            .ctx("carved cells")?;
+        Ok(())
+    }
+}
 impl CaveJob {
+    /// `AquiferRegion::launch_carved` with the mask of this batch, once its stream has traced it.
+    pub(crate) fn launch_carved(
+        &self,
+        aq: &AquiferRegion<'_>,
+        st: &Arc<CudaStream>,
+        out: (&mut CudaSlice<i8>, &mut CudaSlice<i32>),
+        chunk: (i32, i32, i32, i32),
+    ) -> Result<(), String> {
+        let res = self.res.as_ref().ok_or("batch without buffers")?;
+        st.join(&res.st).ctx("cave stream")?;
+        let head = res.buffer.slice(self.e..self.e + self.nw + self.nc + 1);
+        aq.launch_carved(
+            st,
+            (&head, self.nw, self.nc),
+            (self.target.min_y, self.height),
+            out,
+            chunk,
+        )
+    }
     /// Enqueues on the batch's stream, after its trace, the substance of its carved cells and the
     /// copy of the result. `region` keeps the aquifer's memory alive until the end of the stream.
     pub(crate) fn enqueue_substance(

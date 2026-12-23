@@ -8,8 +8,8 @@ use crate::worldgen::{
     carver::generate_carving_mask_seeded,
     carving::CarvedSubstance,
     terrain::{
-        TerrainError, check_noise_sections, fill_noise_codes, fill_noise_sections,
-        fill_noise_states,
+        TerrainError, check_noise_sections, check_noise_states, fill_noise_codes,
+        fill_noise_sections, fill_noise_states,
     },
 };
 use horizon_core::{carving::CarvingMask, density::Beardifier};
@@ -23,7 +23,7 @@ pub(super) struct GpuFill {
     air_above: Option<i32>,
     /// What codes 1, 2 and 3 write.
     fluids: [BlockStateId; 3],
-    /// HORIZON_GPU_SURFACE=1: the final states of the whole walk (`fill_noise_states`).
+    /// HORIZON_GPU_SURFACE: the final states of the whole walk (`fill_noise_states`).
     states: Option<Vec<u32>>,
     /// HORIZON_GPU_SECTIONS: the same as compact sections (`fill_noise_sections`).
     sections: Option<Vec<u32>>,
@@ -164,10 +164,11 @@ impl<R: RandomSource + 'static> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
-    /// The chunk's codes from the GPU, or `None` when the CPU fills it. With HORIZON_GPU_SURFACE=1
-    /// and `biomes` (a chunk whose surface the walk builds), its final states too. The carvers of
-    /// `caves` go along, for the substances of their cells. `aquifer`: the CPU's, when it is built
-    /// already; it must agree on the chunk's air limit.
+    /// The chunk's codes from the GPU, or `None` when the CPU fills it. With HORIZON_GPU_SURFACE and
+    /// `biomes` (a chunk whose surface the walk builds), its final states too, carved by `mask`, the
+    /// CPU's, or by the mask `caves` traces. The carvers of `caves` go along, for the substances of
+    /// their cells. `aquifer`: the CPU's, when it is built already; it must agree on the chunk's air
+    /// limit.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gpu_fill(
         &self,
@@ -177,6 +178,7 @@ where
         chunk: &TerrainChunk<'_, GenBlockStates>,
         beard: Option<&Beardifier>,
         biomes: Option<&SurfaceBiomeRegion>,
+        mask: Option<&CarvingMask>,
         caves: &mut Option<horizon_gpu::CaveJob>,
         aquifer: Option<&dyn TerrainAquifer>,
     ) -> Option<GpuFill> {
@@ -188,13 +190,14 @@ where
         ];
         let mut codes = vec![0i8; volume.size()];
         let (mut states, mut sections) = (None, None);
-        // HORIZON_GPU_SURFACE=1: the chunk's walk runs on the GPU stream of its codes, which do not
-        // go back to the GPU.
-        let surface = self
-            .surface_gpu
-            .as_ref()
-            .filter(|_| self.surface_inline)
-            .zip(biomes);
+        // HORIZON_GPU_SURFACE: the chunk's walk runs on the GPU stream of its codes, which do not go
+        // back to the GPU.
+        let surface = self.surface_gpu.as_ref().zip(biomes);
+        let mask = mask.map(|mask| horizon_gpu::CpuMask {
+            words: mask.words(),
+            min_y: mask.min_y(),
+            max_y: mask.min_y() + mask.height() - 1,
+        });
         let quarters = surface.and_then(|(sg, biomes)| surface_quarters(sg, pos, biomes));
         let skip = match (surface, &quarters) {
             (Some((sg, _)), Some(quarters)) => {
@@ -208,7 +211,7 @@ where
                     && sg.enable_sections(
                         self.section_flags.get_or_init(|| chunk.section_flags()),
                         chunk.air_state().0,
-                        self.gpu_sections == 2,
+                        self.gpu_sections == 2 || self.surface_test,
                     ))
                 .then(Vec::new);
                 let (skip, issue) = gpu.chunk_blocks_surface(
@@ -219,7 +222,9 @@ where
                     sg,
                     quarters,
                     &mut out,
+                    mask,
                     caves.as_mut(),
+                    self.surface_test,
                     compact.as_mut(),
                 );
                 if beard.is_some() && skip.is_none() {
@@ -329,14 +334,17 @@ where
         gpu.test_codes(pos.x, pos.z, beard, &codes, aquifer.air_above_y());
         Ok(())
     }
-    /// The GPU's final states of the whole walk, written once in its place; false when the chunk has
-    /// none (HORIZON_GPU_SURFACE off, or a condition the GPU cannot evaluate).
+    /// The GPU's final states of the whole walk, written once in its place; false when the CPU walks
+    /// the chunk (HORIZON_GPU_SURFACE off or in test mode, or a condition the GPU cannot evaluate).
     pub(super) fn write_gpu_states(
         &self,
         chunk: &mut TerrainChunk<'_, GenBlockStates>,
         volume: DensityVolume,
         fill: &GpuFill,
     ) -> Result<bool, TerrainError> {
+        if self.surface_test {
+            return Ok(false);
+        }
         if let (Some(data), 1) = (&fill.sections, self.gpu_sections) {
             fill_noise_sections(chunk, volume, data)?;
             return Ok(true);
@@ -345,6 +353,12 @@ where
             return Ok(false);
         };
         fill_noise_states(chunk, volume, states)?;
+        self.test_gpu_sections(chunk, fill);
+        Ok(true)
+    }
+    /// HORIZON_GPU_SECTIONS=test: compares the GPU's sections of a chunk with those its states leave
+    /// in `chunk`.
+    fn test_gpu_sections(&self, chunk: &TerrainChunk<'_, GenBlockStates>, fill: &GpuFill) {
         if let (Some(data), Some(sg)) = (&fill.sections, &self.surface_gpu)
             && let Err(e) = check_noise_sections(chunk, data)
         {
@@ -355,7 +369,41 @@ where
                 eprintln!("GPU sections: chunk {} {}: {e}", pos.x, pos.z);
             }
         }
-        Ok(true)
+    }
+    /// HORIZON_GPU_SURFACE=test: compares the GPU's states of a chunk with what the CPU's walk just
+    /// left in `chunk`, blocks and post-processing marks. The sections the GPU built from those states
+    /// are compared, for HORIZON_GPU_SECTIONS, with a chunk filled from them.
+    pub(super) fn test_gpu_states(
+        &self,
+        chunk: &TerrainChunk<'_, GenBlockStates>,
+        volume: DensityVolume,
+        fill: &GpuFill,
+    ) -> Result<(), TerrainError> {
+        let (Some(sg), Some(states)) = (&self.surface_gpu, &fill.states) else {
+            return Ok(());
+        };
+        let pos = chunk.position();
+        let result = check_noise_states(chunk, volume, states);
+        sg.note_compared(result.is_ok());
+        if let Err(e) = result {
+            // The first chunks that differ, one line each
+            static REPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                eprintln!("GPU surface: chunk {} {}: {e}", pos.x, pos.z);
+            }
+        }
+        if fill.sections.is_some() {
+            let mut filled = TerrainChunk::new(
+                pos,
+                self.settings.level_min_y,
+                self.settings.level_height,
+                self.data.registry,
+                self.data.states.clone(),
+            )?;
+            fill_noise_states(&mut filled, volume, states)?;
+            self.test_gpu_sections(&filled, fill);
+        }
+        Ok(())
     }
     /// `fill_noise` alone from the GPU's codes, for a chunk whose stages run apart (the End's
     /// identity surface).
