@@ -2139,6 +2139,44 @@ fn a_fox_about_to_eat_keeps_the_tick_serial() {
     assert_eq!(groups, groups_for(3));
 }
 
+/// A ravager's roar flings the mobs around it by `4 / d`, and those whose turns come after its own
+/// move by it in the same tick, farther than the reach planned from their velocity: that tick runs
+/// serially, and the one before it in groups.
+#[test]
+#[ignore = "needs the upstream-parallel-mobs feature and prepared resources"]
+fn a_roaring_ravager_keeps_the_tick_serial() {
+    let mut resources = None;
+    let mut game = separated_herds_game(&mut resources);
+    // Peaceful removes a ravager.
+    assert!(game.run_command("difficulty normal"));
+    game.spawn_mob(
+        "minecraft:ravager",
+        [4.7, 66.0, 4.7],
+        true,
+        SpawnSite::Plain,
+    )
+    .unwrap();
+    let ravager = game.mobs.pop().unwrap();
+    // Its herd's mobs come later, so the serial loop shows them its roar.
+    game.mobs.insert(0, ravager);
+    // The first tick of a mob does not run its step.
+    game.tick_creature_entities().unwrap();
+    assert!(game.mobs[0].entity_ticking);
+    game.mobs[0].extra.anim_ticks = 12;
+    let groups = grouped_as_serial(&mut game, 1, "ravager about to roar", |_| {});
+    assert_eq!(groups, groups_for(3));
+    assert_eq!(game.mobs[0].extra.anim_ticks, 11);
+    let groups = grouped_as_serial(&mut game, 1, "roaring ravager", |_| {});
+    assert_eq!(groups, 0, "a roar keeps the tick serial");
+    assert_eq!(game.mobs[0].extra.anim_ticks, 10);
+    assert!(
+        game.mobs
+            .iter()
+            .any(|m| (m.position.x - m.previous.x).abs() > SLACK),
+        "the roar moved a mob by more than the reach's margin in its own tick"
+    );
+}
+
 /// `MoveControl` accelerates a stationary mob with a movement speed of 8 into the next herd,
 /// 96 blocks on: its locomotion bound joins that herd, not the one past it, and the pushes
 /// at the destination come out as serially.

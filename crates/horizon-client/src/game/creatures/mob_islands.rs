@@ -22,8 +22,8 @@
 //! when one island holds most of them, and while a native mod may hook a
 //! mob's turn, as the build finds it (`horizon_mod_api_gen::mob_turn`), whenever a turn would
 //! call back into the game ([`HostSerial`]), on a tick a lingering cloud doses mobs between their
-//! turns (`potions/cloud_tick.rs`), and while a fox may stop for a meal, which the game serves
-//! between two turns.
+//! turns (`potions/cloud_tick.rs`), while a fox may stop for a meal, which the game serves
+//! between two turns, and on a tick a ravager roars, which flings mobs past any planned reach.
 //! Everything else a mob can reach in its turn is in its reach: a pet's teleport to its owner, a
 //! teleporting meal, a changed speed, a wither's head targets and a warden's suspects; a raid's
 //! raiders share an island. How each bound is derived: `docs/mob-islands.md`.
@@ -336,6 +336,14 @@ impl Islands<'_> {
         }
         if self.host.cloud_doses {
             return Some(Verdict::CloudDoses);
+        }
+        // A roar flings the mobs around it by `4 / d` blocks a tick, and those whose turns come
+        // after it move by that at once: no reach planned from their velocity holds it.
+        if mobs
+            .iter()
+            .any(horizon_client::mobs::ravager::roars_this_tick)
+        {
+            return Some(Verdict::Roar);
         }
         None
     }
@@ -1440,6 +1448,8 @@ enum Verdict {
     Meal,
     /// A lingering cloud doses mobs between their turns (`HostSerial::cloud_doses`).
     CloudDoses,
+    /// A ravager roars in its turn (`ravager::roars_this_tick`).
+    Roar,
 }
 
 impl Verdict {
@@ -1464,6 +1474,7 @@ impl Verdict {
             Verdict::PendingPushes => "pending_pushes",
             Verdict::Meal => "meal",
             Verdict::CloudDoses => "cloud_doses",
+            Verdict::Roar => "roar",
         }
     }
 

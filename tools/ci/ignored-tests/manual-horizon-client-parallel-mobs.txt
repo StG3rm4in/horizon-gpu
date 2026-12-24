@@ -7,6 +7,7 @@ horizon-client game::creatures::mob_islands::tests::a_fast_mob_joins_only_the_he
 horizon-client game::creatures::mob_islands::tests::a_fox_about_to_eat_keeps_the_tick_serial by-hand manual # compiled only with --features upstream-parallel-mob-islands; needs prepared resources
 horizon-client game::creatures::mob_islands::tests::a_pet_teleports_to_its_owner_while_a_far_herd_ticks_apart by-hand manual # compiled only with --features upstream-parallel-mob-islands; needs prepared resources
 horizon-client game::creatures::mob_islands::tests::a_raid_shares_one_group_beside_a_herd by-hand manual # compiled only with --features upstream-parallel-mob-islands; needs prepared resources
+horizon-client game::creatures::mob_islands::tests::a_roaring_ravager_keeps_the_tick_serial by-hand manual # compiled only with --features upstream-parallel-mob-islands; needs prepared resources
 horizon-client game::creatures::mob_islands::tests::a_turns_pushes_count_on_both_sides by-hand manual # compiled only with --features upstream-parallel-mob-islands; needs prepared resources
 horizon-client game::creatures::mob_islands::tests::actual_reaches_cover_links_villages_and_bounded_moves by-hand manual # compiled only with --features upstream-parallel-mob-islands; needs prepared resources
 horizon-client game::creatures::mob_islands::tests::cloud_doses_keep_the_join_order_on_islands by-hand manual # compiled only with --features upstream-parallel-mob-islands; needs prepared resources

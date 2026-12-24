@@ -8679,7 +8679,18 @@ mod ravager_noai_tests {
                     let mut test_level = crate::health::TestLevel::new(0);
                     let mut events = Vec::new();
                     for elapsed in 1..=22 {
+                        let foreseen = super::super::ravager::roars_this_tick(&mob);
+                        events.clear();
                         tick(&mut mob, w, &mut test_level.level(), &mut events);
+                        let roared = events
+                            .iter()
+                            .any(|e| matches!(e, MobEvent::EntityEvent { event: 69, .. }));
+                        assert_eq!(
+                            (foreseen, roared),
+                            // The stun ends on tick 2, and its roar goes off ten ticks later.
+                            (initial == (2, 2, 0) && elapsed == 12, foreseen),
+                            "NoAI={no_ai}, initial={initial:?}, tick={elapsed}"
+                        );
                         let attack = if initial.0 > 0 {
                             (initial.0 - elapsed).max(0)
                         } else {

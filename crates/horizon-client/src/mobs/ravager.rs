@@ -53,6 +53,16 @@ pub fn immobile(m: &Mob) -> bool {
 pub fn blind(m: &Mob) -> bool {
     m.species() == Species::Ravager && (m.extra.counter2 > 0 || m.extra.anim_ticks > 0)
 }
+/// The roar's clock when it goes off: it runs down from 20, set as the stun ends.
+const ROARS_AT: i32 = 10;
+/// Whether `m` roars in this tick's turn, read before the turn. What a roar flings moves with the
+/// fling in the same tick when its own turn is still to come. A ravager that rides a mob may be
+/// carried to where it ticks.
+pub fn roars_this_tick(m: &Mob) -> bool {
+    m.extra.anim_ticks == ROARS_AT + 1
+        && m.species() == Species::Ravager
+        && (m.entity_ticking || m.mount.is_some())
+}
 /// `Ravager.doHurtTarget`: the bite animation (entity event 4 for clients).
 pub fn on_attack(m: &mut Mob, events: &mut Vec<MobEvent>) {
     m.extra.counter = 10;
@@ -168,7 +178,7 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     }
     if m.extra.anim_ticks > 0 {
         m.extra.anim_ticks -= 1;
-        if m.extra.anim_ticks == 10 {
+        if m.extra.anim_ticks == ROARS_AT {
             roar(m, w, events);
         }
     }

@@ -212,7 +212,8 @@ A capture (`horizon-ctl profile`, `/profiler`) counts every tick of the loop und
 (under 256 mobs in the loop), `repeating_seeds`, `mod_effect`, `few_ticking`, `over_budget`, `one_island` (one island holds more than
 three quarters of the ticking mobs), `one_group`, `host_hooks` (a mod hears something the borrowed loop asks the game
 between two turns), `off_level` (a rider whose vehicle left the level), `pending_pushes` (left by a pass that
-stopped), `meal` (a fox about to eat, which can stop its turn) and `cloud_doses` (see below), or one of four that say a reach has no finite bound, which keeps every mob of the level
+stopped), `meal` (a fox about to eat, which can stop its turn), `cloud_doses` (see below) and `roar` (a ravager
+roars in this tick), or one of four that say a reach has no finite bound, which keeps every mob of the level
 serial: `unbounded_state` (a mob's position or velocity is not finite), `unbounded_locomotion`,
 `unbounded_meal` and `unbounded_lists`. The server log names the first such mob, once a minute. The gauges `mob_islands.ticking`, `.islands` and
 `.largest_island` hold what the last plan that got that far found. Read them with
@@ -310,11 +311,23 @@ Audited by grepping position writes, `teleport`, `set_pos` and `move_to` under `
 - `riders::stop_riding` and `conversion::single`: placed at the vehicle or at the converted mob,
   both ids linked in the reach.
 - Block landing (`landing.rs`), resizing (`living.rs`): sub-block adjustments.
-- `MobEvent::Push` and `SetVelocity` (ravager roar, hoglin/piglin knockback, entity pushing,
-  frog tongue): they change velocity, not position, on a target in the actor's own reads, so the
-  target is in its island. Open: a ravager's fling is `4 / d` and unbounded for centres closer than
-  about 0.03 blocks, so a mob pressed against a ravager could move farther than its reach in the
-  same tick.
+- `MobEvent::Push` changes the velocity, not the position, of a target in the actor's own reads, so
+  the target is in its island. But a target whose turn comes after the actor's takes the push at that
+  turn and moves by it in the same tick, which its planned reach (from its velocity before the loop)
+  does not hold. Four things push a mob this way:
+  - a ravager's roar, by `4 / d` blocks (some 126 at most): a tick in which a ravager roars runs
+    serially (`ravager::roars_this_tick`, `roar`);
+  - a hoglin's or zoglin's throw, by at most 0.7 of its attack knockback (1, less the target's
+    resistance) along the ground and 0.5 upwards: inside `SLACK`;
+  - `pushEntities`, by at most 0.05 blocks an axis for each neighbour: inside `SLACK`;
+  - a pufferfish's sting (`apply_brain_events`), by a hurt's knockback of 0.4: inside `SLACK`.
+
+  Open: `SLACK` is 2 blocks, so some forty mobs that overlap one mob from the same side, or a hoglin
+  whose attack knockback an attribute raised to 3 or more, can still push it past its reach. It then
+  has to come within reach of another island's mob in that one tick to matter.
+- The other knocks and pulls (`Knockback`, `KnockbackIfHit`, `SetVelocity`, `SonicBoom`, `LidPush`:
+  a goat's ram, a mob's hit, an iron golem's too, a frog's tongue, a warden's boom, a shulker's lid)
+  are events the game applies after the loop: the next tick's plan counts them in the velocity.
 
 ## Before merge
 
