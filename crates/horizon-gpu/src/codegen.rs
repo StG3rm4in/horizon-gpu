@@ -2108,8 +2108,8 @@ pub(crate) fn generate_surface_s2(
     ))
 }
 
-/// A world's surface program: the CUDA of the `ksurface` kernel and the vein roots computed as
-/// volumes (one chunk grid per root, in `volumes` order).
+/// A world's surface program: the CUDA of the walk's kernels (`ksf_*`) and the vein roots computed
+/// as volumes (one chunk grid per root, in `volumes` order).
 /// Side, in chunks, of the preliminary surface regions.
 pub(crate) const LEVEL_R: i32 = 8;
 pub(crate) struct SurfaceProgram {
@@ -2121,7 +2121,8 @@ pub(crate) struct SurfaceProgram {
     pub veins_y: (i32, i32),
 }
 
-/// The surface rule translated to CUDA (functions R_k and C_k) and the descent of the columns.
+/// The surface rule translated to CUDA (functions R_k and C_k) and the walk of the columns around it
+/// (`material_stage::build_terrain_fused`): the fill, the rule, the carvers and the extensions.
 pub(crate) fn generate_surface(
     c: &DensityCompiler,
     s: &crate::SurfaceSetup,
@@ -2157,30 +2158,38 @@ pub(crate) fn generate_surface(
     }
     writeln!(
         defs,
-        "#define SF_MINY ({})\n#define SF_H {}\n#define SF_BMINY ({})\n#define SF_BH {}\n#define SF_ZOOM ({}ll)\n#define SF_SEA ({})",
-        s.min_y, s.height, s.biome_min_y, s.biome_height, s.zoom_seed, s.sea_level
+        "#define SF_MINY ({})\n#define SF_H {}\n#define SF_BMINY ({})\n#define SF_BH {}\n#define SF_ZOOM ({}ll)\n#define SF_SEA ({})\n#define SF_COOL ({})",
+        s.min_y, s.height, s.biome_min_y, s.biome_height, s.zoom_seed, s.sea_level, s.cooling_start
     )?;
     let [e_default, e_air, e_fluid, e_lava] = s.fill_states;
     writeln!(
         defs,
         "#define SF_E_DEFAULT {e_default}\n#define SF_E_AIR {e_air}\n#define SF_E_FLUID {e_fluid}\n#define SF_E_LAVA {e_lava}"
     )?;
-    // Fluid states written by the rule: the CPU surface marks them for post-processing
-    let fluids = s
-        .fluid_states
-        .iter()
-        .map(|e| format!("e == {e}"))
-        .collect::<Vec<_>>();
-    writeln!(
-        defs,
-        "__device__ __forceinline__ bool sf_fluid(int e) {{ return {}; }}",
-        if fluids.is_empty() {
-            "false".to_string()
-        } else {
-            fluids.join(" || ")
-        }
-    )?;
-    // Extensions (S4 milestone): biomes, blocks and noises of the pillars and icebergs
+    // What the walk asks of a state: marked for post-processing when the rule writes it (a fluid),
+    // kept by the carvers, dirt (restored under a carved surface), air and water (the icebergs)
+    for (name, states) in [
+        ("sf_fluid", &s.classes.fluid),
+        ("sf_uncarvable", &s.classes.uncarvable),
+        ("sf_dirt", &s.classes.dirt),
+        ("sf_is_air", &s.classes.air),
+        ("sf_is_water", &s.classes.water),
+    ] {
+        let tests = states
+            .iter()
+            .map(|e| format!("e == {e}"))
+            .collect::<Vec<_>>();
+        writeln!(
+            defs,
+            "__device__ __forceinline__ bool {name}(int e) {{ return {}; }}",
+            if tests.is_empty() {
+                "false".to_string()
+            } else {
+                tests.join(" || ")
+            }
+        )?;
+    }
+    // Extensions: biomes, blocks and noises of the pillars and icebergs
     if let Some(e) = &s.extensions {
         if e.frozen_oceans.len() > 2 {
             return Err("more than two frozen oceans".into());
@@ -2192,11 +2201,10 @@ pub(crate) fn generate_surface(
         let id = |b: Option<&u32>| b.map_or(-1, |&b| i64::from(b));
         writeln!(
             defs,
-            "#define SF_EXT 1\n#define SF_ERODE ({})\n#define SF_FROZEN0 ({})\n#define SF_FROZEN1 ({})\n#define SF_DEFAULT {}\n#define SF_ICE {}\n#define SF_SNOW {}",
+            "#define SF_EXT 1\n#define SF_ERODE ({})\n#define SF_FROZEN0 ({})\n#define SF_FROZEN1 ({})\n#define SF_ICE {}\n#define SF_SNOW {}",
             id(e.eroded_badlands.as_ref()),
             id(e.frozen_oceans.first()),
             id(e.frozen_oceans.get(1)),
-            e.default_block,
             e.packed_ice,
             e.snow
         )?;
@@ -2302,7 +2310,7 @@ pub(crate) fn generate_surface(
                 writeln!(tables, "__device__ const unsigned long long BIO_{k}[{words}] = {{{}}};", m.iter().map(|v| format!("{v}ull")).collect::<Vec<_>>().join(","))?;
                 format!("int b = sf_biome(c);\n  if (b < 0) {{ c.error = 1; return false; }}\n  return (b >> 6) < {words} && ((BIO_{k}[b >> 6] >> (b & 63)) & 1ull);")
             }
-            SC::Temperature => "int b = sf_biome(c);\n  if (b < 0 || b >= NTB) { c.error = 1; return false; }\n  return !(sf_temperature(__int_as_float((int)TB[b]), TG[b], c.x, c.y, c.z, SF_SEA) >= 0.15f);".to_string(),
+            SC::Temperature => "int b = sf_biome(c);\n  if (b < 0 || b >= NTB) { c.error = 1; return false; }\n  return !(sf_temperature(__int_as_float((int)TB[b]), TG[b], c.x, c.y, c.z, SF_COOL) >= 0.15f);".to_string(),
             SC::AbovePreliminary => "return c.y >= c.minimum;".to_string(),
             SC::Noise { noise, min, max, is_3d } => format!(
                 "double v = (double){}((double)c.x, {}, (double)c.z);\n  return v >= {} && v <= {};",
@@ -2424,10 +2432,11 @@ pub(crate) fn generate_surface(
     write!(
         code,
         r#"
-// The surface in three kernels, over columns z + x * 16. COLI, 10 integers per column: otop, ptop (first free y after the
-// pillar), ftop (after the iceberg), depth, minimum, plo and phi (the pillar), gx, gz. META, three planes
-// of blocks: above (0: the rule does not apply), below, water. ICE: the iceberg blocks (state + 1,
-// 0: nothing).
+// The walk in five kernels, over columns z + x * 16. COLI, 10 integers per column: otop (first free y of
+// the fill), ptop (after the pillar), the column's biome there, depth, minimum, plo and phi (the
+// pillar), gx, gz, 0. META, three planes of blocks: above (0: the rule does not apply), below, water.
+// ERR: the errors (SF_E_*, kcv_cells), then what the walk did: cells removed by the carvers, dirt
+// restored, cells of the pillars, of the icebergs.
 #define SF_ALL 0xffffffffu
 __device__ __forceinline__ unsigned sf_until(int l) {{ return l >= 31 ? SF_ALL : ((2u << l) - 1u); }}
 __device__ __forceinline__ int sf_kind_p(const signed char *col, int y, int plo, int phi) {{
@@ -2435,8 +2444,8 @@ __device__ __forceinline__ int sf_kind_p(const signed char *col, int y, int plo,
 }}
 
 // 1. One warp per column: first free y (warp vote), then lane 0 computes the column's scalars and its
-// extensions (eroded badlands pillar, iceberg).
-extern "C" __global__ void ksf_heads(const signed char *CODES, const unsigned short *B, const float *PL, unsigned *ICE, int *COLI, double *COLD, int *ERR, int cx, int cz) {{
+// eroded badlands pillar, solid cells the walk then dresses like the others.
+extern "C" __global__ void ksf_heads(const signed char *CODES, const unsigned short *B, const float *PL, int *COLI, double *COLD, int *ERR, int cx, int cz) {{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   int lc = t >> 5, l = t & 31;
   if (lc >= 256) return;
@@ -2450,50 +2459,36 @@ extern "C" __global__ void ksf_heads(const signed char *CODES, const unsigned sh
   if (l != 0) return;
   int lx = lc >> 4, lz = lc & 15;
   int x = cx * 16 + lx, z = cz * 16 + lz;
-  int error = 0;
   {depth_draw}
   int depth = (int)(((double){pt_surf}((double)x, 0.0, (double)z) * 2.75 + 3.0) + {depth_double} * 0.25);
   double secondary = (double){pt_sec}((double)x, 0.0, (double)z);
   int minimum = (int)((unsigned)floor_sat((double)floorf(PL[lc])) + (unsigned)depth - 8u);
-  // The pillar before the descent of its column, the iceberg after. They depend on the codes and raise
-  // the first free y. The iceberg writes only into air and water, never over a block of the rule, but it
-  // reads its column after the rule in vanilla: ksf_blocks sends a chunk whose rule leaves air or a fluid
-  // in an iceberg's descent to the CPU.
-  int plo = 1, phi = 0, ptop = otop, ftop = otop;
-  // The top of the iceberg's descent (sf_iceberg), none below the world
-  int ice_top = -2147483647 - 1;
+  int plo = 1, phi = 0, ptop = otop, bcol = -1;
 #ifdef SF_EXT
-  int bcol;
   {{
     int q[3];
     sf_quarter(SF_ZOOM, x, otop, z, q);
     bcol = sf_biome_quarter(B, cx, cz, SF_BMINY >> 2, SF_BH >> 2, q);
   }}
-  if (bcol < 0) error = 1;
+  if (bcol < 0) atomicOr(ERR, SF_E_CONDITION);
   if (bcol >= 0 && bcol == SF_ERODE) {{
     int high = sf_pillar(col, x, z, otop);
-    if (high != SF_NOTHING) {{
+    if (high != SF_NONE) {{
       plo = otop;
-      phi = min(high, SF_MINY + SF_H - 1);
+      phi = high;
       ptop = phi + 1;
-      ftop = ptop;
+      atomicAdd(ERR + 3, ptop - plo);
     }}
-  }}
-  if (bcol >= 0 && (bcol == SF_FROZEN0 || bcol == SF_FROZEN1)) {{
-    int plus = sf_iceberg(col, ICE + (long)lc * SF_H, x, z, otop, minimum, bcol, {rlo}ull, {rhi}ull, &error, &ice_top);
-    if (plus != SF_NOTHING && plus + 1 > ftop) ftop = plus + 1;
   }}
 #endif
   int *ci = COLI + 10 * lc;
-  ci[0] = otop; ci[1] = ptop; ci[2] = ftop; ci[3] = depth; ci[4] = minimum; ci[5] = plo; ci[6] = phi;
-  ci[9] = ice_top;
+  ci[0] = otop; ci[1] = ptop; ci[2] = bcol; ci[3] = depth; ci[4] = minimum; ci[5] = plo; ci[6] = phi; ci[9] = 0;
   COLD[lc] = secondary;
-  if (error) atomicOr(ERR, 1);
 }}
 
-// 2. One warp per column: the slopes (columns processed by x then z: x - 1 and z - 1 already have their
-// extensions, x + 1 and z + 1 not yet, the column has its pillar but not its iceberg), then the descent
-// of build_columns in packs of 32 blocks: below going up, above and water going down.
+// 2. One warp per column: the slopes, from the tops of the fill (before any pillar, at the edge the
+// column's own), then the scalars of the walk in packs of 32 blocks: below going up, above and water
+// going down. A run of solid cells that reaches the bottom counts as WAY_BELOW_MIN_Y deep.
 extern "C" __global__ void ksf_descent(const signed char *CODES, int *COLI, int *META) {{
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   int lc = t >> 5, l = t & 31;
@@ -2503,25 +2498,25 @@ extern "C" __global__ void ksf_descent(const signed char *CODES, int *COLI, int 
   int ptop = ci[1], plo = ci[5], phi = ci[6];
   if (l == 0) {{
     int lx = lc >> 4, lz = lc & 15;
-    ci[7] = (lx < 15 ? COLI[10 * (lc + 16)] : ptop) - (lx > 0 ? COLI[10 * (lc - 16) + 2] : ptop);
-    ci[8] = (lz < 15 ? COLI[10 * (lc + 1)] : ptop) - (lz > 0 ? COLI[10 * (lc - 1) + 2] : ptop);
+    ci[7] = COLI[10 * (lx < 15 ? lc + 16 : lc)] - COLI[10 * (lx > 0 ? lc - 16 : lc)];
+    ci[8] = COLI[10 * (lz < 15 ? lc + 1 : lc)] - COLI[10 * (lz > 0 ? lc - 1 : lc)];
   }}
   long n = 256L * SF_H, b0 = (long)lc * SF_H;
   int *A = META, *BW = META + n, *W = META + 2 * n;
-  // below = y - (the highest non-solid below y); SF_MINY - 1 counts as air
-  int dessous = SF_MINY - 1;
+  // below = y - (the highest non-solid below y), whose index is -32513 when there is none
+  int under = SF_MINY - 32513;
   for (int base = SF_MINY; base <= ptop; base += 32) {{
     int y = base + l;
     int k = sf_kind_p(col, y, plo, phi);
     unsigned ns = __ballot_sync(SF_ALL, k != SF_SOLID);
     unsigned before = l == 0 ? 0u : (ns & ((1u << l) - 1u));
-    int prec = before ? base + (31 - __clz(before)) : dessous;
+    int prec = before ? base + (31 - __clz(before)) : under;
     if (k == SF_SOLID && y <= SF_MINY + SF_H - 1) BW[b0 + (y - SF_MINY)] = y - prec;
-    if (ns) dessous = base + (31 - __clz(ns));
+    if (ns) under = base + (31 - __clz(ns));
   }}
   // above = solids since the last air above; water = first fluid since that air, + 1. The descent
   // starts at ptop with above = 0 and water = MIN, as after an air block.
-  int cC = 0, cA = 0, cW = -2147483647 - 1;
+  int cC = 0, cA = 0, cW = SF_NONE;
   for (int base = ptop; base >= SF_MINY; base -= 32) {{
     int y = base - l;
     int k = y < SF_MINY ? SF_AIR : sf_kind_p(col, y, plo, phi);
@@ -2534,12 +2529,12 @@ extern "C" __global__ void ksf_descent(const signed char *CODES, int *COLI, int 
     int w;
     if (la >= 0) {{
       unsigned f = mf & le & ~sf_until(la);
-      w = f ? (base - (__ffs(f) - 1)) + 1 : (-2147483647 - 1);
-    }} else if (cW != -2147483647 - 1) {{
+      w = f ? (base - (__ffs(f) - 1)) + 1 : SF_NONE;
+    }} else if (cW != SF_NONE) {{
       w = cW;
     }} else {{
       unsigned f = mf & le;
-      w = f ? (base - (__ffs(f) - 1)) + 1 : (-2147483647 - 1);
+      w = f ? (base - (__ffs(f) - 1)) + 1 : SF_NONE;
     }}
     if (k == SF_SOLID && y <= SF_MINY + SF_H - 1) {{
       long i = b0 + (y - SF_MINY);
@@ -2552,35 +2547,91 @@ extern "C" __global__ void ksf_descent(const signed char *CODES, int *COLI, int 
   }}
 }}
 
-// 3. One thread per block: the rule where it applies, then the final state. Bit 30: the surface writes a
-// fluid state; bit 31: fluid update scheduled by the fill (fill_noise_codes: code + 4 on a fluid
-// state).
-extern "C" __global__ void ksf_blocks(const signed char *CODES, const unsigned short *B, const float *VOL, const unsigned *ICE, const int *META, const int *COLI, const double *COLD, unsigned *END, int *ERR, int cx, int cz, int ox, int oz) {{
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+// The final state of a fill code or of a carved cell's: bit 31 for a fluid whose update the aquifer
+// scheduled.
+__device__ __forceinline__ unsigned sf_substance(int k) {{
+  int e = (k & 3) == 1 ? SF_E_AIR : ((k & 3) == 2 ? SF_E_FLUID : SF_E_LAVA);
+  return (unsigned)e | (((k & 4) != 0 && (k & 3) >= 2) ? 0x80000000u : 0u);
+}}
+// The rule on block i of the chunk, with `above` solid blocks: a state, or -1 for none.
+__device__ int sf_rule(long i, int above, const unsigned short *B, const float *VOL, const int *META, const int *COLI, const double *COLD, int *ERR, int cx, int cz, int ox, int oz) {{
   long n = 256L * SF_H;
-  if (i >= n) return;
-  int lc = (int)(i / SF_H), iy = (int)(i % SF_H), y = SF_MINY + iy;
+  int lc = (int)(i / SF_H);
   const int *ci = COLI + 10 * lc;
-  unsigned g = ICE[i];
-  int o = g ? (int)(g - 1u) : ((y >= ci[5] && y <= ci[6]) ? SF_E_DEFAULT : -1);
-  int above = META[i];
-  if (above > 0) {{
-    Ctx c;
-    c.x = cx * 16 + (lc >> 4); c.z = cz * 16 + (lc & 15); c.y = y;
-    c.depth = ci[3]; c.minimum = ci[4]; c.gx = ci[7]; c.gz = ci[8]; c.secondary = COLD[lc];
-    c.above = above; c.below = META[n + i]; c.water = META[2 * n + i];
-    c.biome = -2; c.block = (int)i; c.B = B; c.cx = cx; c.cz = cz; c.VOL = VOL; c.error = 0;
-    c.vx = ox + (lc >> 4); c.vz = oz + (lc & 15);
-    int r = R_{root}(c);
-    if (r >= 0) o = sf_fluid(r) ? (r | 0x40000000) : r;
-    if (c.error) atomicOr(ERR, 1);
-    // The iceberg (heads) read this block as the default block; vanilla runs it after the rule, so a
-    // rule that leaves air or a fluid inside its descent changes the iceberg: the CPU does this chunk.
-    if (r >= 0 && y >= ci[4] && y <= ci[9] && (r == SF_E_AIR || sf_fluid(r))) atomicOr(ERR, 2);
+  Ctx c;
+  c.x = cx * 16 + (lc >> 4); c.z = cz * 16 + (lc & 15); c.y = SF_MINY + (int)(i % SF_H);
+  c.depth = ci[3]; c.minimum = ci[4]; c.gx = ci[7]; c.gz = ci[8]; c.secondary = COLD[lc];
+  c.above = above; c.below = META[n + i]; c.water = META[2 * n + i];
+  c.biome = -2; c.block = (int)i; c.B = B; c.cx = cx; c.cz = cz; c.VOL = VOL; c.error = 0;
+  c.vx = ox + (lc >> 4); c.vz = oz + (lc & 15);
+  int r = R_{root}(c);
+  if (c.error) atomicOr(ERR, SF_E_CONDITION);
+  return r;
+}}
+// What a rule leaves in a cell: nothing is written without a state, over a chunk of air. Bit 30: a
+// fluid state, marked for post-processing.
+__device__ __forceinline__ unsigned sf_written(int r) {{
+  return r < 0 ? (unsigned)SF_E_AIR : (sf_fluid(r) ? ((unsigned)r | 0x40000000u) : (unsigned)r);
+}}
+
+// 3. One thread per block: the rule on a solid cell, then the carvers: a cell of the mask whose block
+// they may remove takes the aquifer's substance, if it has one. The dirt under a cell of the mask is left
+// to ksf_restore.
+extern "C" __global__ void ksf_blocks(const signed char *CODES, signed char *CARVE, const unsigned short *B, const float *VOL, const int *META, const int *COLI, const double *COLD, unsigned *END, int *ERR, int cx, int cz, int ox, int oz) {{
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= 256L * SF_H) return;
+  int k = CODES[i], above = META[i];
+  if (k < 0) atomicOr(ERR, SF_E_CODE);
+  if (above == 0) {{
+    END[i] = sf_substance(k);
+    return;
   }}
-  int k = CODES[i];
-  int e = o >= 0 ? o : ((k & 3) == 0 ? SF_E_DEFAULT : ((k & 3) == 1 ? SF_E_AIR : ((k & 3) == 2 ? SF_E_FLUID : SF_E_LAVA)));
-  END[i] = (unsigned)e | (((k & 4) != 0 && (k & 3) >= 2) ? 0x80000000u : 0u);
+  int r = sf_rule(i, above, B, VOL, META, COLI, COLD, ERR, cx, cz, ox, oz);
+  int m = CARVE[i];
+  if ((m & SF_CARVED) != 0 && (m & 3) != 0 && (r < 0 || !sf_uncarvable(r))) {{
+    END[i] = sf_substance(m);
+    CARVE[i] = (signed char)(m | SF_REMOVED);
+    atomicAdd(ERR + 1, 1);
+    return;
+  }}
+  END[i] = sf_written(r);
+  if (r >= 0 && sf_dirt(r) && (int)(i % SF_H) + 1 < SF_H && (CARVE[i + 1] & SF_CARVED) != 0) CARVE[i] = (signed char)(m | SF_DIRT);
+}}
+
+// 4. One thread per block: dirt that the carvers brought to the surface. Going up from it through the
+// carved cells, a removed one that was at the surface (above == 1) gives the rule again with above = 1;
+// a block that stands, or air or fluid out of the mask, ends the search.
+extern "C" __global__ void ksf_restore(const signed char *CARVE, const unsigned short *B, const float *VOL, const int *META, const int *COLI, const double *COLD, unsigned *END, int *ERR, int cx, int cz, int ox, int oz) {{
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= 256L * SF_H) return;
+  if ((CARVE[i] & SF_DIRT) == 0) return;
+  long top = (i / SF_H + 1) * SF_H;
+  bool found = false;
+  for (long j = i + 1; j < top && !found; ++j) {{
+    int m = CARVE[j];
+    if ((m & SF_CARVED) == 0) return;
+    if (META[j] > 0 && (m & SF_REMOVED) == 0) return;
+    found = META[j] == 1;
+  }}
+  if (!found) return;
+  atomicAdd(ERR + 2, 1);
+  END[i] = sf_written(sf_rule(i, 1, B, VOL, META, COLI, COLD, ERR, cx, cz, ox, oz));
+}}
+
+// 5. One thread per column: the icebergs, over the final states of their columns.
+extern "C" __global__ void ksf_icebergs(const signed char *CARVE, const int *COLI, unsigned *END, int *ERR, int cx, int cz) {{
+#ifdef SF_EXT
+  int lc = blockIdx.x * blockDim.x + threadIdx.x;
+  if (lc >= 256) return;
+  const int *ci = COLI + 10 * lc;
+  int b = ci[2];
+  if (b < 0 || (b != SF_FROZEN0 && b != SF_FROZEN1)) return;
+  int error = 0;
+  long b0 = (long)lc * SF_H;
+  int written = sf_iceberg(END + b0, CARVE + b0, cx * 16 + (lc >> 4), cz * 16 + (lc & 15), ci[0], ci[4], b, {rlo}ull, {rhi}ull, &error);
+  if (error) atomicOr(ERR, error);
+  if (written) atomicAdd(ERR + 4, written);
+#endif
 }}
 "#
     )?;

@@ -1323,12 +1323,28 @@ pub fn fill_noise_codes<B: TerrainBlockStates>(
     Ok(())
 }
 
-/// The chunk's final states computed on the GPU (`horizon_gpu::SurfaceGpu::chunk_states`), in the
-/// 26.4 volume's order, as `material_stage::build_terrain_fused` leaves them: the fill, the surface
-/// and the carving of each column in one walk, X then Z then descending Y. The state in the low 30
-/// bits, bit 31 where the aquifer scheduled a fluid update (in the fill or in a carved cell), bit 30
-/// where the surface wrote a state with fluid. One pass in the walk's order gives its
-/// post-processing marks (a cell has one at most) and the heightmaps of the final blocks.
+/// The volume of a chunk's terrain: its 16 x 16 columns, inside its height.
+fn covers_columns<B: TerrainBlockStates>(
+    chunk: &TerrainChunk<'_, B>,
+    volume: DensityVolume,
+) -> bool {
+    let [sx, sy, sz] = volume.sizes();
+    let [bx, by, bz] = volume.minimum();
+    sx == 16
+        && sz == 16
+        && volume.steps() == [1; 3]
+        && bx == chunk.position.x.wrapping_shl(4)
+        && bz == chunk.position.z.wrapping_shl(4)
+        && by >= chunk.min_y()
+        && i64::from(by) + sy as i64 <= i64::from(chunk.min_y()) + i64::from(chunk.height())
+}
+
+/// The chunk's final states computed on the GPU (`horizon_gpu::SurfaceGpu`), in the 26.4 volume's
+/// order, as `material_stage::build_terrain_fused` leaves them: the fill, the surface and the carving
+/// of each column in one walk, X then Z then descending Y. The state in the low 30 bits, bit 31 where
+/// the aquifer scheduled a fluid update (in the fill or in a carved cell), bit 30 where the surface
+/// wrote a state with fluid. One pass in the walk's order gives its post-processing marks (a cell has
+/// one at most). Like the walk, it leaves the heightmaps to the terrain's post-step.
 pub fn fill_noise_states<B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
     volume: DensityVolume,
@@ -1336,80 +1352,105 @@ pub fn fill_noise_states<B: TerrainBlockStates>(
 ) -> Result<(), TerrainError> {
     let [sx, sy, sz] = volume.sizes();
     let [bx, by, bz] = volume.minimum();
-    if sx != 16
-        || sz != 16
-        || volume.steps() != [1; 3]
-        || states.len() != volume.size()
-        || bx != chunk.position.x.wrapping_shl(4)
-        || bz != chunk.position.z.wrapping_shl(4)
-        || by < chunk.min_y()
-        || i64::from(by) + sy as i64 > i64::from(chunk.min_y()) + i64::from(chunk.height())
-    {
+    if !covers_columns(chunk, volume) || states.len() != volume.size() {
         return Err(TerrainError::InvalidVolume);
     }
-    chunk.ensure_heightmap(HeightmapType::OceanFloorWg);
-    chunk.ensure_heightmap(HeightmapType::WorldSurfaceWg);
-    const MAPS: [HeightmapType; 2] = [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg];
     let air = chunk.blocks.air;
-    for x in 0..sx {
-        let world_x = bx.wrapping_add(x as i32);
-        for z in 0..sz {
-            let world_z = bz.wrapping_add(z as i32);
-            let col_base = (z + x * sz) * sy;
-            let col = &states[col_base..col_base + sy];
-            let mut bounds = MAPS.map(|kind| {
-                chunk.heightmaps[kind as usize]
-                    .as_ref()
-                    .expect("ensured heightmap")
-                    .first_available(x as i32, z as i32)
-                    .map(|first| first.wrapping_sub(2))
-            });
-            let mut y = sy;
-            while y > 0 {
-                y -= 1;
-                let world_y = by.wrapping_add(y as i32);
-                let value = col[y];
-                let state = BlockStateId(value & 0x3fff_ffff);
-                if state == air {
-                    continue;
-                }
-                let fluid = chunk.blocks.properties.heightmap_state(state).has_fluid();
-                // A run of one state without fluid nor mark: written through the section fill, the
-                // heightmaps updated at its top (the column is filled downwards).
+    for (column, col) in states.chunks_exact(sy).enumerate() {
+        let (x, z) = ((column / sz) as i32, (column % sx) as i32);
+        let mut y = sy;
+        while y > 0 {
+            y -= 1;
+            let world_y = by.wrapping_add(y as i32);
+            let value = col[y];
+            let state = BlockStateId(value & 0x3fff_ffff);
+            if state == air {
+                continue;
+            }
+            // A run of one state without fluid nor mark: written through the section fill.
+            if value & 0xc000_0000 == 0
+                && !chunk.blocks.properties.heightmap_state(state).has_fluid()
+            {
                 let mut run = 1usize;
-                if !fluid && value & 0xc000_0000 == 0 {
-                    while run <= y && col[y - run] == value {
-                        run += 1;
-                    }
-                    chunk.fill_solid_run(x as i32, world_y, z as i32, run as i32, state)?;
-                } else {
-                    chunk.set_block_raw(x as i32, world_y, z as i32, state)?;
+                while run <= y && col[y - run] == value {
+                    run += 1;
                 }
-                for (kind, bound) in MAPS.into_iter().zip(&mut bounds) {
-                    if matches!(bound, Ok(current) if world_y <= *current) {
-                        continue;
-                    }
-                    chunk.update_heightmap(kind, x as i32, world_y, z as i32, state)?;
-                    *bound = chunk.heightmaps[kind as usize]
-                        .as_ref()
-                        .expect("ensured heightmap")
-                        .first_available(x as i32, z as i32)
-                        .map(|first| first.wrapping_sub(2));
-                }
-                // The fill's mark stays where the frozen ocean's extension later wrote ice.
-                if value & 0xc000_0000 != 0 {
-                    chunk.mark_postprocessing(world_x, world_y, world_z);
-                }
+                chunk.fill_solid_run(x, world_y, z, run as i32, state)?;
                 y -= run - 1;
+                continue;
+            }
+            chunk.set_block_raw(x, world_y, z, state)?;
+            // The fill's mark stays where the frozen ocean's extension later wrote ice.
+            if value & 0xc000_0000 != 0 {
+                chunk.mark_postprocessing(bx.wrapping_add(x), world_y, bz.wrapping_add(z));
             }
         }
     }
     Ok(())
 }
 
+/// HORIZON_GPU_SURFACE=test: whether a chunk the CPU's walk just built holds what `states` describe
+/// (`fill_noise_states`): each block, and the post-processing marks in their order; the number of
+/// blocks that differ and the first of them otherwise.
+pub fn check_noise_states<B: TerrainBlockStates>(
+    chunk: &TerrainChunk<'_, B>,
+    volume: DensityVolume,
+    states: &[u32],
+) -> Result<(), String> {
+    let sy = volume.sizes()[1];
+    let [bx, by, bz] = volume.minimum();
+    if !covers_columns(chunk, volume) || states.len() != volume.size() {
+        return Err("the states are not the chunk's".to_string());
+    }
+    let mut marks = vec![Vec::new(); chunk.postprocessing.len()];
+    let (mut differing, mut first) = (0u32, None);
+    for (column, col) in states.chunks_exact(sy).enumerate() {
+        let (x, z) = ((column / 16) as i32, (column % 16) as i32);
+        for (i, &value) in col.iter().enumerate().rev() {
+            let y = by.wrapping_add(i as i32);
+            let gpu = BlockStateId(value & 0x3fff_ffff);
+            let cpu = chunk.block(bx.wrapping_add(x), y, bz.wrapping_add(z));
+            if gpu != cpu {
+                differing += 1;
+                first.get_or_insert(([bx.wrapping_add(x), y, bz.wrapping_add(z)], gpu, cpu));
+            }
+            if value & 0xc000_0000 != 0
+                && let Some(section) = chunk.blocks.section_index(y)
+            {
+                marks[section].push((x | ((y & 15) << 4) | (z << 8)) as u16);
+            }
+        }
+    }
+    if let Some(([x, y, z], gpu, cpu)) = first {
+        let name = |state: BlockStateId| {
+            let state = chunk.blocks.registry.state(state);
+            state.map_or_else(|| "?".to_string(), |s| s.name.to_string())
+        };
+        return Err(format!(
+            "{differing} blocks differ, the first at {x} {y} {z}: {} ({}) against {} ({}) on the CPU",
+            name(gpu),
+            gpu.0,
+            name(cpu),
+            cpu.0
+        ));
+    }
+    match marks
+        .iter()
+        .zip(&chunk.postprocessing)
+        .position(|(gpu, cpu)| gpu != cpu)
+    {
+        Some(section) => Err(format!(
+            "section {section}: {} post-processing marks against {} on the CPU, or another order",
+            marks[section].len(),
+            chunk.postprocessing[section].len()
+        )),
+        None => Ok(()),
+    }
+}
+
 impl<B: TerrainBlockStates> TerrainChunk<'_, B> {
     /// Per state of the registry, what the GPU's compact sections read
-    /// (`horizon_gpu::SurfaceGpu::enable_sections`): 1 air, 2 fluid, 4 blocks motion in a heightmap.
+    /// (`horizon_gpu::SurfaceGpu::enable_sections`): 1 air, 2 fluid.
     pub fn section_flags(&self) -> Vec<u8> {
         (0..self.blocks.registry.len())
             .map(|i| {
@@ -1417,9 +1458,7 @@ impl<B: TerrainBlockStates> TerrainChunk<'_, B> {
                     .blocks
                     .properties
                     .heightmap_state(BlockStateId(i as u32));
-                u8::from(s.is_air())
-                    | u8::from(s.has_fluid()) << 1
-                    | u8::from(s.blocks_motion_in_heightmap()) << 2
+                u8::from(s.is_air()) | u8::from(s.has_fluid()) << 1
             })
             .collect()
     }
@@ -1482,42 +1521,36 @@ fn gpu_section<'r>(
     Ok((section, non_air))
 }
 
-/// Where the parts of the GPU's compact output start: heights, then the two mark lists.
-fn gpu_layout(data: &[u32], sections: usize) -> Result<(usize, usize), TerrainError> {
-    let hm = sections * horizon_gpu::SECTION_WORDS;
-    let mq = hm + 512;
-    if data.len() != mq + 2 + 2 * horizon_gpu::SECTION_MARKS + 1 || data[data.len() - 1] != 0 {
-        return Err(TerrainError::InvalidVolume);
+/// The post-processing marks of the GPU's compact output, which follow its sections: each with its
+/// section above the 16 bits of `mark_postprocessing`. None for an output of another size, or one the
+/// GPU gave up.
+fn gpu_marks(data: &[u32], sections: usize) -> Option<&[u32]> {
+    let start = sections * horizon_gpu::SECTION_WORDS;
+    if data.len() != start + 1 + horizon_gpu::SECTION_MARKS + 1 || data[data.len() - 1] != 0 {
+        return None;
     }
-    Ok((hm, mq))
+    data[start + 1..data.len() - 1].get(..data[start] as usize)
 }
 
 /// `fill_noise_states` from the sections the GPU built (`horizon_gpu::SurfaceGpu::enable_sections`):
-/// each section as `BlockSection::set` would have left it, its non-air count, the generation
-/// heightmaps and the post-processing marks in `fill_noise_states`' order (since 26.4 one walk:
-/// all in the first list, the second one empty). The chunk must be fresh
-/// (`TerrainChunk::is_fresh`) and the volume its whole height.
+/// each section as `BlockSection::set` would have left it, its non-air count and the post-processing
+/// marks in the walk's order. The chunk must be fresh (`TerrainChunk::is_fresh`) and the volume its
+/// whole height.
 pub fn fill_noise_sections<B: TerrainBlockStates>(
     chunk: &mut TerrainChunk<'_, B>,
     volume: DensityVolume,
     data: &[u32],
 ) -> Result<(), TerrainError> {
-    let [sx, sy, sz] = volume.sizes();
-    let [bx, by, bz] = volume.minimum();
     let sections = chunk.blocks.sections.len();
-    if sx != 16
-        || sz != 16
-        || volume.steps() != [1; 3]
-        || bx != chunk.position.x.wrapping_shl(4)
-        || bz != chunk.position.z.wrapping_shl(4)
-        || by != chunk.min_y()
-        || sy as i32 != chunk.height()
-        || sy != 16 * sections
+    let marks = gpu_marks(data, sections).ok_or(TerrainError::InvalidVolume)?;
+    if !covers_columns(chunk, volume)
+        || volume.minimum()[1] != chunk.min_y()
+        || volume.sizes()[1] != 16 * sections
         || !chunk.is_fresh()
+        || marks.iter().any(|&m| (m >> 16) as usize >= sections)
     {
         return Err(TerrainError::InvalidVolume);
     }
-    let (hm, mq) = gpu_layout(data, sections)?;
     let (air, registry) = (chunk.blocks.air, chunk.blocks.registry);
     let mut built = Vec::with_capacity(sections);
     for s in 0..sections {
@@ -1527,43 +1560,21 @@ pub fn fill_noise_sections<B: TerrainBlockStates>(
         chunk.blocks.sections[s] = section;
         chunk.blocks.non_air[s] = non_air;
     }
-    let min_y = chunk.min_y();
-    for (i, kind) in [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg]
-        .into_iter()
-        .enumerate()
-    {
-        let map = chunk.ensure_heightmap(kind);
-        for t in 0..256 {
-            let value = data[hm + 256 * i + t] as i32;
-            map.set_first_available((t & 15) as i32, (t >> 4) as i32, min_y.wrapping_add(value))?;
-        }
-    }
-    let (na, nb) = (data[mq] as usize, data[mq + 1] as usize);
-    if na > horizon_gpu::SECTION_MARKS || nb > horizon_gpu::SECTION_MARKS {
-        return Err(TerrainError::InvalidVolume);
-    }
-    let a = &data[mq + 2..mq + 2 + na];
-    let b = &data[mq + 2 + horizon_gpu::SECTION_MARKS..mq + 2 + horizon_gpu::SECTION_MARKS + nb];
-    for &m in a.iter().chain(b) {
-        let section = (m >> 16) as usize;
-        chunk
-            .postprocessing
-            .get_mut(section)
-            .ok_or(TerrainError::InvalidVolume)?
-            .push(m as u16);
+    for &m in marks {
+        chunk.postprocessing[(m >> 16) as usize].push(m as u16);
     }
     Ok(())
 }
 
 /// HORIZON_GPU_SECTIONS=test: whether a chunk `fill_noise_states` just filled holds what the GPU's
-/// compact output describes (sections and their parts, non-air counts, generation heightmaps,
-/// post-processing marks); the first difference otherwise.
+/// compact output describes (sections and their parts, non-air counts, post-processing marks); the
+/// first difference otherwise.
 pub fn check_noise_sections<B: TerrainBlockStates>(
     chunk: &TerrainChunk<'_, B>,
     data: &[u32],
 ) -> Result<(), String> {
     let sections = chunk.blocks.sections.len();
-    let (hm, mq) = gpu_layout(data, sections).map_err(|e| format!("{e:?}"))?;
+    let gpu_marks = gpu_marks(data, sections).ok_or("not the output of a chunk")?;
     for s in 0..sections {
         let (gpu, non_air) = gpu_section(data, s, chunk.blocks.air, chunk.blocks.registry)
             .map_err(|e| format!("section {s}: {e:?}"))?;
@@ -1585,40 +1596,16 @@ pub fn check_noise_sections<B: TerrainBlockStates>(
             ));
         }
     }
-    let min_y = chunk.min_y();
-    for (i, kind) in [HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg]
-        .into_iter()
-        .enumerate()
-    {
-        let map = chunk.heightmaps[kind as usize]
-            .as_ref()
-            .ok_or("missing heightmap")?;
-        for t in 0..256 {
-            let gpu = min_y.wrapping_add(data[hm + 256 * i + t] as i32);
-            let cpu = map
-                .first_available((t & 15) as i32, (t >> 4) as i32)
-                .map_err(|e| format!("{e:?}"))?;
-            if gpu != cpu {
-                return Err(format!(
-                    "heightmap {kind:?} column {t}: {gpu} against {cpu}"
-                ));
-            }
-        }
-    }
-    let (na, nb) = (data[mq] as usize, data[mq + 1] as usize);
     let mut marks = vec![Vec::new(); sections];
-    let m = horizon_gpu::SECTION_MARKS;
-    for &v in data[mq + 2..mq + 2 + na.min(m)]
-        .iter()
-        .chain(&data[mq + 2 + m..mq + 2 + m + nb.min(m)])
-    {
+    for &v in gpu_marks {
         if let Some(l) = marks.get_mut((v >> 16) as usize) {
             l.push(v as u16);
         }
     }
     if marks != chunk.postprocessing {
         return Err(format!(
-            "marks: {na} + {nb} against {:?}",
+            "marks: {} against {:?}",
+            gpu_marks.len(),
             chunk
                 .postprocessing
                 .iter()

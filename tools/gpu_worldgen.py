@@ -11,13 +11,13 @@ ten zones of seed 12345 in the three dimensions (one of them a frozen ocean with
 same build on the CPU, which is enough for a change that leaves the CPU path alone; otherwise dumps made by
 another build (`--refs DIR`; `--refs-probe` makes them, for example with a probe of pure upstream). Every
 dimension runs on the CPU (against foreign references), with everything on the GPU (`gpu`) and in the GPU
-test modes (`test`); the overworld and the Nether also with the density on the GPU and the carvers in their
-test mode (`carved`), the only run that compares the substances of the carved cells. Every GPU run must show
+test modes (`test`); the overworld and the Nether also with the density on the GPU and the carvers, the
+surface and the compact sections in their test modes (`carved`), the only run that compares these two and the
+substances of the carved cells. Every GPU run must show
 every stage its dimension uses at work (`STAGE_WORK`), and no batch or region failed: a stage that fell back
 to the CPU would compare equal and prove nothing. The test modes compare each chunk with the CPU inside the
-probe; their mismatches must be 0. The surface and the compact sections have no kernels for this version of
-the game (crates/horizon-gpu/src/proved.rs), so no run asks for them. The probe never runs the light: the GPU
-light is the server's (horizon-client-render), which `light` checks.
+probe; their mismatches must be 0. The probe never runs the light: the GPU light is the server's
+(horizon-client-render), which `light` checks.
 
 `light` runs the tick digest (tools/tick_digest.py) of a server build on the CPU, then with every GPU stage:
 the two must be identical tick by tick, blocks and light of every section included on its full lines, with
@@ -67,20 +67,22 @@ SEED = 12345
 EXE = ".exe" if os.name == "nt" else ""
 # The switches of the GPU stages (crates/horizon-gpu/src/lib.rs); settings such as HORIZON_GPU_DEVICE,
 # HORIZON_GPU_MEMORY_MB or HORIZON_GPU_CACHE pass through untouched.
-STAGES = ["HORIZON_GPU_DENSITY", "HORIZON_GPU_SURFACE", "HORIZON_GPU_SURFACE_TEST", "HORIZON_GPU_ORES",
-          "HORIZON_GPU_CAVES", "HORIZON_GPU_LIGHT", "HORIZON_GPU_SECTIONS", "HORIZON_GPU_BIOMES",
-          "HORIZON_GPU_GEODES"]
+STAGES = ["HORIZON_GPU_DENSITY", "HORIZON_GPU_SURFACE", "HORIZON_GPU_ORES", "HORIZON_GPU_CAVES",
+          "HORIZON_GPU_LIGHT", "HORIZON_GPU_SECTIONS", "HORIZON_GPU_BIOMES", "HORIZON_GPU_GEODES"]
 PROBE_GPU = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_ORES": "1", "HORIZON_GPU_GEODES": "1",
-             "HORIZON_GPU_CAVES": "1", "HORIZON_GPU_BIOMES": "1"}
+             "HORIZON_GPU_CAVES": "1", "HORIZON_GPU_BIOMES": "1", "HORIZON_GPU_SURFACE": "1",
+             "HORIZON_GPU_SECTIONS": "1"}
 # The test modes: every stage compared with the CPU inside the probe. The density's compares the densities
 # bit for bit and the aquifers' codes, and leaves every block to the CPU.
 PROBE_TEST = {"HORIZON_GPU_DENSITY": "test", "HORIZON_GPU_ORES": "test", "HORIZON_GPU_GEODES": "test",
               "HORIZON_GPU_CAVES": "test", "HORIZON_GPU_BIOMES": "test"}
-# The substances of the carved cells come from the GPU's aquifers, which the density's test mode does not
-# hand over: their comparison gets a run of its own.
-PROBE_CARVED = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_CAVES": "test"}
+# The substances of the carved cells and the walk of the columns (the surface) come from the GPU's aquifers,
+# which the density's test mode does not hand over: their comparison gets a run of its own.
+PROBE_CARVED = {"HORIZON_GPU_DENSITY": "wait", "HORIZON_GPU_CAVES": "test", "HORIZON_GPU_SURFACE": "test",
+                "HORIZON_GPU_SECTIONS": "test"}
 SERVER_GPU = {"HORIZON_GPU_DENSITY": "1", "HORIZON_GPU_ORES": "1", "HORIZON_GPU_CAVES": "1",
-              "HORIZON_GPU_LIGHT": "1", "HORIZON_GPU_BIOMES": "1"}
+              "HORIZON_GPU_LIGHT": "1", "HORIZON_GPU_BIOMES": "1", "HORIZON_GPU_SURFACE": "1",
+              "HORIZON_GPU_SECTIONS": "1"}
 # The last overworld zone is a deep frozen ocean with icebergs (the surface's frozen ocean extension)
 ZONES = [("overworld", "0,0,15,15"), ("overworld", "-1250,940,-1235,955"),
          ("overworld", "-320,-295,-305,-280"), ("overworld", "-3008,2492,-2993,2507"),
@@ -100,12 +102,18 @@ STAGE_WORK = {
                            ("test",)),
     "ores": (r"GPU ores: (\d+) batches", ("overworld",), ("gpu", "test")),
     "caves": (r"GPU caves: (\d+) batches", ("overworld", "the_nether", "the_end"), ("gpu", "test", "carved")),
+    # With the surface on the GPU too, the walk there reads them, and none comes back
     "carved substances": (r"GPU caves: .*?(\d+) with the GPU aquifer", ("overworld", "the_nether"),
-                          ("gpu", "carved")),
+                          ("carved",)),
+    "carved cells": (r"GPU surface: .*?(\d+) cells carved", ("overworld", "the_nether"), ("gpu", "carved")),
+    "surface": (r"GPU surface: (\d+) chunks", ("overworld", "the_nether"), ("gpu", "carved")),
+    "surface comparison": (r"(\d+) chunks compared with the CPU", ("overworld", "the_nether"), ("carved",)),
+    # Not the Nether: its noise covers half of its height, and its states come back as they are
+    "sections": (r"compact sections: (\d+) chunks", ("overworld",), ("gpu", "carved")),
     "biomes": (r"GPU biomes: [^;]*; (\d+) chunks from the GPU", ("overworld", "the_nether"), ("gpu", "test")),
 }
-# A batch that failed, or a chunk the density's test mode had nothing to compare with
-FAILED = re.compile(r"\b([1-9]\d*) (?:(?:blobs|batches|regions) failed|without an answer from the GPU)")
+# A batch that failed, a chunk the density's test mode had nothing to compare with, or a surface the CPU made
+FAILED = re.compile(r"\b([1-9]\d*) (?:(?:blobs|batches|regions) failed|without an answer from the GPU|CPU fallbacks)")
 
 
 def env_with(extra):

@@ -1508,7 +1508,7 @@
     "target": "lib",
     "test": "worldgen::generator::tests::f11_boxed_preset_chunks",
     "path": "crates/horizon-world/src/worldgen/generator.rs",
-    "reason": "requires CUDA, NVRTC, and prepared 26.3 resources (HORIZON_TEST_RESOURCES or HORIZON_RESOURCES); HORIZON_GPU_DENSITY=wait; optional HORIZON_GPU_BIOMES, HORIZON_GPU_SURFACE and HORIZON_GPU_SURFACE_TEST",
+    "reason": "requires CUDA, NVRTC, and prepared 26.4.1 resources (HORIZON_TEST_RESOURCES or HORIZON_RESOURCES); HORIZON_GPU_DENSITY=wait; optional HORIZON_GPU_BIOMES and HORIZON_GPU_SURFACE",
     "rationale": "Run by hand on a CUDA device with NVRTC: cargo test -p horizon-world --lib --features cuda -- --ignored --exact worldgen::generator::tests::f11_boxed_preset_chunks. Set the resource path and HORIZON_GPU_DENSITY=wait. The manual row excludes it from the ordinary world shard."
   },
   {

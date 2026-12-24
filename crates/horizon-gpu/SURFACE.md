@@ -1,8 +1,103 @@
-# Surface rules on the GPU: porting plan
+# The surface on the GPU (`HORIZON_GPU_SURFACE`)
 
-Minecraft 26.4 has no surface stage any more: one walk per column fills, dresses and carves
-(`material_stage::build_terrain_fused`). These kernels follow 26.3 and stay off, their test mode
-included (`src/proved.rs`). What follows describes them as they were.
+## Minecraft 26.4: the whole walk of a column
+
+Minecraft 26.4 has no surface stage any more: `ChunkTerrainBuilder.fillChunk`
+(`material_stage::build_terrain_fused`) walks each column once, from the top, and fills, dresses and
+carves it. Biomes and carving mask come before it, the heightmaps after it. The stage does that walk,
+and returns the final state of each block. Its order, which the kernels keep:
+
+1. The first free y of the 256 columns, from the fill alone. The slopes read these tops, before any
+   pillar; at the edge of the chunk a column stands for its missing neighbour.
+2. The pillar of an eroded badlands column, on the cells of the fill: solid cells like the others.
+3. The descent. Air clears `above` and `water`; the first fluid sets `water` and is written, with its
+   update mark; a solid cell counts in `above`, has the depth of its solid run, and takes the rule. No
+   answer leaves air.
+4. A solid cell of the carving mask whose block is not `#uncarvable` takes the aquifer's substance at
+   density 0, or stays if there is none. A removed cell with `above == 1` opens the surface; it stays
+   open through the cells of the mask that are air or fluid, and the next solid cell that stays, if the
+   rule gave dirt, takes the rule again with `above = 1` and the same depth and water.
+5. The icebergs of a frozen ocean column, which read what the walk left. Nothing is written in a cell of
+   the mask, but its draws are taken and its snow is counted.
+
+The rule itself is pure: Horizon's bands, runs and caches are only shortcuts, and the kernels evaluate
+the rule of each block.
+
+### Kernels
+
+On the stream of the chunk's codes (`GpuFinalDensity::chunk_blocks_surface`, `SurfaceGpu::enqueue`):
+
+- `kcv_cells` (aquifer.cu): per block, whether the mask carves it and the aquifer's code at density 0,
+  from the aquifer of the chunk's region. The mask is the cave batch's, already on the GPU
+  (`HORIZON_GPU_CAVES`: the stream waits for the batch's, and nothing of it comes back to the host), or
+  the CPU's words, uploaded.
+- `ksf_heads`: first free y, column scalars (depth, secondary noise, preliminary surface), pillar.
+- `ksf_descent`: slopes; `above`, depth and `water` by masks of 32 blocks.
+- `ksf_blocks`: one thread per block, the rule, then the carvers.
+- `ksf_restore`: the dirt that the carvers brought to the surface.
+- `ksf_icebergs`: one thread per column, its draws in order.
+- then the compact sections (SECTIONS.md), or the states.
+
+A state is on 30 bits; bit 31 marks a fluid that the aquifer schedules, in the fill or in a carved cell,
+bit 30 a fluid state that the rule wrote. `terrain.rs::fill_noise_states` writes them in the walk's order,
+with one list of post-processing marks per section. It writes no heightmap: the walk does not either, the
+terrain's post-step computes the six of them.
+
+### Variables and fallbacks
+
+- `HORIZON_GPU_SURFACE=1`, with `HORIZON_GPU_DENSITY` and its aquifers.
+- `HORIZON_GPU_SURFACE=test`: the CPU walks every chunk, and each is compared with the GPU's states: every
+  block, and the post-processing marks in order. The noises, draws, biome zoom and temperatures are
+  compared first, at 20,000 points. `HORIZON_GPU_SURFACE_TEST` is gone.
+- With `HORIZON_GPU_CAVES=test` the surface is only compared too: that mode leaves the chunk to the CPU.
+- The CPU keeps a dimension, with a line `GPU surface: staying on the CPU: ...`, for a rule that cannot be
+  translated (ore veins without graph roots or whose density ignores y, unknown noises), extension biomes
+  with a legacy random source or a fluid that is not water, a state above 30 bits, an ice with a fluid.
+  Chunks that blend with an older version, the End's plain end stone and the terrain a mod owns never come
+  here.
+- A chunk whose walk meets a condition or a mask that the GPU refuses goes through the CPU's walk, with the
+  GPU's codes and mask.
+
+The `GPU surface:` line gives the chunks, the fallbacks and those the GPU gave up, then the work: cells carved,
+dirt restored, cells of the pillars and of the icebergs; then the chunks compared and those that differ.
+
+### Checks (23/12/2026)
+
+Each chunk of `HORIZON_GPU_SURFACE=test` compared with the CPU's walk, blocks and marks, and each dump with the
+one of Minecraft 26.4.1's upstream build, which has no GPU:
+
+| Zones | Chunks compared | Cells carved | Dirt restored | Pillars | Icebergs | Differences |
+|---|---|---|---|---|---|---|
+| nine zones, three dimensions | 2,400 | 2,735,079 | 1,814 | 101,240 | 0 | 0 |
+| frozen ocean | 121 | 116,562 | 82 | 0 | 101,647 | 0 |
+| 44 far zones, to the border | 5,184 | 4,513,660 | 5,003 | 0 | 475,584 | 0 |
+| amplified, two seeds | 2,016 | 1,519,015 | 2,483 | 0 | 61,647 | 0 |
+| large biomes | 864 | 598,162 | 199 | 0 | 84,426 | 0 |
+
+No chunk went back to the CPU. The End takes no part: its surface is its own stone. Each kernel was then broken on
+purpose, one line at a time, and the test mode saw each of them: `kcv_cells`, `ksf_heads` (depth, pillar),
+`ksf_descent` (above, water, slopes), `ksf_blocks` (`#uncarvable`, marks), `ksf_restore`, `ksf_icebergs`.
+
+### CPU time on 26.4.1
+
+`chunkgen_bench`, 32 x 32 chunks, seed 12345, no decoration, no light, on a server that was also running games:
+median CPU milliseconds per chunk of three alternated runs. "Nine" is every other generation stage on the GPU,
+"eleven" adds the surface and the sections. The chunks' hashes were the same in every run.
+
+| Zone | Threads | Nine | Nine and the surface | Eleven |
+|---|---|---|---|---|
+| overworld 0,0 | 1 | 2.06 | 0.89 | 0.82 |
+| overworld 0,0 | 8 | 4.13 | 1.04 | 0.68 |
+| overworld 5000,-7000 | 1 | 2.62 | 0.94 | 0.76 |
+| overworld 5000,-7000 | 8 | 4.81 | 1.15 | 0.82 |
+| Nether 0,0 | 1 | 1.45 | 0.75 | 0.72 |
+| Nether 0,0 | 8 | 2.12 | 0.51 | 0.52 |
+
+The Nether never uses the compact sections, so its last two columns measure the same work.
+
+## Minecraft 26.3: how the kernels were first written
+
+What follows is the history of the 26.3 port, a stage of its own between the fill and the carvers.
 
 Goal: compute Horizon's surface step (`material_stage::build_columns`) on the GPU, bit for bit, and
 return the final state of each block of the chunk after filling and surface.

@@ -17,7 +17,9 @@
 //!
 //! The other stages have their own variables (`HORIZON_GPU_SURFACE`, `HORIZON_GPU_ORES`,
 //! `HORIZON_GPU_CAVES`, `HORIZON_GPU_LIGHT`, `HORIZON_GPU_SECTIONS`, `HORIZON_GPU_BIOMES`), whose
-//! `test` value (`HORIZON_GPU_SURFACE_TEST` for the surface) compares every chunk with the CPU.
+//! `test` value compares every chunk with the CPU. The surface is Minecraft 26.4's one walk per
+//! column: it takes the density's codes and the carving mask, and needs `HORIZON_GPU_DENSITY`; the
+//! sections are built from its states, and need `HORIZON_GPU_SURFACE`.
 //!
 //! Settings: `HORIZON_GPU_SYNC` (waiting: block by default, spin, yield, auto),
 //! `HORIZON_GPU_PRIORITY=0` (no priority for the critical path streams), `HORIZON_GPU_REGION` (side
@@ -179,7 +181,7 @@ fn context() -> Result<Arc<CudaContext>, String> {
 /// u32 words of a section in the output of `SurfaceGpu::enable_sections` (sections.cu, SC_STRIDE):
 /// a 5-word header, 128 states, 128 counters, 1024 data words.
 pub const SECTION_WORDS: usize = 5 + 2 * 128 + 1024;
-/// Post-processing marks per list at most in this output (beyond that: raw states, CPU).
+/// Post-processing marks at most in this output (beyond that: raw states, CPU).
 pub const SECTION_MARKS: usize = 2048;
 
 /// A critical path stream (a worker waits for its result: filling, surface, region): the GPU's
@@ -509,10 +511,11 @@ impl GpuFinalDensity {
     }
 
     /// `chunk_blocks` (`chunk_blocks_beard` with `beard`), then the chunk's surface on the same
-    /// stream: its codes do not go back through the host. Returns the chunk's skip and the outcome
-    /// of the surface: `Some(true)` final states in `states` (see `SurfaceGpu::chunk_states`),
-    /// `Some(false)` a condition that cannot be evaluated, `None` surface not computed (the chunk
-    /// then goes through the CPU surface).
+    /// stream: its codes do not go back through the host. The carving mask is `mask`, the CPU's, or
+    /// the one `caves` traces, whose cells then stay on the GPU unless `host_caves` (the CPU walks the
+    /// chunk too, to compare). Returns the chunk's skip and the outcome of the surface: `Some(true)`
+    /// final states in `states` (see `SurfaceGpu`), `Some(false)` a condition or a mask that the GPU
+    /// refuses, `None` surface not computed (the chunk then goes through the CPU's walk).
     #[allow(clippy::too_many_arguments)]
     pub fn chunk_blocks_surface(
         &self,
@@ -523,7 +526,9 @@ impl GpuFinalDensity {
         sg: &SurfaceGpu,
         biomes: &[u16],
         states: &mut [u32],
+        mask: Option<CpuMask<'_>>,
         mut caves: Option<&mut CaveJob>,
+        host_caves: bool,
         mut sections: Option<&mut Vec<u32>>,
     ) -> (Option<i32>, Option<bool>) {
         let with_sections = sections.is_some();
@@ -533,55 +538,67 @@ impl GpuFinalDensity {
         if m.aq.is_none() {
             return (None, None);
         }
-        let simple = |out: &mut [i8], caves: Option<&mut CaveJob>| match beard {
-            Some(b) => m.chunk_codes_beard(chunk_x, chunk_z, b, out, None, caves),
-            None => m.chunk_codes(chunk_x, chunk_z, out, None, caves),
-        };
+        let codes =
+            |out: &mut [i8], follow_up: Option<FollowUp<'_>>, caves: Option<&mut CaveJob>| {
+                match beard {
+                    Some(b) => m.chunk_codes_beard(chunk_x, chunk_z, b, out, follow_up, caves),
+                    None => m.chunk_codes(chunk_x, chunk_z, out, follow_up, caves),
+                }
+            };
         if !sg.eligible_chunk(chunk_x, chunk_z)
             || states.len() != out.len()
             || out.len() != 256 * sg.height as usize
             || biomes.len() != sg.biome_count()
         {
-            return (simple(out, caves), None);
+            return (codes(out, None, caves), None);
         }
         let Ok(mut res) = sg.resource() else {
-            return (simple(out, caves), None);
+            return (codes(out, None, caves), None);
         };
         let t = Instant::now();
         let mut issue: Option<Result<Arc<RegionSurface>, String>> = None;
-        let mut follow_up = |st: &Arc<CudaStream>, cd: &CudaSlice<i8>| {
+        let mut follow_up = |st: &Arc<CudaStream>,
+                             cd: &CudaSlice<i8>,
+                             aq: &caves::AquiferRegion<'_>,
+                             job: Option<&CaveJob>| {
             issue = Some(sg.enqueue(
                 &mut res,
                 st,
-                Some(cd),
-                chunk_x,
-                chunk_z,
+                cd,
+                aq,
+                (mask, job),
+                [chunk_x, chunk_z],
                 biomes,
                 with_sections,
             ));
         };
-        let skip = match beard {
-            Some(b) => {
-                m.chunk_codes_beard(chunk_x, chunk_z, b, out, Some(&mut follow_up), caves.take())
-            }
-            None => m.chunk_codes(chunk_x, chunk_z, out, Some(&mut follow_up), caves.take()),
-        };
+        if let Some(job) = caves.as_deref_mut() {
+            job.on_gpu_only = mask.is_none() && !host_caves;
+        }
+        let skip = codes(out, Some(&mut follow_up), caves.as_deref_mut());
         // The codes' stream was waited for by chunk_codes: the states have arrived
         let surface = match (skip, issue) {
             (Some(_), Some(Ok(_region))) => {
                 let readback = sg.read_back(&mut res, states, sections.take());
-                sg.put_back(res, readback.is_ok(), t);
+                sg.put_back(res, &readback, t);
                 readback.ok()
             }
             (_, Some(Err(e))) => {
                 static REPORTED: OnceLock<()> = OnceLock::new();
                 if REPORTED.set(()).is_ok() {
                     log::error!("GPU surface: chunk {chunk_x} {chunk_z}: {e}");
+                    eprintln!("GPU surface: chunk {chunk_x} {chunk_z}: {e}");
                 }
                 None
             }
             _ => None,
         };
+        // A walk of the CPU reads the mask and its cells
+        if surface != Some(true)
+            && let Some(job) = caves
+        {
+            job.on_gpu_only = false;
+        }
         (skip, surface)
     }
 
@@ -900,6 +917,8 @@ struct Aquifers {
     beard: CudaFunction,
     /// Substance of the carved cells (caves)
     caves: CudaFunction,
+    /// The same, cell by cell, for the surface's walk
+    carved: CudaFunction,
     /// Vanilla's beard kernel (24 x 24 x 24)
     kernel: CudaSlice<f32>,
     positional: (u64, u64),
@@ -910,6 +929,15 @@ struct Aquifers {
 }
 
 type Launch = (CudaFunction, usize, usize);
+
+/// What follows a chunk's codes on their stream (`GpuFinalDensity::chunk_blocks_surface`): the
+/// stream, the codes, the aquifer of the chunk's region and its cave batch.
+type FollowUp<'a> = &'a mut dyn FnMut(
+    &Arc<CudaStream>,
+    &CudaSlice<i8>,
+    &caves::AquiferRegion<'_>,
+    Option<&CaveJob>,
+);
 
 struct Engine {
     domain: BoxedDensityDomain,
@@ -1121,6 +1149,7 @@ impl Engine {
                 Some(Aquifers {
                     beard: g("kbeard_chunk")?,
                     caves: g("kcv_substance")?,
+                    carved: g("kcv_cells")?,
                     kernel,
                     surface: g("kaq_surface")?,
                     cells: g("kaq_cells")?,
@@ -1403,7 +1432,7 @@ impl Engine {
         cx: i32,
         cz: i32,
         out: &mut [i8],
-        mut follow_up: Option<&mut dyn FnMut(&Arc<CudaStream>, &CudaSlice<i8>)>,
+        mut follow_up: Option<FollowUp<'_>>,
         caves: Option<&mut CaveJob>,
     ) -> Option<i32> {
         if self.broken.load(Relaxed)
@@ -1421,7 +1450,17 @@ impl Engine {
         }
         let region = self.region((rx, rz));
         let result = self.resource().and_then(|mut res| {
-            let rr = self.copy_codes(&region, rx, rz, lx, lz, &mut res, out, follow_up.take());
+            let rr = self.copy_codes(
+                &region,
+                rx,
+                rz,
+                lx,
+                lz,
+                &mut res,
+                out,
+                follow_up.take(),
+                caves.as_deref(),
+            );
             self.pool.lock().unwrap().push(res);
             rr
         });
@@ -1458,7 +1497,7 @@ impl Engine {
         cz: i32,
         beard: &Beardifier,
         out: &mut [i8],
-        mut follow_up: Option<&mut dyn FnMut(&Arc<CudaStream>, &CudaSlice<i8>)>,
+        mut follow_up: Option<FollowUp<'_>>,
         caves: Option<&mut CaveJob>,
     ) -> Option<i32> {
         static NO_BEARD: OnceLock<bool> = OnceLock::new();
@@ -1569,8 +1608,10 @@ impl Engine {
                     .arg(&aq.sea);
                 unsafe { b.launch(config(self.n_chunk)) }.ctx("chunk a structures")?;
                 // The chunk's surface right after, on the same stream
-                if let Some(s) = follow_up.take() {
-                    s(&st, &res.buf_codes);
+                if let Some(s) = follow_up.take()
+                    && let Some(aq) = self.aquifer_region(data, lx, lz)
+                {
+                    s(&st, &res.buf_codes, &aq, caves.as_deref());
                 }
                 st.memcpy_dtoh(&res.buf_codes, &mut res.host_codes)
                     .ctx("code readback")?;
@@ -1626,7 +1667,8 @@ impl Engine {
         lz: i32,
         res: &mut Resources,
         out: &mut [i8],
-        follow_up: Option<&mut dyn FnMut(&Arc<CudaStream>, &CudaSlice<i8>)>,
+        follow_up: Option<FollowUp<'_>>,
+        caves: Option<&CaveJob>,
     ) -> Result<i32, String> {
         let data = self.data(region, rx, rz, res)?;
         let (aq, codes) = match (&self.aq, &data.codes) {
@@ -1644,8 +1686,10 @@ impl Engine {
             .arg(&h);
         unsafe { b.launch(config(self.n_chunk)) }.ctx("code copy")?;
         // The chunk's surface right after, on the same stream
-        if let Some(s) = follow_up {
-            s(&res.stream, &res.buf_codes);
+        if let Some(s) = follow_up
+            && let Some(aq) = self.aquifer_region(data, lx, lz)
+        {
+            s(&res.stream, &res.buf_codes, &aq, caves);
         }
         res.stream
             .memcpy_dtoh(&res.buf_codes, &mut res.host_codes)
@@ -1665,32 +1709,45 @@ impl Engine {
         Ok(data.skips[(lz * self.r + lx) as usize])
     }
 
-    /// Enqueues on a cave batch's stream the substance of its cells, with the region's aquifer.
-    fn caves_substance(&self, region: &Arc<Region>, lx: i32, lz: i32, job: &mut CaveJob) {
-        let (Some(aq), Some(Ok(d))) = (&self.aq, region.data.get()) else {
-            return;
-        };
-        let Some(cell_grid) = &d.cells else {
-            return;
-        };
-        let skip = d.skips[(lz * self.r + lx) as usize];
-        let guard: Arc<dyn std::any::Any + Send + Sync> = region.clone();
-        let aqr = caves::AquiferRegion {
+    /// The aquifer of a region's chunk, for the kernels that ask it for carved cells.
+    fn aquifer_region<'a>(
+        &'a self,
+        data: &'a RegionData,
+        lx: i32,
+        lz: i32,
+    ) -> Option<caves::AquiferRegion<'a>> {
+        let (aq, cells) = (self.aq.as_ref()?, data.cells.as_ref()?);
+        Some(caves::AquiferRegion {
             f: &aq.caves,
-            p: &cell_grid.p,
-            st: &cell_grid.st,
-            grid: cell_grid.grid,
-            skip,
+            carved: &aq.carved,
+            p: &cells.p,
+            st: &cells.st,
+            grid: cells.grid,
+            skip: data.skips[(lz * self.r + lx) as usize],
             sea: aq.sea,
+        })
+    }
+
+    /// Enqueues on a cave batch's stream the substance of its cells, with the region's aquifer,
+    /// unless the chunk's surface alone reads the batch.
+    fn caves_substance(&self, region: &Arc<Region>, lx: i32, lz: i32, job: &mut CaveJob) {
+        if job.on_gpu_only {
+            return;
+        }
+        let Some(Ok(data)) = region.data.get() else {
+            return;
         };
-        if let Err(e) = job.enqueue_substance(aqr, guard) {
+        let Some(aq) = self.aquifer_region(data, lx, lz) else {
+            return;
+        };
+        let guard: Arc<dyn std::any::Any + Send + Sync> = region.clone();
+        if let Err(e) = job.enqueue_substance(aq, guard) {
             static REPORTED: OnceLock<()> = OnceLock::new();
             if REPORTED.set(()).is_ok() {
                 log::error!("GPU caves: substance: {e}");
             }
         }
     }
-
     fn region(&self, key: (i32, i32)) -> Arc<Region> {
         let mut c = self.cache.lock().unwrap();
         c.clock += 1;
@@ -2203,7 +2260,7 @@ pub fn surface_s2_check(
     zoom_seed: i64,
     points: &[[i32; 3]],
     biomes: &[(f32, bool)],
-    sea_level: i32,
+    cooling_start: i32,
     height: &horizon_core::noise::SimplexNoise,
     freeze: &horizon_core::noise::NoiseStack,
     info: &horizon_core::noise::SimplexNoise,
@@ -2245,7 +2302,7 @@ pub fn surface_s2_check(
             .arg(&nb)
             .arg(&mut t)
             .arg(&ni)
-            .arg(&sea_level);
+            .arg(&cooling_start);
         unsafe { b.launch(config((n * biomes.len()).max(1))) }.ctx("temperatures")?;
     }
     st.synchronize().ctx("S2 milestone")?;
@@ -2329,7 +2386,7 @@ pub enum SurfaceCondition {
     },
     Not(usize),
 }
-/// Everything a world's surface uses (S3 milestone).
+/// Everything a world's surface uses.
 pub struct SurfaceSetup<'a> {
     pub rules: Vec<SurfaceRule>,
     pub conditions: Vec<SurfaceCondition>,
@@ -2351,18 +2408,43 @@ pub struct SurfaceSetup<'a> {
     ),
     pub zoom_seed: i64,
     pub sea_level: i32,
+    /// The highest y at which a biome keeps its own temperature (`snow_line`, which a mod may
+    /// replace).
+    pub cooling_start: i32,
     pub min_y: i32,
     pub height: i32,
-    /// The level whose biomes `chunk_states` is given; the noise may cover less of it (the
-    /// Nether's noise covers 128 of its 256 blocks).
+    /// The level whose biomes the walk is given; the noise may cover less of it (the Nether's noise
+    /// covers 128 of its 256 blocks).
     pub biome_min_y: i32,
     pub biome_height: i32,
-    /// Eroded badlands pillars and icebergs (S4 milestone); `None`: columns without extensions.
+    /// Eroded badlands pillars and icebergs; `None`: columns without extensions. Their water is the
+    /// default fluid.
     pub extensions: Option<SurfaceExtensions<'a>>,
     /// The fill states per code (& 3): default block, air, default fluid, lava.
     pub fill_states: [u32; 4],
-    /// The fluid states the rule can write (swamp water): post-processing marks.
-    pub fluid_states: Vec<u32>,
+    pub classes: SurfaceClasses,
+}
+/// What the walk asks of the states it can write: those of the rule, and of the fill for `air` and
+/// `water`.
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceClasses {
+    /// States with a fluid (swamp water), marked for post-processing where the rule writes them.
+    pub fluid: Vec<u32>,
+    /// `#uncarvable`: the carvers leave them.
+    pub uncarvable: Vec<u32>,
+    /// Dirt: the rule is applied again where the carvers bring it to the surface.
+    pub dirt: Vec<u32>,
+    /// Air and the states of the water block, which the icebergs replace.
+    pub air: Vec<u32>,
+    pub water: Vec<u32>,
+}
+/// A chunk's carving mask from the CPU (`CarvingMask::words`, up to its last carved cell), and the y
+/// it covers.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuMask<'a> {
+    pub words: &'a [u64],
+    pub min_y: i32,
+    pub max_y: i32,
 }
 /// The surface extensions (Horizon's `material_extensions.rs`).
 pub struct SurfaceExtensions<'a> {
@@ -2372,7 +2454,6 @@ pub struct SurfaceExtensions<'a> {
     /// badlands_surface, badlands_pillar, badlands_pillar_roof, iceberg_surface, iceberg_pillar,
     /// iceberg_pillar_roof.
     pub noises: [&'a dyn horizon_core::noise::Noise; 6],
-    pub default_block: u32,
     pub packed_ice: u32,
     pub snow: u32,
 }
@@ -2456,10 +2537,10 @@ impl Volume {
 struct SurfaceResources {
     st: Arc<CudaStream>,
     pl: CudaSlice<f32>,
-    cd: CudaSlice<i8>,
     bd: CudaSlice<u16>,
-    /// Iceberg blocks (state + 1).
-    ice: CudaSlice<u32>,
+    /// The CPU's carving mask, and per block the carved cells and their substance (kcv_cells).
+    mask: CudaSlice<u64>,
+    carve: CudaSlice<i8>,
     /// Per block: above, below, water; per column: 10 integers (ksf_heads) and the secondary noise.
     meta: CudaSlice<i32>,
     coli: CudaSlice<i32>,
@@ -2468,17 +2549,19 @@ struct SurfaceResources {
     err: CudaSlice<i32>,
     host: crate::cuda::driver::PinnedHostSlice<u32>,
     host_err: crate::cuda::driver::PinnedHostSlice<i32>,
-    /// Compact sections, heightmaps, marks and error (`enable_sections`)
+    /// Compact sections, marks and error (`enable_sections`)
     sec: CudaSlice<u32>,
     host_sec: crate::cuda::driver::PinnedHostSlice<u32>,
-    /// Marks of each column (ksec_heights for ksec_marks)
+    /// Marks of each column (ksec_counts for ksec_marks)
     nm: CudaSlice<u32>,
 }
-/// Building the compact sections of the fill (`SurfaceGpu::enable_sections`).
+/// Integers of a surface call's status: its errors, then its work (`SurfaceStats::work`).
+const SURFACE_STATUS: usize = 5;
+/// Building the compact sections of the terrain (`SurfaceGpu::enable_sections`).
 struct SectionsGpu {
     _module: Arc<crate::cuda::driver::CudaModule>,
     k_sections: CudaFunction,
-    k_heights: CudaFunction,
+    k_counts: CudaFunction,
     k_marks: CudaFunction,
     flags: CudaSlice<u8>,
     nflags: u32,
@@ -2491,21 +2574,30 @@ struct SurfaceStats {
     chunks: AtomicU64,
     ns: AtomicU64,
     fallbacks: AtomicU64,
+    /// Chunks whose walk met a condition or a mask the GPU refuses, among the fallbacks
+    refused: AtomicU64,
+    /// Cells the carvers removed, dirt restored under them, cells of the pillars and the icebergs
+    work: [AtomicU64; SURFACE_STATUS - 1],
+    /// HORIZON_GPU_SURFACE=test: chunks compared with the CPU's walk, chunks that differ
+    compared: AtomicU64,
+    differing: AtomicU64,
     /// Compact sections: chunks placed, fallen back to raw states, mismatches with the CPU (test
     /// mode)
     sections: AtomicU64,
     sections_fallbacks: AtomicU64,
     sections_mismatches: AtomicU64,
-    /// HORIZON_GPU_SURFACE_PROFILE: veins, preliminary surface, columns, blocks, uploads and
+    /// HORIZON_GPU_SURFACE_PROFILE: regions, carved cells, columns, blocks, uploads, sections and
     /// readback (ns)
     phases: [AtomicU64; 5],
 }
 
-/// A world's surface on the GPU: final states of a chunk after filling and surface.
+/// A world's surface on the GPU: the final states of a chunk's terrain, as Minecraft 26.4's one walk
+/// per column leaves them (`build_terrain_fused`): the fill, the surface rule, the carvers, the
+/// pillars and the icebergs (`GpuFinalDensity::chunk_blocks_surface`).
 ///
-/// Its kernels are Minecraft 26.3's, where the surface is a stage of its own between the fill and
-/// the carvers. 26.4 has one walk per column for the three (`build_terrain_fused`): `proved` keeps
-/// this off, `test` included. Its volumes and grids follow 26.4's flat order all the same.
+/// In the volume's flat order, (z + x * 16) * height + y: the state on 30 bits, bit 31 where the
+/// aquifer schedules a fluid update (in the fill or in a carved cell), bit 30 where the rule writes a
+/// fluid state.
 pub struct SurfaceGpu {
     domain: BoxedDensityDomain,
     ctx: Arc<CudaContext>,
@@ -2513,8 +2605,12 @@ pub struct SurfaceGpu {
     k_heads: CudaFunction,
     k_descent: CudaFunction,
     k_blocks: CudaFunction,
+    k_restore: CudaFunction,
+    /// None without the biomes of the icebergs
+    k_icebergs: Option<CudaFunction>,
     volumes: Vec<Volume>,
     level: Volume,
+    min_y: i32,
     height: i32,
     biome_height: i32,
     pool: Mutex<Vec<SurfaceResources>>,
@@ -2527,6 +2623,8 @@ pub struct SurfaceGpu {
     vlo: i32,
     vh: i32,
     sections: OnceLock<Option<SectionsGpu>>,
+    /// HORIZON_GPU_SURFACE_PROFILE: each phase is waited for and timed
+    profile: bool,
 }
 /// The preliminary surface of a region (y = 0 plane, by x then z, on the host) and the densities of
 /// its veins (on the GPU: one grid per root, at ((x * SF_VR) + z) * SF_VH + y - SF_VLO).
@@ -2542,23 +2640,33 @@ struct Regions {
 }
 impl Drop for SurfaceGpu {
     fn drop(&mut self) {
-        if let Some(n) = std::num::NonZero::new(self.stats.chunks.load(Relaxed)) {
+        let chunks = self.stats.chunks.load(Relaxed);
+        // Also when every chunk went back to the CPU: that is when the line is needed most
+        if chunks + self.stats.fallbacks.load(Relaxed) > 0 {
+            let n = chunks.max(1);
             eprintln!(
-                "GPU surface: {n} chunks ({} us per call on average), {} CPU fallbacks; compact sections: {} chunks, {} through raw states, {} mismatches with the CPU (test mode)",
+                "GPU surface: {chunks} chunks ({} us per call on average), {} CPU fallbacks ({} given up by the GPU); {} cells carved, {} dirt restored, {} cells of pillars, {} of icebergs; {} chunks compared with the CPU, {} differ; compact sections: {} chunks, {} through raw states, {} mismatches with the CPU (test mode)",
                 self.stats.ns.load(Relaxed) / n / 1000,
                 self.stats.fallbacks.load(Relaxed),
+                self.stats.refused.load(Relaxed),
+                self.stats.work[0].load(Relaxed),
+                self.stats.work[1].load(Relaxed),
+                self.stats.work[2].load(Relaxed),
+                self.stats.work[3].load(Relaxed),
+                self.stats.compared.load(Relaxed),
+                self.stats.differing.load(Relaxed),
                 self.stats.sections.load(Relaxed),
                 self.stats.sections_fallbacks.load(Relaxed),
                 self.stats.sections_mismatches.load(Relaxed),
             );
-            if std::env::var_os("HORIZON_GPU_SURFACE_PROFILE").is_some() {
+            if self.profile {
                 let p = self
                     .stats
                     .phases
                     .each_ref()
                     .map(|a| a.load(Relaxed) / n / 1000);
                 eprintln!(
-                    "GPU surface: per chunk, veins {} us, preliminary surface {} us, columns {} us, blocks {} us, uploads and readback {} us",
+                    "GPU surface: per chunk, veins and preliminary surface {} us, carved cells {} us, columns {} us, blocks {} us, uploads, sections and readback {} us",
                     p[0], p[1], p[2], p[3], p[4]
                 );
             }
@@ -2594,6 +2702,13 @@ impl SurfaceGpu {
         let k_heads = module.load_function("ksf_heads").ctx("ksf_heads")?;
         let k_descent = module.load_function("ksf_descent").ctx("ksf_descent")?;
         let k_blocks = module.load_function("ksf_blocks").ctx("ksf_blocks")?;
+        let k_restore = module.load_function("ksf_restore").ctx("ksf_restore")?;
+        let k_icebergs = setup
+            .extensions
+            .as_ref()
+            .filter(|e| !e.frozen_oceans.is_empty())
+            .map(|_| module.load_function("ksf_icebergs").ctx("ksf_icebergs"))
+            .transpose()?;
         let mut volumes = Vec::new();
         for v in prog.volumes {
             volumes.push(Volume::load(&ctx, arch, v)?);
@@ -2610,8 +2725,11 @@ impl SurfaceGpu {
             k_heads,
             k_descent,
             k_blocks,
+            k_restore,
+            k_icebergs,
             volumes,
             level,
+            min_y: setup.min_y,
             height: setup.height,
             biome_height: setup.biome_height,
             pool: Mutex::new(Vec::new()),
@@ -2621,12 +2739,13 @@ impl SurfaceGpu {
             vlo: prog.veins_y.0,
             vh: prog.veins_y.1,
             sections: OnceLock::new(),
+            profile: std::env::var_os("HORIZON_GPU_SURFACE_PROFILE").is_some(),
         })
     }
-    /// HORIZON_GPU_SECTIONS: the GPU also builds the compact sections of the fill, its heightmaps
-    /// and its marks (sections.cu), which `fill_noise_sections` places as they are. `flags`: per
-    /// state, 1 air, 2 fluid, 4 blocks motion (`TerrainChunk::section_flags`); `test`: the states
-    /// come back too, for comparison. Once per dimension; false if the module does not load.
+    /// HORIZON_GPU_SECTIONS: the GPU also builds the compact sections of the terrain and its marks
+    /// (sections.cu), which `fill_noise_sections` places as they are. `flags`: per state, 1 air, 2
+    /// fluid (`TerrainChunk::section_flags`); `test`: the states come back too, for comparison.
+    /// Once per dimension; false if the module does not load.
     pub fn enable_sections(&self, flags: &[u8], air: u32, test: bool) -> bool {
         self.sections
             .get_or_init(|| {
@@ -2644,7 +2763,7 @@ impl SurfaceGpu {
                     st.synchronize().ctx("state flags")?;
                     Ok(SectionsGpu {
                         k_sections: module.load_function("ksec_sections").ctx("ksec_sections")?,
-                        k_heights: module.load_function("ksec_heights").ctx("ksec_heights")?,
+                        k_counts: module.load_function("ksec_counts").ctx("ksec_counts")?,
                         k_marks: module.load_function("ksec_marks").ctx("ksec_marks")?,
                         _module: module,
                         flags: flags_d,
@@ -2670,10 +2789,15 @@ impl SurfaceGpu {
     pub fn note_sections_mismatch(&self) {
         self.stats.sections_mismatches.fetch_add(1, Relaxed);
     }
-    /// u32 words of a chunk's section output: `SECTION_WORDS` per section, 512 heights (ocean then
-    /// surface), 2 counters and 2 x `SECTION_MARKS` marks, then the error word.
+    /// u32 words of a chunk's section output: `SECTION_WORDS` per section, the number of marks and
+    /// `SECTION_MARKS` marks, then the error word.
     pub fn sections_len(&self) -> usize {
-        (self.height as usize / 16) * SECTION_WORDS + 512 + 2 + 2 * SECTION_MARKS + 1
+        (self.height as usize / 16) * SECTION_WORDS + 1 + SECTION_MARKS + 1
+    }
+    /// Test mode: a chunk whose states were compared with the CPU's walk.
+    pub fn note_compared(&self, same: bool) {
+        self.stats.compared.fetch_add(1, Relaxed);
+        self.stats.differing.fetch_add(u64::from(!same), Relaxed);
     }
     /// Region (rx, rz): preliminary surface and veins, computed at the first chunk that asks for
     /// it.
@@ -2722,13 +2846,14 @@ impl SurfaceGpu {
         })
         .clone()
     }
+    /// Whether the walk of this chunk reads nothing near the box of a mod's density nodes.
     pub fn eligible_chunk(&self, cx: i32, cz: i32) -> bool {
         self.domain.is_empty()
             || (boxed_density::region(&self.domain, cx, cz, codegen::LEVEL_R, false)
                 && boxed_density::chunk_neighbours(&self.domain, cx, cz))
     }
 
-    /// Number of biomes `chunk_states` expects: the quarts of the 3 x 3 chunks around the chunk.
+    /// Number of biomes the walk expects: the quarts of the 3 x 3 chunks around the chunk.
     pub fn biome_count(&self) -> usize {
         9 * 16 * (self.biome_height as usize / 4)
     }
@@ -2753,20 +2878,20 @@ impl SurfaceGpu {
         let st = priority_stream(&self.ctx)?;
         let res = SurfaceResources {
             pl: st.alloc_zeros::<f32>(256).ctx("preliminary surface")?,
-            cd: st.alloc_zeros::<i8>(n).ctx("codes")?,
             bd: st.alloc_zeros::<u16>(self.biome_count()).ctx("biomes")?,
-            ice: st.alloc_zeros::<u32>(n).ctx("icebergs")?,
+            mask: st.alloc_zeros::<u64>(CAVE_MASK_WORDS).ctx("carving mask")?,
+            carve: st.alloc_zeros::<i8>(n).ctx("carved cells")?,
             meta: st.alloc_zeros::<i32>(3 * n).ctx("descent")?,
             coli: st.alloc_zeros::<i32>(10 * 256).ctx("columns")?,
             cold: st.alloc_zeros::<f64>(256).ctx("columns")?,
             end: st.alloc_zeros::<u32>(n).ctx("final states")?,
-            err: st.alloc_zeros::<i32>(1).ctx("error")?,
+            err: st.alloc_zeros::<i32>(SURFACE_STATUS).ctx("status")?,
             // Ordinary pinned memory (cudarc's default, write-combined, is slow to read back)
             host: unsafe { self.ctx.alloc_pinned_with_flags::<u32>(n, 0) }.ctx("host buffer")?,
-            host_err: unsafe { self.ctx.alloc_pinned_with_flags::<i32>(1, 0) }
+            host_err: unsafe { self.ctx.alloc_pinned_with_flags::<i32>(SURFACE_STATUS, 0) }
                 .ctx("host buffer")?,
             sec: st.alloc_zeros::<u32>(self.sections_len()).ctx("sections")?,
-            nm: st.alloc_zeros::<u32>(512).ctx("column marks")?,
+            nm: st.alloc_zeros::<u32>(256).ctx("column marks")?,
             host_sec: unsafe {
                 self.ctx
                     .alloc_pinned_with_flags::<u32>(self.sections_len(), 0)
@@ -2781,47 +2906,20 @@ impl SurfaceGpu {
         res.st.synchronize().ctx("surface buffers")?;
         Ok(res)
     }
-    /// The chunk's final states (fill then surface, extensions included) in fill_noise order: the
-    /// state on 30 bits, bit 31 when the fill schedules a fluid update (code + 4 on water or lava),
-    /// bit 30 when the surface writes a fluid state there. `codes`: the codes of the GPU fill;
-    /// `biomes`: the quarts of the 3 x 3 chunks (dz then dx from -1 to +1, each chunk by sections).
-    /// `Ok(false)`: a condition could not be evaluated, the chunk must go through the CPU.
-    /// `GpuFinalDensity::chunk_blocks_surface` does the same without sending the codes back to the
-    /// GPU.
-    pub fn chunk_states(
-        &self,
-        chunk_x: i32,
-        chunk_z: i32,
-        codes: &[i8],
-        biomes: &[u16],
-        out: &mut [u32],
-    ) -> Result<bool, String> {
-        let n = 256 * self.height as usize;
-        if codes.len() != n || out.len() != n || biomes.len() != self.biome_count() {
-            return Err("unexpected sizes".into());
-        }
-        let t = Instant::now();
-        let mut res = self.resource()?;
-        let st = res.st.clone();
-        let r = (|| {
-            st.memcpy_htod(codes, &mut res.cd).ctx("codes")?;
-            let _region = self.enqueue(&mut res, &st, None, chunk_x, chunk_z, biomes, false)?;
-            st.synchronize().ctx("surface wait")?;
-            self.read_back(&mut res, out, None)
-        })();
-        self.put_back(res, r.is_ok(), t);
-        r
-    }
-    /// The chunk's surface queued on `st`, after the kernel that writes its codes there (`cd`,
-    /// otherwise the codes already uploaded into `res`). The states are read by `read_back` once
-    /// `st` is waited for; the returned region must stay alive until then.
+    /// The chunk's walk queued on `st`, after the kernel that writes its codes there (`cd`), with the
+    /// aquifer of its region and its carving mask: the CPU's, or the batch's, which its own stream
+    /// traces. `biomes`: the quarts of the 3 x 3 chunks (dz then dx from -1 to +1, each chunk by
+    /// sections). The states are read by `read_back` once `st` is waited for; the returned region must
+    /// stay alive until then.
+    #[allow(clippy::too_many_arguments)]
     fn enqueue(
         &self,
         res: &mut SurfaceResources,
         st: &Arc<CudaStream>,
-        cd: Option<&CudaSlice<i8>>,
-        chunk_x: i32,
-        chunk_z: i32,
+        cd: &CudaSlice<i8>,
+        aq: &caves::AquiferRegion<'_>,
+        (mask, job): (Option<CpuMask<'_>>, Option<&CaveJob>),
+        [chunk_x, chunk_z]: [i32; 2],
         biomes: &[u16],
         sections: bool,
     ) -> Result<Arc<RegionSurface>, String> {
@@ -2829,10 +2927,9 @@ impl SurfaceGpu {
             return Err("surface footprint intersects a native density box".into());
         }
         let n = 256 * self.height as usize;
-        let profile = cd.is_none() && std::env::var_os("HORIZON_GPU_SURFACE_PROFILE").is_some();
         let mut t = Instant::now();
         let mut phase = |k: usize| -> Result<(), String> {
-            if profile {
+            if self.profile {
                 st.synchronize().ctx("profile")?;
                 self.stats.phases[k].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
                 t = Instant::now();
@@ -2852,21 +2949,44 @@ impl SurfaceGpu {
         }
         st.memcpy_htod(&pl[..], &mut res.pl)
             .ctx("preliminary surface")?;
-        phase(1)?;
         st.memcpy_htod(biomes, &mut res.bd).ctx("biomes")?;
-        st.memset_zeros(&mut res.err).ctx("error")?;
+        st.memset_zeros(&mut res.err).ctx("status")?;
         phase(4)?;
-        st.memset_zeros(&mut res.ice).ctx("icebergs")?;
+        // The carved cells: the mask's bits, and the aquifer's substance of each
+        let chunk = (chunk_x * 16, chunk_z * 16, self.min_y, self.height);
+        match (mask, job) {
+            (Some(m), _) => {
+                // The mask's words stop at its last carved cell
+                let height = m.max_y - m.min_y + 1;
+                let total = (256 * height as usize).div_ceil(64);
+                if total.max(m.words.len()) > CAVE_MASK_WORDS {
+                    return Err(format!("a carving mask of {height} blocks"));
+                }
+                st.memset_zeros(&mut res.mask).ctx("carving mask")?;
+                if !m.words.is_empty() {
+                    st.memcpy_htod(m.words, &mut res.mask.slice_mut(0..m.words.len()))
+                        .ctx("carving mask")?;
+                }
+                let view = res.mask.slice(0..total);
+                aq.launch_carved(
+                    st,
+                    (&view, total, 0),
+                    (m.min_y, height),
+                    (&mut res.carve, &mut res.err),
+                    chunk,
+                )?;
+            }
+            (None, Some(job)) => {
+                job.launch_carved(aq, st, (&mut res.carve, &mut res.err), chunk)?;
+            }
+            (None, None) => return Err("no carving mask".into()),
+        }
+        phase(1)?;
         st.memset_zeros(&mut res.meta).ctx("descent")?;
-        let cd: &CudaSlice<i8> = match cd {
-            Some(c) => c,
-            None => &res.cd,
-        };
         let mut b = st.launch_builder(&self.k_heads);
         b.arg(cd)
             .arg(&res.bd)
             .arg(&res.pl)
-            .arg(&mut res.ice)
             .arg(&mut res.coli)
             .arg(&mut res.cold)
             .arg(&mut res.err)
@@ -2880,9 +3000,9 @@ impl SurfaceGpu {
         phase(2)?;
         let mut b = st.launch_builder(&self.k_blocks);
         b.arg(cd)
+            .arg(&mut res.carve)
             .arg(&res.bd)
             .arg(&region.veins)
-            .arg(&res.ice)
             .arg(&res.meta)
             .arg(&res.coli)
             .arg(&res.cold)
@@ -2893,6 +3013,30 @@ impl SurfaceGpu {
             .arg(&ox)
             .arg(&oz);
         unsafe { b.launch(config(n)) }.ctx("surface blocks")?;
+        let mut b = st.launch_builder(&self.k_restore);
+        b.arg(&res.carve)
+            .arg(&res.bd)
+            .arg(&region.veins)
+            .arg(&res.meta)
+            .arg(&res.coli)
+            .arg(&res.cold)
+            .arg(&mut res.end)
+            .arg(&mut res.err)
+            .arg(&chunk_x)
+            .arg(&chunk_z)
+            .arg(&ox)
+            .arg(&oz);
+        unsafe { b.launch(config(n)) }.ctx("restored dirt")?;
+        if let Some(k) = &self.k_icebergs {
+            let mut b = st.launch_builder(k);
+            b.arg(&res.carve)
+                .arg(&res.coli)
+                .arg(&mut res.end)
+                .arg(&mut res.err)
+                .arg(&chunk_x)
+                .arg(&chunk_z);
+            unsafe { b.launch(config(256)) }.ctx("icebergs")?;
+        }
         phase(3)?;
         let sec = if sections {
             self.sections.get().and_then(Option::as_ref)
@@ -2901,22 +3045,15 @@ impl SurfaceGpu {
         };
         if let Some(sg) = sec {
             let ns = self.height as usize / 16;
-            let (a, b) = (ns * SECTION_WORDS, ns * SECTION_WORDS + 512);
-            let end_mq = b + 2 + 2 * SECTION_MARKS;
-            st.memset_zeros(&mut res.sec.slice_mut(end_mq..end_mq + 1))
+            let marks = ns * SECTION_WORDS;
+            let error = marks + 1 + SECTION_MARKS;
+            st.memset_zeros(&mut res.sec.slice_mut(error..error + 1))
                 .ctx("section error")?;
             let h = self.height;
             let cap = SECTION_MARKS as i32;
             {
-                let hm = res.sec.slice(a..b);
-                let mut l = st.launch_builder(&sg.k_heights);
-                l.arg(&res.end)
-                    .arg(&sg.flags)
-                    .arg(&sg.nflags)
-                    .arg(&sg.air)
-                    .arg(&h)
-                    .arg(&hm)
-                    .arg(&mut res.nm);
+                let mut l = st.launch_builder(&sg.k_counts);
+                l.arg(&res.end).arg(&sg.air).arg(&h).arg(&mut res.nm);
                 unsafe {
                     l.launch(LaunchConfig {
                         grid_dim: (256, 1, 1),
@@ -2924,11 +3061,11 @@ impl SurfaceGpu {
                         shared_mem_bytes: 0,
                     })
                 }
-                .ctx("section heights")?;
+                .ctx("section mark counts")?;
             }
             {
-                let mq = res.sec.slice(b..end_mq);
-                let er = res.sec.slice(end_mq..end_mq + 1);
+                let mq = res.sec.slice(marks..error);
+                let er = res.sec.slice(error..error + 1);
                 let mut l = st.launch_builder(&sg.k_marks);
                 l.arg(&res.end)
                     .arg(&sg.air)
@@ -2947,8 +3084,8 @@ impl SurfaceGpu {
                 .ctx("section marks")?;
             }
             {
-                let out = res.sec.slice(0..a);
-                let er = res.sec.slice(end_mq..end_mq + 1);
+                let out = res.sec.slice(0..marks);
+                let er = res.sec.slice(error..error + 1);
                 let mut l = st.launch_builder(&sg.k_sections);
                 l.arg(&res.end)
                     .arg(&sg.flags)
@@ -2977,11 +3114,8 @@ impl SurfaceGpu {
                 .ctx("state readback")?;
         }
         st.memcpy_dtoh(&res.err, &mut res.host_err)
-            .ctx("error readback")?;
-        if profile {
-            st.synchronize().ctx("profile")?;
-            self.stats.phases[4].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-        }
+            .ctx("status readback")?;
+        phase(4)?;
         Ok(region)
     }
     /// The states of a queued surface, its stream waited for (event tracking off: pinned memory
@@ -3018,12 +3152,23 @@ impl SurfaceGpu {
             }
             (None, _) => out.copy_from_slice(res.host.as_slice().ctx("state read")?),
         }
-        Ok(res.host_err.as_slice().ctx("error read")?[0] == 0)
+        let status = res.host_err.as_slice().ctx("status read")?;
+        if status[0] != 0 {
+            self.stats.refused.fetch_add(1, Relaxed);
+            return Ok(false);
+        }
+        for (total, &n) in self.stats.work.iter().zip(&status[1..]) {
+            total.fetch_add(n as u64, Relaxed);
+        }
+        Ok(true)
     }
-    /// Returns the buffers (not those of a failed call, whose stream may be broken).
-    fn put_back(&self, res: SurfaceResources, ok: bool, t: Instant) {
-        if ok {
+    /// Returns the buffers (not those of a failed call, whose stream may be broken), and counts the
+    /// chunk if the GPU gave its states: not one it gave up.
+    fn put_back(&self, res: SurfaceResources, done: &Result<bool, String>, t: Instant) {
+        if done.is_ok() {
             self.pool.lock().unwrap().push(res);
+        }
+        if *done == Ok(true) {
             self.stats.chunks.fetch_add(1, Relaxed);
             self.stats
                 .ns
@@ -3528,13 +3673,26 @@ mod nvrtc_tests {
             temperature_noises: (&height, &freeze, &info),
             zoom_seed: 0,
             sea_level: 63,
+            cooling_start: 80,
             min_y: -64,
             height: 384,
             biome_min_y: -64,
             biome_height: 384,
-            extensions: None,
+            extensions: Some(super::SurfaceExtensions {
+                eroded_badlands: Some(0),
+                frozen_oceans: vec![1, 2],
+                noises: [&surface_noise as &dyn horizon_core::noise::Noise; 6],
+                packed_ice: 4,
+                snow: 5,
+            }),
             fill_states: [1, 0, 2, 3],
-            fluid_states: Vec::new(),
+            classes: super::SurfaceClasses {
+                fluid: vec![2, 3],
+                uncarvable: vec![6],
+                dirt: vec![7],
+                air: vec![0],
+                water: vec![2],
+            },
         };
         let surface = super::codegen::generate_surface(&compiler, &setup, 0)
             .unwrap_or_else(|e| panic!("codegen does not write the surface: {e}"));

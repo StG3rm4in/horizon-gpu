@@ -442,3 +442,36 @@ extern "C" __global__ void kcv_substance(const unsigned long long *M, signed cha
     CODES[rank] = (signed char)aq_substance(x, y, z, 0.0f, skip, g, sea);
   }
 }
+
+// The carving mask as the surface's walk reads it (surface.cu): for each block of the chunk, in the
+// fill's order (z + x * 16) * h + (y - miny), 0 outside of the mask, else 16 | its code at density 0.
+// The mask is the cave batch's (caves.cu), whose counters and flags are checked here (nc carver calls,
+// their budgets of 2^24 cells, one word of errors): a batch the CPU would refuse sends the chunk there.
+extern "C" __global__ void kcv_cells(const unsigned long long *M, int nw, int nc, int ymin, int height, signed char *OUT,
+                                     int *ERR, int miny, int h, int X0, int Z0, const int *P, const int *ST, int skip,
+                                     int cx0, int cy0, int cz0, int ncx, int ncy, int ncz, int sea) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < nc && M[nw + i] > (1ULL << 24)) atomicOr(ERR, 4);
+  if (i == 0 && nc > 0 && M[nw + nc] != 0) atomicOr(ERR, 4);
+  if (i >= 256L * h) return;
+  int lc = (int)(i / h), y = miny + (int)(i % h);
+  int code = 0, my = y - ymin;
+  if (my >= 0 && my < height) {
+    int b = my + lc * height;
+    if ((M[b >> 6] >> (b & 63)) & 1ULL) {
+      AqGrid g;
+      g.P = P;
+      g.ST = ST;
+      g.cx0 = cx0;
+      g.cy0 = cy0;
+      g.cz0 = cz0;
+      g.ncx = ncx;
+      g.ncy = ncy;
+      g.ncz = ncz;
+      int c = aq_substance(X0 + (lc >> 4), y, Z0 + (lc & 15), 0.0f, skip, g, sea);
+      if (c < 1) atomicOr(ERR, 2);
+      code = 16 | (c & 15);
+    }
+  }
+  OUT[i] = (signed char)code;
+}

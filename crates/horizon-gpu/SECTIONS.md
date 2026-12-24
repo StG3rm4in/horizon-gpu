@@ -1,8 +1,5 @@
 # Compact sections on the GPU (`HORIZON_GPU_SECTIONS`)
 
-These kernels start from the blocks of the GPU surface, which follows Minecraft 26.3 (`SURFACE.md`): on
-26.4.1 both stay off, their test mode included (`src/proved.rs`). What follows describes them as they were.
-
 ## What it costs
 
 `/pregen` profile of 15/11, everything on the GPU: `fill_noise_states`, which
@@ -19,7 +16,7 @@ counter per entry, free entries, a word width that only grows. Its proto chunk s
 the GPU must return exactly what `set` would have left.
 
 `fill_noise_states` writes each non-air cell only once, into a fresh section (uniform air), column
-after column (z then x), from top to bottom; `fill_run` is equivalent to `set`s in the same order.
+after column (x then z), from top to bottom; `fill_run` is equivalent to `set`s in the same order.
 So the result only depends on this sequence of writes:
 
 - if some air is left: palette [air, states in the order of their first write], their counters, no
@@ -31,38 +28,43 @@ So the result only depends on this sequence of writes:
 - the word width is `bits_for_palette(length, 4)` of the final palette.
 
 The non-air count follows both write paths: +1 per cell of a run (`fill_solid_run`), +1 if the state
-is not air for a cell written alone (fluid or marked). The `OCEAN_FLOOR_WG` and `WORLD_SURFACE_WG`
-maps are 1 + the highest opaque cell. The post-processing marks keep their order: bit 31 of the
-written cells, columns by z then x, y going down; then bit 30 of all the cells, columns by x then z,
-y going down.
+is not air for a cell written alone (fluid or marked). The post-processing marks keep the walk's
+order: the written cells with bit 30 or 31, columns by x then z, y going down. No heightmap: since
+Minecraft 26.4 the terrain's post-step computes them all (SURFACE.md).
 
 ## How it runs
 
-1. After `ksf_blocks` (the final states on the GPU), on the same stream (`SurfaceGpu::enqueue`):
-   - `ksec_heights`: one block per column, the two maps and the number of marks;
+1. After the walk (the final states on the GPU), on the same stream (`SurfaceGpu::enqueue`):
+   - `ksec_counts`: one block per column, the number of its marks;
    - `ksec_marks`: the ranks of the columns, then the marks of only the columns that have some;
    - `ksec_sections`: one block per section; a table of 128 states (first write position, counter),
      their ranks, the rules of the last write, the packed words.
-2. The GPU sends back 1,285 u32 words per section, the heights and the marks (about 125 KB per chunk
-   instead of 393 KB).
+2. The GPU sends back 1,285 u32 words per section and the marks (about 125 KB per chunk instead of
+   393 KB).
 3. `fill_noise_sections` (terrain.rs) places each section through `BlockSection::from_parts`, its
-   non-air counters, the maps (`Heightmap::set_first_available`) and the marks.
+   non-air counters and the marks.
 
-More than 128 states in a section or more than 2,048 marks of one kind: the raw states come back and
+More than 128 states in a section or more than 2,048 marks: the raw states come back and
 `fill_noise_states` writes them as before. Only a fresh chunk of the whole height takes this path
-(`TerrainChunk::is_fresh`).
+(`TerrainChunk::is_fresh`): the Nether, whose noise covers 128 of its 256 blocks, keeps the raw states.
 
 ## Variables
 
 - `HORIZON_GPU_SECTIONS=1`: compact sections from the GPU (with `HORIZON_GPU_SURFACE=1`).
 - `HORIZON_GPU_SECTIONS=test`: the raw states come back too; `fill_noise_states` writes them, then
   `check_noise_sections` compares each section (palette, counters, free entries, words), the non-air
-  counters, the maps and the marks.
+  counters and the marks. With `HORIZON_GPU_SURFACE=test`, into a chunk of its own.
 
 The `GPU surface:` line gives the chunks placed, the fallbacks through the raw states and the
 mismatches.
 
-## Checks
+## Checks (Minecraft 26.4.1, 23/12/2026)
+
+`HORIZON_GPU_SECTIONS=test` on the overworld's zones of SURFACE.md: 8,633 chunks compared (palettes, counters, free
+entries, words, non-air counters, marks), 0 mismatches, none through the raw states. Three lines broken on purpose,
+one per kernel (`ksec_counts`, `ksec_marks`, `ksec_sections`), were each seen.
+
+## Checks (Minecraft 26.3)
 
 - `chunk_dump` probe, 3 zones of 256 chunks (0,0; −1250,940; eroded badlands
   −320,−295): byte-identical to the CPU in test mode and with the sections; 0 mismatches and
@@ -71,7 +73,7 @@ mismatches.
   3,479 chunks, 0 mismatches, 0 fallbacks.
 - horizon-world unit tests (chunk, heightmap, terrain): 34 pass.
 
-## Measurements
+## Measurements (Minecraft 26.3)
 
 The first version (a single block for the maps and the marks, uncoalesced reads) made the surface
 call 140 µs longer (537 → 676 µs, probe without contention). With one block per column for the maps,

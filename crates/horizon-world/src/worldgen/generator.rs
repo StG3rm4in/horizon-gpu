@@ -531,11 +531,10 @@ struct Pipeline<R: RandomSource> {
     /// final_density on the GPU, for chunks without structures or blending.
     gpu: Option<horizon_gpu::GpuFinalDensity>,
     gpu_domain: horizon_core::density::graph::BoxedDensityDomain,
-    /// The surface on the GPU: HORIZON_GPU_SURFACE=1 writes its final states (`surface_inline`),
-    /// HORIZON_GPU_SURFACE_TEST checks them against the CPU surface.
+    /// The terrain's whole walk on the GPU, the surface's stage (HORIZON_GPU_SURFACE=1, or `test` to
+    /// check its states against the CPU's walk, which then makes the chunk).
     surface_gpu: Option<horizon_gpu::SurfaceGpu>,
     surface_test: bool,
-    surface_inline: bool,
     /// The cells of the ores' blobs on the GPU (HORIZON_GPU_ORES=1, or `test` to check them
     /// against the CPU's).
     ores_gpu: Option<horizon_gpu::OreGpu>,
@@ -547,8 +546,8 @@ struct Pipeline<R: RandomSource> {
     /// The carvers each origin chunk starts, planned once for every target (`WorldCarver::plan`),
     /// by blocks of 8 x 8 origins.
     carver_plans: Mutex<HashMap<(i32, i32), Arc<OriginBlock>>>,
-    /// HORIZON_GPU_SECTIONS: the GPU builds the fill's compact sections (1), or also sends the states
-    /// to check them against `fill_noise_states` (2); 0: the states, written by the CPU.
+    /// HORIZON_GPU_SECTIONS: the GPU builds the terrain's compact sections (1), or also sends the
+    /// states to check them against `fill_noise_states` (2); 0: the states, written by the CPU.
     gpu_sections: u8,
     /// Per registry state, what the GPU's sections read (`TerrainChunk::section_flags`).
     section_flags: OnceLock<Vec<u8>>,
@@ -1057,29 +1056,47 @@ where
             default("minecraft:air")?,
         );
         let mut surface_gpu = None;
-        // 26.4 has no surface stage of its own (`build_terrain_fused`): kernels that do not do the
-        // whole walk are refused, the test's too. `1`, as the other stages' switches: `=0` used to
-        // turn the test on.
-        let surface_asked = |variable: &str, values: &[&str], stage| {
-            gpu_enabled
-                && std::env::var(variable).is_ok_and(|v| values.contains(&v.as_str()))
-                && horizon_gpu::admit(stage)
-                    .inspect_err(|why| eprintln!("{variable}: staying on the CPU: {why}"))
-                    .is_ok()
+        // What a stage's variable asks for, once the kernels are proved for this version. `0` and
+        // anything but `1` and `test` leave the CPU.
+        let asked = |variable: &str, stage| {
+            use horizon_gpu::StageMode;
+            if !gpu_enabled || !std::env::var(variable).is_ok_and(|v| v == "1" || v == "test") {
+                return StageMode::Off;
+            }
+            horizon_gpu::admit(stage)
+                .inspect_err(|why| eprintln!("{variable}: staying on the CPU: {why}"))
+                .unwrap_or(StageMode::Off)
         };
-        let surface_test = surface_asked(
-            "HORIZON_GPU_SURFACE_TEST",
-            &["1"],
-            horizon_gpu::Stage::Surface,
-        );
-        let surface_inline = !surface_test
-            && surface_asked("HORIZON_GPU_SURFACE", &["1"], horizon_gpu::Stage::Surface);
-        let sections = surface_asked(
-            "HORIZON_GPU_SECTIONS",
-            &["1", "test"],
-            horizon_gpu::Stage::Sections,
-        );
-        if (surface_test || surface_inline) && gpu.is_some() {
+        let mut surface_mode = asked("HORIZON_GPU_SURFACE", horizon_gpu::Stage::Surface);
+        let sections_mode = asked("HORIZON_GPU_SECTIONS", horizon_gpu::Stage::Sections);
+        if surface_mode != horizon_gpu::StageMode::Off && (gpu.is_none() || !gpu_codes) {
+            eprintln!(
+                "GPU surface: staying on the CPU: it needs HORIZON_GPU_DENSITY and its aquifers"
+            );
+            surface_mode = horizon_gpu::StageMode::Off;
+        }
+        if surface_mode != horizon_gpu::StageMode::Off
+            && gpu.as_ref().is_some_and(|gpu| gpu.testing())
+        {
+            eprintln!(
+                "GPU surface: staying on the CPU: HORIZON_GPU_DENSITY=test leaves it every chunk"
+            );
+            surface_mode = horizon_gpu::StageMode::Off;
+        }
+        if surface_mode == horizon_gpu::StageMode::Off
+            && sections_mode != horizon_gpu::StageMode::Off
+        {
+            eprintln!("GPU sections: staying on the CPU: they need HORIZON_GPU_SURFACE");
+        }
+        // A stage in test mode leaves the chunk to the CPU: so does the surface built from its mask.
+        if surface_mode == horizon_gpu::StageMode::On
+            && std::env::var("HORIZON_GPU_CAVES").as_deref() == Ok("test")
+        {
+            eprintln!("GPU surface: only compared with the CPU, like HORIZON_GPU_CAVES=test");
+            surface_mode = horizon_gpu::StageMode::Test;
+        }
+        let surface_test = surface_mode == horizon_gpu::StageMode::Test;
+        if surface_mode != horizon_gpu::StageMode::Off {
             if surface_test {
                 surface_gpu_test(
                     library.compiler(),
@@ -1172,6 +1189,7 @@ where
                     temperature_noises: super::biome_temperature::temperature_noises(),
                     zoom_seed: horizon_core::biome::obfuscate_seed(seed),
                     sea_level: settings.sea_level,
+                    cooling_start: super::snow_line::height_cooling_start(settings.sea_level),
                     min_y: settings.noise_min_y,
                     height: settings.noise_height,
                     biome_min_y: settings.level_min_y,
@@ -1184,7 +1202,6 @@ where
                             .map(|b| b.0)
                             .collect(),
                         noises: std::array::from_fn(|i| ext[i].as_ref()),
-                        default_block: settings.default_block.0,
                         packed_ice: block("minecraft:packed_ice")?,
                         snow: block("minecraft:snow_block")?,
                     }),
@@ -1194,11 +1211,18 @@ where
                         settings.default_fluid.0,
                         block("minecraft:lava")?,
                     ],
-                    fluid_states: Vec::new(),
+                    classes: horizon_gpu::SurfaceClasses::default(),
                 };
-                // A legacy root (the Nether, the End): the extensions draw from it like the ore
-                // veins, so its dimension must not have their biomes, and goes without them.
-                if root.xoroshiro_state().is_none() {
+                // The extensions draw from the root like the ore veins, and take the default fluid for
+                // water: a dimension with a legacy root (the Nether, the End) or another fluid must not
+                // have their biomes, and goes without them.
+                let legacy = root.xoroshiro_state().is_none();
+                let water = |state: BlockStateId| {
+                    data.registry
+                        .state(state)
+                        .is_some_and(|s| s.name.as_str() == "minecraft:water")
+                };
+                if legacy || !water(settings.default_fluid) {
                     let extension_biomes = [
                         "minecraft:eroded_badlands",
                         "minecraft:frozen_ocean",
@@ -1208,53 +1232,75 @@ where
                         .iter()
                         .any(|b| extension_biomes.contains(&b.as_str()))
                     {
-                        return Err("extension biomes with a legacy random source".to_string());
+                        return Err(if legacy {
+                            "extension biomes with a legacy random source".to_string()
+                        } else {
+                            "extension biomes with a default fluid that is not water".to_string()
+                        });
                     }
                     setup.extensions = None;
                 }
-                // The final states fit in 30 bits; the rule's fluid states (swamp water) are marked
-                // by the GPU, the extensions and the default fill have none
-                let mut written_blocks: Vec<u32> = setup.bands.to_vec();
+                // The states the walk can write, on 30 bits: the rule's, the fill's, the extensions'
+                let mut written: Vec<u32> = setup.bands.to_vec();
                 for r in &setup.rules {
                     match r {
-                        horizon_gpu::SurfaceRule::Block(b) => written_blocks.push(*b),
-                        horizon_gpu::SurfaceRule::OreVein { blocks, .. } => {
-                            written_blocks.extend(blocks)
-                        }
+                        horizon_gpu::SurfaceRule::Block(b) => written.push(*b),
+                        horizon_gpu::SurfaceRule::OreVein { blocks, .. } => written.extend(blocks),
                         _ => {}
                     }
                 }
-                let fluid = |b: &u32| data.states.get(BlockStateId(*b)).has_fluid();
-                let mut fluids: Vec<u32> = written_blocks.iter().copied().filter(fluid).collect();
-                fluids.sort_unstable();
-                fluids.dedup();
-                let mut no_fluid = setup.fill_states[..1].to_vec();
-                if let Some(e) = &setup.extensions {
-                    no_fluid.extend([e.default_block, e.packed_ice, e.snow]);
-                }
-                if written_blocks
+                let ice = setup
+                    .extensions
+                    .as_ref()
+                    .map_or(Vec::new(), |e| vec![e.packed_ice, e.snow]);
+                if written
                     .iter()
-                    .chain(&no_fluid)
+                    .chain(&ice)
                     .chain(&setup.fill_states)
                     .any(|&b| b >= 0x4000_0000)
                 {
                     return Err("a state does not fit in 30 bits".to_string());
                 }
-                if no_fluid.iter().any(fluid) {
-                    return Err("an extension or the default block has a fluid".to_string());
+                let fluid = |b: &u32| data.states.get(BlockStateId(*b)).has_fluid();
+                if ice.iter().any(fluid) {
+                    return Err("an extension's block has a fluid".to_string());
                 }
-                setup.fluid_states = fluids;
+                let classes = |states: &[u32], test: &dyn Fn(&u32) -> Result<bool, String>| {
+                    let mut found = Vec::new();
+                    for b in states {
+                        if test(b)? && !found.contains(b) {
+                            found.push(*b);
+                        }
+                    }
+                    Ok::<_, String>(found)
+                };
+                let filled = [&written[..], &setup.fill_states].concat();
+                let carving = &data.carving_blocks;
+                setup.classes = horizon_gpu::SurfaceClasses {
+                    fluid: classes(&written, &|b| Ok(fluid(b)))?,
+                    uncarvable: classes(&written, &|b| {
+                        let state = BlockStateId(*b);
+                        carving.is_uncarvable(state).map_err(|e| e.to_string())
+                    })?,
+                    dirt: classes(&written, &|b| {
+                        let state = BlockStateId(*b);
+                        carving.is_dirt(state).map_err(|e| e.to_string())
+                    })?,
+                    air: classes(&filled, &|b| Ok(data.states.get(BlockStateId(*b)).is_air()))?,
+                    water: classes(&filled, &|b| Ok(water(BlockStateId(*b))))?,
+                };
                 eprintln!(
-                    "GPU surface S3: rule translated ({} rules, {} conditions, {} noises)",
+                    "GPU surface: rule translated ({} rules, {} conditions, {} noises){}",
                     setup.rules.len(),
                     setup.conditions.len(),
-                    setup.noises.len()
+                    setup.noises.len(),
+                    if surface_test { ", test mode" } else { "" }
                 );
                 horizon_gpu::SurfaceGpu::new(library.compiler(), &setup, seed)
             });
             match built {
                 Ok(g) => surface_gpu = Some(g),
-                Err(e) => eprintln!("GPU surface S3: no GPU surface: {e}"),
+                Err(e) => eprintln!("GPU surface: staying on the CPU: {e}"),
             }
         }
         let geodes_gpu = match std::env::var("HORIZON_GPU_GEODES").as_deref() {
@@ -1409,16 +1455,15 @@ where
             gpu,
             surface_gpu,
             surface_test,
-            surface_inline,
             ores_gpu,
             geodes_gpu,
             caves_gpu,
             caves_test,
             carver_plans: Mutex::new(HashMap::new()),
-            gpu_sections: match std::env::var("HORIZON_GPU_SECTIONS").as_deref() {
-                Ok("1") if sections => 1,
-                Ok("test") if sections => 2,
-                _ => 0,
+            gpu_sections: match sections_mode {
+                horizon_gpu::StageMode::Off => 0,
+                horizon_gpu::StageMode::On => 1,
+                horizon_gpu::StageMode::Test => 2,
             },
             section_flags: OnceLock::new(),
             biomes_gpu,
@@ -2324,8 +2369,12 @@ where
         // With the carvers' cells on the GPU too, the CPU aquifer is only built for a chunk that
         // needs it (CPU fill or carving). Its air limit then is the GPU's: the fluid picker is the
         // same at every x/z, at sea level.
-        let lazy_aquifer = caves_eligible
-            && self.caves_gpu.is_some()
+        let surface_eligible = self
+            .surface_gpu
+            .as_ref()
+            .is_some_and(|sg| sg.eligible_chunk(pos.x, pos.z));
+        let lazy_aquifer = ((caves_eligible && self.caves_gpu.is_some())
+            || (surface_eligible && !self.surface_test))
             && !self.caves_test
             && self.aquifer.is_some()
             && {
@@ -2380,6 +2429,16 @@ where
             _ => None,
         };
         worker.timings.carvers += lap(&mut clock);
+        // HORIZON_GPU_SURFACE carves on the GPU: a mask the CPU traces goes there with the chunk.
+        let mut cpu_mask = None;
+        if fused
+            && caves_job.is_none()
+            && self.surface_gpu.is_some()
+            && gpu.is_some_and(|gpu| !gpu.testing())
+        {
+            cpu_mask = Some(self.carving_mask(worker, pos, generation, true, &mut caves_job)?);
+            worker.timings.carvers += lap(&mut clock);
+        }
         // HORIZON_GPU_DENSITY with the aquifers on the GPU too: the chunk comes back as block codes.
         let gpu_fill = gpu
             .filter(|_| self.gpu_codes && !mod_owned)
@@ -2391,6 +2450,7 @@ where
                     &chunk,
                     beard.as_deref(),
                     fused.then_some(&biomes),
+                    cpu_mask.as_ref().map(|(mask, _)| mask),
                     &mut caves_job,
                     aquifer.as_deref(),
                 )
@@ -2407,9 +2467,6 @@ where
             // fill, surface and carving. A mod's own terrain (and the End
             // identity shortcut) keeps the separate stages below.
             worker.timings.noise += lap(&mut clock);
-            let (mask, gpu_mask) =
-                self.carving_mask(worker, pos, generation, true, &mut caves_job)?;
-            worker.timings.carvers += lap(&mut clock);
             // HORIZON_GPU_SURFACE=1: the GPU walked the columns too.
             let walked = match &gpu_fill {
                 Some(fill) => self
@@ -2418,6 +2475,12 @@ where
                 None => false,
             };
             if !walked {
+                worker.timings.noise += lap(&mut clock);
+                let (mask, gpu_mask) = match cpu_mask {
+                    Some(mask) => mask,
+                    None => self.carving_mask(worker, pos, generation, true, &mut caves_job)?,
+                };
+                worker.timings.carvers += lap(&mut clock);
                 worker.uniform_biomes.reset(
                     pos,
                     self.settings.level_min_y,
@@ -2487,11 +2550,9 @@ where
                     |[x, y, z]| blender.carving_filter(x, y, z).unwrap_or(true),
                 )
                 .map_err(stage("noise"))?;
-                if let (true, Some(sg), Some(fill)) =
-                    (self.surface_test, &self.surface_gpu, &gpu_fill)
-                    && sg.eligible_chunk(pos.x, pos.z)
-                {
-                    self.compare_surface_gpu(sg, &chunk, pos, &fill.codes, &biomes);
+                if let (true, Some(fill)) = (self.surface_test, &gpu_fill) {
+                    self.test_gpu_states(&chunk, volume, fill)
+                        .map_err(stage("noise"))?;
                 }
             }
             context.clear_lattice();
@@ -3432,170 +3493,8 @@ impl<R: RandomSource> MaterialSurfaceQueries for SurfaceQueries<'_, '_, R> {
     }
 }
 
-impl<R: RandomSource + 'static> Pipeline<R>
-where
-    R::Positional: Clone + Send + Sync,
-{
-    /// HORIZON_GPU_SURFACE_TEST: the GPU's walk of this chunk, from the GPU fill codes, against the
-    /// blocks the CPU's walk just wrote: the fill, the surface and the carving (extensions included;
-    /// HORIZON_GPU_SURFACE_SKIP_EXT skips their columns).
-    fn compare_surface_gpu<B: TerrainBlockStates>(
-        &self,
-        sg: &horizon_gpu::SurfaceGpu,
-        chunk: &TerrainChunk<'_, B>,
-        pos: ChunkPos,
-        codes: &[i8],
-        biomes: &SurfaceBiomeRegion,
-    ) {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static CHUNKS: AtomicU64 = AtomicU64::new(0);
-        static BLOCKS: AtomicU64 = AtomicU64::new(0);
-        static MISMATCHES: AtomicU64 = AtomicU64::new(0);
-        static IGNORED: AtomicU64 = AtomicU64::new(0);
-        static ERRORS: AtomicU64 = AtomicU64::new(0);
-        static CHANGES: AtomicU64 = AtomicU64::new(0);
-        static EXTENSIONS: AtomicU64 = AtomicU64::new(0);
-        static BIOMES: std::sync::Mutex<BTreeMap<String, u64>> =
-            std::sync::Mutex::new(BTreeMap::new());
-        let mut seen: BTreeMap<String, u64> = BTreeMap::new();
-        let Some(quarters) = surface_quarters(sg, pos, biomes) else {
-            return;
-        };
-        let mut out = vec![0u32; codes.len()];
-        let error = match sg.chunk_states(pos.x, pos.z, codes, &quarters, &mut out) {
-            Ok(ok) => !ok,
-            Err(e) => {
-                eprintln!("GPU surface S3: chunk {} {}: {e}", pos.x, pos.z);
-                return;
-            }
-        };
-        let (min, h) = (
-            self.settings.noise_min_y,
-            self.settings.noise_height as usize,
-        );
-        let air = self.data.registry.default_state("minecraft:air").unwrap();
-        let lava = self.data.registry.default_state("minecraft:lava").unwrap();
-        let before = |code: i8| match code & 3 {
-            0 => self.settings.default_block,
-            1 => air,
-            2 => self.settings.default_fluid,
-            _ => lava,
-        };
-        let name = |id: BlockStateId| {
-            self.data
-                .registry
-                .state(id)
-                .map_or("?".to_owned(), |s| s.name.clone())
-        };
-        let (mut mismatches, mut blocks, mut ignored, mut changes, mut ext) =
-            (0u64, 0u64, 0u64, 0u64, 0u64);
-        let mut example = None;
-        // A chunk the GPU sends to the CPU (`error`: a condition it cannot evaluate, an iceberg under a
-        // rule) keeps the CPU's surface: counted, not compared
-        let rows = if error { 0 } else { 16usize };
-        for lz in 0..rows {
-            for lx in 0..16usize {
-                let lc = lz + lx * 16;
-                let col = &codes[lc * h..(lc + 1) * h];
-                let top = (0..h)
-                    .rev()
-                    .find(|&iy| col[iy] & 3 != 1)
-                    .map_or(min, |iy| min + iy as i32 + 1);
-                let (x, z) = (pos.x * 16 + lx as i32, pos.z * 16 + lz as i32);
-                let biome = biomes
-                    .biome(BlockPos::new(x, top, z))
-                    .map(|id| self.data.biome_names[id.0 as usize].clone());
-                if let Some(b) = &biome {
-                    *seen
-                        .entry(b.trim_start_matches("minecraft:").to_owned())
-                        .or_default() += 1;
-                }
-                if std::env::var_os("HORIZON_GPU_SURFACE_SKIP_EXT").is_some()
-                    && matches!(
-                        biome.as_deref(),
-                        Some(
-                            "minecraft:eroded_badlands"
-                                | "minecraft:frozen_ocean"
-                                | "minecraft:deep_frozen_ocean"
-                        )
-                    )
-                {
-                    ignored += 1;
-                    continue;
-                }
-                for iy in 0..h {
-                    let y = min + iy as i32;
-                    let cpu = chunk.block(x, y, z);
-                    let gpu = BlockStateId(out[lc * h + iy] & 0x3fff_ffff);
-                    blocks += 1;
-                    if gpu != before(col[iy]) {
-                        changes += 1;
-                        // In air or water: only the pillars and icebergs write there
-                        if matches!(col[iy] & 3, 1 | 2) {
-                            ext += 1;
-                        }
-                    }
-                    if gpu != cpu {
-                        mismatches += 1;
-                        if example.is_none() {
-                            example = Some(format!(
-                                "({x}, {y}, {z}) gpu {} / cpu {}",
-                                name(gpu),
-                                name(cpu)
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        let n = CHUNKS.fetch_add(1, Relaxed) + 1;
-        BLOCKS.fetch_add(blocks, Relaxed);
-        MISMATCHES.fetch_add(mismatches, Relaxed);
-        IGNORED.fetch_add(ignored, Relaxed);
-        ERRORS.fetch_add(u64::from(error), Relaxed);
-        CHANGES.fetch_add(changes, Relaxed);
-        EXTENSIONS.fetch_add(ext, Relaxed);
-        let mut all_biomes = BIOMES.lock().unwrap();
-        for (b, k) in seen {
-            *all_biomes.entry(b).or_default() += k;
-        }
-        if mismatches > 0 && MISMATCHES.load(Relaxed) == mismatches {
-            eprintln!(
-                "GPU surface S3: first mismatch, chunk {} {}: {mismatches} blocks, e.g. {}",
-                pos.x,
-                pos.z,
-                example.unwrap_or_default()
-            );
-        }
-        if n.is_power_of_two()
-            || n.is_multiple_of(256)
-            || std::env::var_os("HORIZON_GPU_SURFACE_BIOMES").is_some()
-        {
-            eprintln!(
-                "GPU surface S3: {n} chunks, {} blocks compared, {} of them changed by the surface ({} by the extensions), {} mismatches, {} columns ignored (extensions), {} chunks with a condition that cannot be evaluated",
-                BLOCKS.load(Relaxed),
-                CHANGES.load(Relaxed),
-                EXTENSIONS.load(Relaxed),
-                MISMATCHES.load(Relaxed),
-                IGNORED.load(Relaxed),
-                ERRORS.load(Relaxed)
-            );
-            if std::env::var_os("HORIZON_GPU_SURFACE_BIOMES").is_some() {
-                eprintln!(
-                    "GPU surface S3: columns per biome: {}",
-                    all_biomes
-                        .iter()
-                        .map(|(b, k)| format!("{b} {k}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
-        }
-    }
-}
-
 /// The biome quarts of the 3 x 3 chunks around `pos` (dz then dx, each chunk by sections), as
-/// `SurfaceGpu::chunk_states` reads them.
+/// the GPU's walk reads them (`SurfaceGpu::biome_count`).
 fn surface_quarters(
     sg: &horizon_gpu::SurfaceGpu,
     pos: ChunkPos,
@@ -3618,7 +3517,7 @@ fn surface_quarters(
     (quarters.len() == sg.biome_count()).then_some(quarters)
 }
 
-/// HORIZON_GPU_SURFACE_TEST: the surface rule in the GPU's neutral form (S3 milestone).
+/// The surface rule in the GPU's neutral form.
 struct SurfaceIr<'a, P> {
     rules: Vec<horizon_gpu::SurfaceRule>,
     conditions: Vec<horizon_gpu::SurfaceCondition>,
@@ -3660,9 +3559,14 @@ impl<'a, P: PositionalRandom> SurfaceIr<'a, P> {
                 raw_ore_chance,
                 roots,
                 positive_y,
+                two_d,
                 ..
             } => {
                 let roots = roots.ok_or_else(|| "vein without graph roots".to_string())?;
+                // The walk reads such a density on the plane y = 0 (`MaterialDensitySources`)
+                if two_d.contains(&true) {
+                    return Err("vein density that ignores y".to_string());
+                }
                 self.push_rule(S::OreVein {
                     blocks: [ore.0, raw_ore.0, filler.0],
                     raw_chance: *raw_ore_chance,
@@ -3799,7 +3703,7 @@ impl<'a, P: PositionalRandom> SurfaceIr<'a, P> {
     }
 }
 
-/// HORIZON_GPU_SURFACE_TEST: the surface's inputs evaluated on the GPU (noises, positional
+/// HORIZON_GPU_SURFACE=test: the surface's inputs evaluated on the GPU (noises, positional
 /// draws, surface depth) compared bit for bit with the CPU, reported on stderr.
 fn surface_gpu_test<P: PositionalRandom + Clone>(
     compiler: &horizon_core::density::graph::DensityCompiler,
@@ -3875,10 +3779,10 @@ fn surface_gpu_test<P: PositionalRandom + Clone>(
         let state = Some((r.next_long() as u64, r.next_long() as u64));
         factories.push((name.into(), state, root.clone()));
     }
-    for (name, state, _) in &factories {
+    // A legacy root (the Nether, the End) is left to the comparison of the chunks
+    let legacy = root.xoroshiro_state().is_none();
+    for (name, state, _) in factories.iter().filter(|_| !legacy) {
         let Some(state) = *state else {
-            eprintln!("GPU surface S1: {name}: the factory is not Xoroshiro");
-            total += 1;
             continue;
         };
         match horizon_gpu::positional_draws(compiler, state, &points) {
@@ -3946,7 +3850,9 @@ fn surface_gpu_test<P: PositionalRandom + Clone>(
     }
     eprintln!(
         "GPU surface S1: {}",
-        if total == 0 {
+        if total == 0 && legacy {
+            "noises identical to the CPU (the legacy draws: by the chunks)"
+        } else if total == 0 {
             "noises, draws and surface depth identical to the CPU"
         } else {
             "DIFFERENCES FOUND"
@@ -3971,7 +3877,7 @@ fn surface_gpu_test<P: PositionalRandom + Clone>(
         zoom_seed_of(&zoom),
         &points2,
         &combos,
-        sea_level,
+        super::snow_line::height_cooling_start(sea_level),
         height,
         freeze,
         info,
@@ -8768,7 +8674,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA, NVRTC, and prepared 26.3 resources (HORIZON_TEST_RESOURCES or HORIZON_RESOURCES); HORIZON_GPU_DENSITY=wait; optional HORIZON_GPU_BIOMES, HORIZON_GPU_SURFACE and HORIZON_GPU_SURFACE_TEST"]
+    #[ignore = "requires CUDA, NVRTC, and prepared 26.4.1 resources (HORIZON_TEST_RESOURCES or HORIZON_RESOURCES); HORIZON_GPU_DENSITY=wait; optional HORIZON_GPU_BIOMES and HORIZON_GPU_SURFACE"]
     fn f11_boxed_preset_chunks() {
         use serde_json::json;
 
@@ -8868,8 +8774,10 @@ mod tests {
             std::env::var("HORIZON_GPU_BIOMES").as_deref(),
             Ok("1" | "test")
         );
-        let surface_requested = std::env::var("HORIZON_GPU_SURFACE").as_deref() == Ok("1")
-            || std::env::var("HORIZON_GPU_SURFACE_TEST").as_deref() == Ok("1");
+        let surface_requested = matches!(
+            std::env::var("HORIZON_GPU_SURFACE").as_deref(),
+            Ok("1" | "test")
+        );
 
         let biomes = biomes_requested.then(|| {
             pipeline
