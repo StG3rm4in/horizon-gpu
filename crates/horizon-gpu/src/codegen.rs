@@ -2701,7 +2701,7 @@ mod f11_coverage_tests {
         let two_beards = add(final_density, beard);
         let compiler = DensityCompiler::new_seeded(graph, 42, false);
 
-        let program = generate(&compiler, final_density, 42, [16, 384, 16]).unwrap();
+        let program = generate(&compiler, final_density, 42, [16, 384, 16], [16, 0, 16]).unwrap();
         assert!(program.beard_last);
         assert!(!beard_added_last(&compiler, final_density, 41));
         assert!(!beard_added_last(&compiler, two_beards, 42));
