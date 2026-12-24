@@ -119,6 +119,23 @@ fn mob_turn_hooks_cover_dispatch_sites() {
     assert!(missing.is_empty(), "not in MOB_TURN: {missing:?}");
 }
 
+/// `tools/tick_digest.py groups` reads this line (tests/test_tick_digest_groups.py holds a copy).
+#[test]
+fn a_verify_run_tells_its_loops_by_verdict() {
+    let mut tally = Tally::new();
+    assert_eq!(
+        tally.add(Verdict::FewMobs).as_deref(),
+        Some("mob islands: 1 loops by verdict: few_mobs=1")
+    );
+    for _ in 0..98 {
+        assert_eq!(tally.add(Verdict::Grouped), None);
+    }
+    assert_eq!(
+        tally.add(Verdict::Roar).as_deref(),
+        Some("mob islands: 100 loops by verdict: few_mobs=1 grouped=98 roar=1")
+    );
+}
+
 #[test]
 fn requested_workers_never_exceed_available_hardware() {
     assert_eq!(capped_lanes(64, Some(3)), 3);

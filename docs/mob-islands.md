@@ -291,8 +291,10 @@ Two runs of the same build and fixture should produce identical digest lines. Ra
 use the level streams in every mode. In ordinary non-exact play, mob turns and natural
 spawning can use their own streams. The digest sets `HORIZON_TEST_SEEDS=1`, which routes mob
 islands (`RepeatingSeeds`) and natural spawning through their serial loops. Mob turns can
-still use separate streams there. Check grouped turns with `HORIZON_PARALLEL_TICK=verify`
-in a scene that forms multiple groups, and with the ignored tests that call `grouped_as_serial`.
+still use separate streams there. Check grouped turns with `tools/tick_digest.py groups`, which runs
+a scene that forms multiple groups under `HORIZON_PARALLEL_TICK=verify` and fails when no tick ran in
+groups (`docs/tick-digest.md`), and with the ignored tests that call `grouped_as_serial`. Under `verify`
+the log counts the loops by verdict, every hundred loops.
 
 ## Other ways a turn moves a mob
 

@@ -1489,8 +1489,18 @@ impl Verdict {
     }
 
     /// Counts the tick under its verdict, and sets the gauges of what the plan found when it got
-    /// that far. Nothing is read while the profiler is off.
+    /// that far. Outside of `verify`, nothing is read while the profiler is off.
     fn record(self, census: &Census) {
+        if verifying() {
+            static LOOPS: std::sync::Mutex<Tally> = std::sync::Mutex::new(Tally::new());
+            let line = LOOPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add(self);
+            if let Some(line) = line {
+                log::info!("{line}");
+            }
+        }
         if !horizon_client::spans::enabled() {
             return;
         }
@@ -1504,6 +1514,27 @@ impl Verdict {
                 horizon_perf_format::gauge(name, &[]).set(value as f64);
             }
         }
+    }
+}
+
+/// `HORIZON_PARALLEL_TICK=verify`: the mob loops so far, by verdict. A run that found no difference
+/// shows something only of the ticks that ran in groups: this says how many they were, and what
+/// kept the others serial (`tools/tick_digest.py groups` reads the last line).
+struct Tally(std::collections::BTreeMap<&'static str, u64>);
+
+impl Tally {
+    const fn new() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
+    /// Counts a loop; the line to log after the first one and every hundredth.
+    fn add(&mut self, verdict: Verdict) -> Option<String> {
+        *self.0.entry(verdict.label()).or_default() += 1;
+        let loops: u64 = self.0.values().sum();
+        (loops == 1 || loops.is_multiple_of(100)).then(|| {
+            let by: Vec<String> = self.0.iter().map(|(v, n)| format!("{v}={n}")).collect();
+            format!("mob islands: {loops} loops by verdict: {}", by.join(" "))
+        })
     }
 }
 

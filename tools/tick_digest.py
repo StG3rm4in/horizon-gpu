@@ -11,15 +11,23 @@ chunks, and every --full ticks the blocks and light of every loaded section).
     tick_digest.py check --bin A [--bin B] [--ticks N] [--commands FILE]   two runs, compared
     tick_digest.py run --bin A --out DIR [...]                             one run
     tick_digest.py compare DIGEST_A DIGEST_B                               the first tick that differs
+    tick_digest.py groups --bin A --out DIR [--ticks N]                    the mobs in groups against one
 
 A fixture is a seed, a number of ticks and console commands run before given ticks (lines
 `TICK COMMAND`, ticks counted from 1). The default one force-loads the 16 x 16 chunks around the
 origin before the first tick: generation, the mobs it spawns, random and scheduled ticks, no player.
 When two runs differ, `check` runs both again with the rows behind the hashes of the first tick that
 differs (`--detail`) and prints the first rows that differ.
+
+HORIZON_TEST_SEEDS, which makes two runs comparable, also keeps the mob loop serial: `check` never
+runs the mob islands. `groups` does: one run without those seeds, with HORIZON_PARALLEL_TICK=verify,
+where the game itself runs each grouped tick again in one group and logs what differs. It prints how
+many loops ran in groups and what kept the others serial, and fails on a difference and when no loop
+ran in groups.
 """
 import argparse
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -38,7 +46,8 @@ DEFAULT_COMMANDS = "1 forceload add -128 -128 127 127\n"
 # one in ten in the Nether and one in twenty-five in the End. Its players' play is
 # crates/horizon-client/src/game/interface/dedicated/tick_digest/scene.rs (any player out of
 # creative mode), whose offsets follow the arena below.
-SCENES = ("default", "survival")
+# `crowd` is for `groups`: herds far apart (see `crowd_commands`), which the default scene has not.
+SCENES = ("default", "survival", "crowd")
 # The server properties of the scene in use, over the defaults (`main` sets them before any run).
 SCENE_PROPERTIES = {}
 # Flight allowed: a player standing where a creeper opened the floor is not kicked for floating.
@@ -147,6 +156,54 @@ def survival_commands(players, join_every):
         elif i % 25 == 12:
             lines.append(f"{at} execute in minecraft:the_end run tp fixture{i} 1200.5 60 0.5\n")
     return "".join(lines)
+
+
+# One of each on every platform of the crowd scene.
+CROWD_KINDS = """zombie skeleton cow cow sheep sheep pig chicken villager villager cat wolf enderman creeper slime
+spider iron_golem horse rabbit fox zombie_villager witch husk goat frog camel cave_spider parrot bee allay""".split()
+
+
+def crowd_commands():
+    """The crowd scene's commands: by night, 16 platforms in the sky, 192 blocks apart, with some 35
+    mobs each, and what the planner of the mob islands has rules for: a leashed cat, a ridden camel,
+    villagers with a bed and work, a boat, a potion cloud (tick 500), a world border that leaves the
+    outer platforms outside (700), ravagers about to roar one after the other (from 800) and endermen
+    that burn and are poisoned at once (900)."""
+    lines = ["1 forceload add -128 -128 127 127", "1 gamerule mob_griefing false", "1 time set 18000",
+             "1 gamerule advance_time false"]
+    platforms = [(1000 + i * 192, 1000 + j * 192) for i in range(4) for j in range(4)]
+    keep = "PersistenceRequired:1b"
+    for n, (x, z) in enumerate(platforms):
+        lines += [
+            f"1 forceload add {x - 24} {z - 24} {x + 24} {z + 24}",
+            f"40 fill {x - 13} 200 {z - 13} {x + 13} 204 {z + 13} minecraft:glass hollow",
+            f"40 fill {x - 12} 204 {z - 12} {x + 12} 204 {z + 12} minecraft:air",
+            f"40 fill {x - 12} 200 {z - 12} {x + 12} 200 {z + 12} minecraft:grass_block",
+            f"40 setblock {x} 201 {z} minecraft:water",
+            f"40 setblock {x + 5} 201 {z + 5} minecraft:red_bed[part=foot]",
+            f"40 setblock {x + 5} 201 {z + 4} minecraft:red_bed[part=head]",
+            f"40 setblock {x - 5} 201 {z + 5} minecraft:composter",
+            f"40 setblock {x - 7} 201 {z - 7} minecraft:oak_fence",
+        ]
+        for k, kind in enumerate(CROWD_KINDS):
+            at = f"{x + k * 7 % 21 - 10} 201 {z + k * 11 % 21 - 10}"
+            lines.append(f"50 summon minecraft:{kind} {at} {{{keep}}}")
+        lines += [
+            f"50 summon minecraft:cat {x - 6} 201 {z - 6} {{{keep},leash:[I;{x - 7},201,{z - 7}]}}",
+            f"50 summon minecraft:camel {x + 3} 201 {z - 3} "
+            f'{{{keep},Passengers:[{{id:"minecraft:husk",{keep}}}]}}',
+            f"50 summon minecraft:boat {x - 3} 201 {z + 3}",
+            f'50 summon minecraft:item {x} 202 {z + 2} {{Item:{{id:"minecraft:wheat",count:9}}}}',
+            f"500 summon minecraft:area_effect_cloud {x + 2} 201 {z + 2} "
+            '{Radius:4f,Duration:60,potion_contents:{potion:"minecraft:swiftness"}}',
+            f"{800 + 20 * n} summon minecraft:ravager {x} 201 {z - 8} {{{keep},RoarTick:20}}",
+            f"900 summon minecraft:enderman {x + 2} 201 {z - 2} "
+            f'{{{keep},Fire:400s,active_effects:[{{id:"minecraft:poison",duration:400,amplifier:1b}}]}}',
+        ]
+    lines += ["700 worldborder center 1288 1288", "700 worldborder damage amount 0", "700 worldborder set 500"]
+    return "\n".join(lines) + "\n"
+
+
 GPU_STAGES = ("DENSITY", "SURFACE", "ORES", "CAVES", "LIGHT", "SECTIONS", "BIOMES")
 
 
@@ -173,8 +230,9 @@ def server_properties(seed, port):
 
 
 def run(bin_dir, out, ticks, commands, seed, gpu, full, players=0, join_every=10, detail=None,
-        timeout=None):
-    """One fixture run into OUT (a fresh server directory); returns the digest's path."""
+        timeout=None, repeating_seeds=True):
+    """One fixture run into OUT (a fresh server directory); returns the digest's path. Without
+    REPEATING_SEEDS the entity randoms come from the clock and no two runs are alike."""
     out = Path(out)
     if out.exists():
         shutil.rmtree(out)
@@ -205,9 +263,11 @@ def run(bin_dir, out, ticks, commands, seed, gpu, full, players=0, join_every=10
         "HORIZON_TICK_FIXTURE_COMMANDS": str(out / "fixture.txt"),
         "HORIZON_TICK_FIXTURE_PLAYERS": str(players),
         "HORIZON_TICK_FIXTURE_JOIN_EVERY": str(join_every),
-        # entity randoms from a counter per thread instead of the clock
-        "HORIZON_TEST_SEEDS": "1",
     })
+    env.pop("HORIZON_TEST_SEEDS", None)
+    if repeating_seeds:
+        # entity randoms from a counter per thread instead of the clock
+        env["HORIZON_TEST_SEEDS"] = "1"
     for stage in GPU_STAGES:
         env.pop(f"HORIZON_GPU_{stage}", None)
         if gpu:
@@ -330,6 +390,45 @@ def tick_mode(value):
     return "serial: a dedicated server has no setting to follow"
 
 
+# What the game logs under HORIZON_PARALLEL_TICK=verify (mob_islands.rs: `Tally`, `report_check`).
+LOOPS_LINE = re.compile(r"mob islands: (\d+) loops by verdict: ([a-z_]+=\d+(?: [a-z_]+=\d+)*)")
+CHECKED_LINE = re.compile(r"mob islands: (\d+) grouped ticks checked against the serial loop, (\d+) differed")
+DIFFERS = "differs from the serial loop"
+
+
+def groups_result(log):
+    """What the LOG of a verify run shows of the mob loop: its loops by verdict (the last count in the
+    log, each hundred loops), the lines of the grouped ticks that differed from one group's, and why
+    the run proves nothing or something wrong, None when it is good."""
+    lines = log.splitlines()
+    counts = {}
+    for line in lines:
+        if found := LOOPS_LINE.search(line):
+            counts = {v: int(n) for v, n in (part.split("=") for part in found[2].split())}
+    differences = [line for line in lines if DIFFERS in line]
+    counted = max((int(m[2]) for m in map(CHECKED_LINE.search, lines) if m), default=0)
+    differed = max(len(differences), counted)
+    if differed:
+        return counts, differences, f"{differed} grouped ticks differ from the serial loop"
+    if not counts:
+        return counts, differences, "the log counts no mob loop (a build without mob islands, or no verify mode?)"
+    if not counts.get("grouped"):
+        return counts, differences, "no loop ran in groups: nothing was checked"
+    return counts, differences, None
+
+
+def report_groups(out):
+    """Prints `groups_result` for the run in OUT; the exit status."""
+    log = Path(out) / "logs/latest.log"
+    counts, differences, wrong = groups_result(log.read_text(errors="replace") if log.exists() else "")
+    print(f"== {counts.get('grouped', 0)} grouped of {sum(counts.values())} mob loops counted"
+          f"{''.join(f', {v} {n}' for v, n in sorted(counts.items()) if v != 'grouped')}")
+    for line in differences[:5]:
+        print(f"   {line[:400]}")
+    print(f"== FAILED: {wrong}" if wrong else "== no difference between the groups and the serial loop")
+    return 1 if wrong else 0
+
+
 def hold(work):
     """Takes WORK for this check: a lock file in it, held (flock) until the process ends, so that a
     second check on the same folder stops instead of removing this one's worlds. The run folders in
@@ -355,7 +454,7 @@ def hold(work):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("check", "run"):
+    for name in ("check", "run", "groups"):
         p = sub.add_parser(name)
         p.add_argument("--bin", default=str(DEFAULT_BIN), help="folder with horizon-server and horizon-client")
         p.add_argument("--ticks", type=int, default=200)
@@ -367,20 +466,24 @@ def main():
         p.add_argument("--players", type=int, default=0, help="simulated players (horizon-bots mixed)")
         p.add_argument("--join-every", type=int, default=10, help="ticks between two players joining")
         p.add_argument("--scene", choices=SCENES, default="default",
-                       help="default: creative players by day; survival: see SURVIVAL_COMMANDS")
+                       help="default: creative players by day; survival: see SURVIVAL_COMMANDS; "
+                            "crowd: see crowd_commands")
         p.add_argument("--detail", help="rows behind the hashes of ticks FROM-TO")
         p.add_argument("--work", default="/data/tick-digest", help="where the run directories go")
     sub.choices["check"].add_argument("--bin2", help="second build (default: --bin again)")
     sub.choices["check"].add_argument("--repeat", type=int, default=1,
                                       help="runs of the second build, each compared with the first")
-    sub.choices["run"].add_argument("--out", required=True)
+    for name in ("run", "groups"):
+        sub.choices[name].add_argument("--out", required=True)
+    sub.choices["groups"].set_defaults(scene="crowd", ticks=1200, players=20)
     for name in ("check", "run"):
         sub.choices[name].add_argument(
             "--parallel", choices=("serial", "exact", "on", "inherit"), default="inherit",
             help=("HORIZON_PARALLEL_TICK for the game: 0, exact, 1, or the caller's value "
                   "(default). All modes use the level streams for random ticks. The harness "
                   "sets HORIZON_TEST_SEEDS=1, so mob islands and natural spawning use their "
-                  "serial loops. On can still exercise separate mob streams."))
+                  "serial loops: `groups` runs the islands. On can still exercise separate mob "
+                  "streams."))
     p = sub.add_parser("compare")
     p.add_argument("a")
     p.add_argument("b")
@@ -391,7 +494,9 @@ def main():
         print("identical" if diff is None else f"first difference at tick {diff[0]}: {', '.join(diff[1])}")
         sys.exit(diff is not None)
 
-    if args.parallel != "inherit":
+    if args.cmd == "groups":
+        os.environ["HORIZON_PARALLEL_TICK"] = "verify"
+    elif args.parallel != "inherit":
         os.environ["HORIZON_PARALLEL_TICK"] = {"serial": "0", "exact": "exact", "on": "1"}[
             args.parallel
         ]
@@ -399,6 +504,8 @@ def main():
     if args.scene == "survival":
         SCENE_PROPERTIES.update(SURVIVAL_PROPERTIES)
         scene_commands = survival_commands(args.players, args.join_every)
+    elif args.scene == "crowd":
+        scene_commands = crowd_commands()
     else:
         scene_commands = DEFAULT_COMMANDS
     # --commands replaces the scene's commands, not its server properties
@@ -408,6 +515,9 @@ def main():
     if args.cmd == "run":
         run(args.bin, args.out, detail=args.detail, **common)
         return
+    if args.cmd == "groups":
+        run(args.bin, args.out, repeating_seeds=False, **common)
+        sys.exit(report_groups(args.out))
     work = Path(args.work)
     lock = hold(work)  # held until the process ends
     bins = (args.bin, args.bin2 or args.bin)

@@ -11,6 +11,7 @@ python3 tools/tick_digest.py check --ticks 400 --players 20 --join-every 5 --rep
 python3 tools/tick_digest.py check --bin .local/base/release --bin2 .local/candidate/release \
     --ticks 400 --players 20 --join-every 5                                              # two builds
 python3 tools/tick_digest.py compare DIGEST_A DIGEST_B
+python3 tools/tick_digest.py groups --bin .local/candidate/release --out /data/tick-digest/groups   # the mob islands
 ```
 
 `--bin` defaults to `.local/digest-target/release` (a folder with `horizon-server` and
@@ -25,9 +26,24 @@ Each run's game gets fresh `HORIZON_HOME`, `HORIZON_LAUNCHER_HOME`, `XDG_DATA_HO
 `HORIZON_LAUNCHER_NO_SELF_UPDATE=1` (`lab.game_env`): nothing of the machine's own is read or written.
 The prepared game files are still found: `horizon-server` looks for them in the server folder's
 `resources/` and as `.local/horizon-client/26.4.1` in the program's folder or one of the three above it.
-`--parallel` sets `HORIZON_PARALLEL_TICK` for the game: `serial` (`0`), `exact`, or `inherit` (the
-default), which keeps what the caller set. Each run prints the mode the game runs in and writes the
+`--parallel` sets `HORIZON_PARALLEL_TICK` for the game: `serial` (`0`), `exact`, `on` (`1`), or `inherit`
+(the default), which keeps what the caller set. Each run prints the mode the game runs in and writes the
 `HORIZON_*` and `XDG_*` variables it passed to `RUN/env.txt`.
+
+## The mobs in groups: `groups`
+
+`check` never runs the mob islands (`docs/mob-islands.md`): the repeating seeds that make two runs alike
+(`HORIZON_TEST_SEEDS=1`) keep the mob loop serial, so identical digests say nothing of them. `groups` makes
+one run without those seeds and with `HORIZON_PARALLEL_TICK=verify` (a build with the
+`upstream-parallel-mob-islands` feature): the game runs each grouped tick again in one group and logs the first
+difference. The digest of such a run is not compared. The tool prints how many of the mob loops ran in groups and
+how many each other verdict kept serial, as the game counts them in its log every hundred loops, and fails when a
+grouped tick differed and when none ran in groups.
+
+Its scene is `crowd` (1,200 ticks, 20 players), as the default one has too few mobs too close together: by night,
+16 platforms 192 blocks apart with some 35 mobs each, and what the planner has rules for (a leash, a ridden camel,
+beds, a potion cloud, a world border, a ravager about to roar, endermen that burn and are poisoned at once).
+`--scene survival` with `--commands` runs other crowds; the commands of the scene are `crowd_commands` in the tool.
 
 ## The server side
 
