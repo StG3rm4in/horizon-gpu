@@ -5,8 +5,9 @@
 //! obstacle boxes and the border, and the item loop changes none of them: so an item's move worked
 //! out on a copy before the loop is the move its turn would make. Its escape from inside a block
 //! draws the item's own random, which the copy carries. A merge before its turn can change its
-//! count, age and pickup delay: such an item moves at its turn instead. Item-turn listeners
-//! and staged code keep movement on the tick thread.
+//! count, age and pickup delay: such an item moves at its turn instead, and so does one that falls
+//! fast enough to cast the fall ray, which can leave something behind ([`move_alone`]). Item-turn
+//! listeners and staged code keep movement on the tick thread.
 use super::*;
 use super::{entity::Entity as _, native_ticks};
 use horizon_client::{
@@ -199,14 +200,15 @@ fn started(item: &ItemEntity) -> (u32, i32, i64) {
     (item.stack.count, item.age, item.pickup_delay)
 }
 
-/// `item`'s whole move from the tables alone, if its turn need not do the fall ray.
+/// `item`'s whole move from the tables alone, unless it casts the fall ray. The first ray to ask
+/// for a water state's shape fixes that shape for good (`FluidShapeCache`, as in vanilla), so those
+/// rays are cast in turn order, whichever thread is the quicker: such an item moves at its turn.
 fn move_alone(
     tables: &ItemTables,
     obstacles: &ObstacleGrid,
     item: &mut ItemEntity,
     found: &mut Vec<u32>,
     near: &mut Vec<Aabb>,
-    keep_fall_rays_at_turn: bool,
 ) -> Option<Moved> {
     obstacles.near_shared(reach(item), found, near);
     let no_physics = item.inside_block(tables.world, tables.collision, near, Some(tables.border));
@@ -215,17 +217,13 @@ fn move_alone(
     let mut splashes = Vec::new();
     let (mut step, splashed) =
         tables.move_before_fall(item, escape_speed, near, &mut |s| splashes.push(s));
-    // A fall ray can populate the shared first-query fluid shape cache. Keep
-    // those queries in turn order when enabling work-ahead for loaded mods.
-    if keep_fall_rays_at_turn
-        && step.fall_move.is_some_and(|(_, delta, applied)| {
-            applied
-                && !matches!(
-                    delta.length_squared().partial_cmp(&1.0),
-                    Some(std::cmp::Ordering::Less)
-                )
-        })
-    {
+    if step.fall_move.is_some_and(|(_, delta, applied)| {
+        applied
+            && !matches!(
+                delta.length_squared().partial_cmp(&1.0),
+                Some(std::cmp::Ordering::Less)
+            )
+    }) {
         return None;
     }
     let landed = tables.check_fall(item, &mut step, splashed);
@@ -350,9 +348,9 @@ impl Moves {
             let (mut found, mut near) = (Vec::new(), Vec::new());
             for &i in part {
                 let mut moved = items[i].clone();
-                let Some(result) = move_alone(
-                    &tables, obstacles, &mut moved, &mut found, &mut near, modded,
-                ) else {
+                let Some(result) =
+                    move_alone(&tables, obstacles, &mut moved, &mut found, &mut near)
+                else {
                     continue;
                 };
                 let started = started(&items[i]);
@@ -779,6 +777,81 @@ mod tests {
             );
             let (taken, _) = TAKEN.with(|t| t.get());
             assert_eq!(taken, if ahead { items.len() } else { 0 });
+        }
+        AHEAD.with(|a| a.set(None));
+    }
+
+    /// The first fall ray to ask for a water state's shape fixes it: a whole block under more
+    /// water, 8/9 of one in the open. Of two items that fall fast into the one and the other, the
+    /// first in the list decides, whether the slow items' moves are worked out ahead or not.
+    #[test]
+    #[ignore = "daily"]
+    fn the_first_item_in_the_list_fixes_the_water_it_falls_through() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        let feet = Vec3::new(8.5, 70.0, 8.5);
+        game.player = Some(horizon_client::motion::PlayerMotion::new(game.motion, feet).unwrap());
+        for x in -2..=2 {
+            for z in -2..=2 {
+                game.world
+                    .chunks
+                    .insert((x, z), Arc::new(Chunk::empty(x, z)));
+            }
+        }
+        game.update_chunk_tickets();
+        let water = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:water")
+            .unwrap();
+        for (x, y) in [(5, 66), (5, 67), (10, 66)] {
+            game.world.set(x, y, 4, water).unwrap();
+        }
+        game.ticked_entities_through = u32::MAX;
+        let (none, random) = (game.dropped.clone(), game.world.random.clone());
+        // From the side into the lower block of the column, and from above into the lone one.
+        let covered = ([3.5, 66.95, 4.5], [2.5, -0.1, 0.0]);
+        let open = ([10.5, 68.5, 4.5], [0.0, -3.0, 0.0]);
+        for (fast, whole) in [([covered, open], true), ([open, covered], false)] {
+            game.dropped = none.clone();
+            for (at, velocity) in fast {
+                let iron = ItemStack::new("minecraft:iron_ingot", 1);
+                game.spawn_item(iron, at, velocity, 10).unwrap();
+            }
+            for i in 0..super::MIN_ITEMS {
+                let at = [(i % 16) as f64 + 0.5, 75.0, (i / 16) as f64 + 0.5];
+                let stone = ItemStack::new("minecraft:stone", 1);
+                game.spawn_item(stone, at, [0.0; 3], 10).unwrap();
+            }
+            for item in game.dropped.iter_mut() {
+                // Off the merge ticks, and already falling: a ray only resets a fall.
+                item.ticks = 1;
+                item.fall_distance = 5.0;
+            }
+            let items = game.dropped.clone();
+            for ahead in [false, true] {
+                game.dropped = items.clone();
+                game.world.random = random.clone();
+                let shapes = &game.item_tables().motion.fluids.shapes;
+                *shapes.lock().unwrap() = Default::default();
+                AHEAD.with(|a| a.set(Some(ahead)));
+                TAKEN.with(|t| t.set((0, 0)));
+                game.tick_items();
+                let slow = if ahead { super::MIN_ITEMS } else { 0 };
+                assert_eq!(TAKEN.with(|t| t.get()), (slow, 0), "ahead {ahead}");
+                // A level ray through the lone block, between the two heights.
+                let tables = game.item_tables();
+                let hit = horizon_client::entities::water_clip(
+                    tables.context,
+                    tables.world,
+                    &tables.motion.fluids,
+                    Vec3::new(9.5, 66.95, 4.5),
+                    Vec3::new(11.5, 66.95, 4.5),
+                    horizon_core::position::BlockPos::new(10, 66, 4),
+                );
+                assert_eq!(hit, whole, "ahead {ahead}: the first item's shape");
+            }
         }
         AHEAD.with(|a| a.set(None));
     }

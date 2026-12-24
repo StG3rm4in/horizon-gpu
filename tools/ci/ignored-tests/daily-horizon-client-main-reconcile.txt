@@ -1,6 +1,7 @@
 # Prepared-resource tests restored or added while reconciling Horizon main with the mod API fork.
 # Canonical package/target/module identities from the source inventory; all assertions remain in place.
 horizon-client game::ahead::tests::items_landing_ahead_run_the_blocks_fall_on_at_their_turn lib daily resources
+horizon-client game::ahead::tests::the_first_item_in_the_list_fixes_the_water_it_falls_through lib daily resources
 horizon-client game::commands::data::spectral_merge_tests::a_merged_duration_restarts_a_spectral_arrows_glow lib daily resources
 horizon-client game::commands::execute::stopwatch_condition_tests::an_existing_stopwatch_matches_its_range_and_a_missing_one_errors lib daily resources
 horizon-client game::commands::forced_respawn_tests::setworldspawn_accepts_unloaded_spawnable_positions lib daily resources

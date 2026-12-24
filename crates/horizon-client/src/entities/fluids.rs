@@ -55,7 +55,10 @@ pub fn fall_reset_hit(
 }
 /// `ClipContext.Fluid.WATER` in a fall-reset ray through `p`: the water's
 /// shape from the shared `FlowingFluid.shapes` cache (the first query of a
-/// fluid state fixes its height), as the player's own ray reads it.
+/// fluid state fixes its height), as the player's own ray reads it. So the
+/// order of these rays matters: within a game they are cast on the tick thread,
+/// in the order of the turns; between region games, which share the cache on
+/// threads of their own, the first to ask wins.
 pub fn water_clip(
     context: &LoopContext,
     world: &World,
@@ -78,9 +81,11 @@ pub fn water_clip(
         fluids,
         context,
     };
-    let Ok(mut shapes) = fluids.shapes.lock() else {
-        return false;
-    };
+    // A thread that failed with the lock left whole shapes behind: they stay good.
+    let mut shapes = fluids
+        .shapes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     shapes
         .shape(&mut scene, state, p)
         .is_ok_and(|shape| shape.clip(from, to, p).is_some())
@@ -458,6 +463,49 @@ mod tests {
                 "{x}, {y}, {z}"
             );
         }
+    }
+    /// A thread that fails while it holds the shapes does not dry up the water for the others.
+    #[test]
+    #[ignore = "daily"]
+    fn water_still_stops_a_ray_after_a_thread_failed_with_the_shapes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/horizon-client")
+            .join(horizon_core::VANILLA_VERSION);
+        if !root.join("movement-properties.nbt").exists() {
+            crate::test_fixtures::report_missing();
+            return;
+        }
+        let assets = crate::assets::Assets::load(&root).unwrap();
+        let render = assets
+            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
+                root.to_path_buf(),
+            ))
+            .unwrap();
+        let facts = crate::blocks::BlockFacts::load(&root, assets.registry).unwrap();
+        let fluids = FluidResources::new(&assets, &facts).unwrap();
+        let mut world = World::test_scene(&assets, &render, 3).unwrap();
+        let water = assets.registry.default_state("minecraft:water").unwrap();
+        world.set(18, 4, 18, water).unwrap();
+        let hit = || {
+            water_clip(
+                crate::test_resources::server_loop_context(),
+                &world,
+                &fluids,
+                Vec3::new(18.5, 6.0, 18.5),
+                Vec3::new(18.5, 4.5, 18.5),
+                BlockPos::new(18, 4, 18),
+            )
+        };
+        assert!(hit());
+        let failed = std::thread::scope(|scope| {
+            let held = scope.spawn(|| {
+                let _shapes = fluids.shapes.lock().unwrap();
+                panic!("a turn fails while it reads a shape");
+            });
+            held.join().is_err()
+        });
+        assert!(failed && fluids.shapes.is_poisoned());
+        assert!(hit());
     }
     #[test]
     #[ignore = "daily"]

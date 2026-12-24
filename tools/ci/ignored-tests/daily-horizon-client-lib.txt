@@ -45,6 +45,7 @@ horizon-client-lib entities::fluids::tests::armor_stands_follow_flowing_water_bu
 horizon-client-lib entities::fluids::tests::experience_orbs_follow_flowing_water_but_still_water_has_no_horizontal_push lib daily resources
 horizon-client-lib entities::fluids::tests::fluid_flow_runs_away_from_a_pool_and_is_zero_in_still_water lib daily resources
 horizon-client-lib entities::fluids::tests::items_follow_flowing_water_but_still_water_has_no_horizontal_push lib daily resources
+horizon-client-lib entities::fluids::tests::water_still_stops_a_ray_after_a_thread_failed_with_the_shapes lib daily resources
 horizon-client-lib entities::honey_slide_tests::a_grounded_item_in_a_soul_sand_column_rises lib daily resources
 horizon-client-lib entities::honey_slide_tests::a_resting_item_skips_move_three_of_four_ticks lib daily resources
 horizon-client-lib entities::honey_slide_tests::an_item_at_the_top_of_a_bubble_column_is_at_its_surface lib daily resources
