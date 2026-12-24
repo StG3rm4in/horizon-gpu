@@ -1502,6 +1502,15 @@ impl<'a> Gen<'a> {
             if !seen.insert(id) {
                 continue;
             }
+            // A certified native leaf is a literal for this seed.
+            if self
+                .c
+                .graph()
+                .boxed_native_constant(id, self.seed)
+                .is_some()
+            {
+                continue;
+            }
             match self.c.graph().node(id) {
                 None | Some(GraphNode::Upscale { .. } | GraphNode::Interpolated { .. }) => {
                     return true;
