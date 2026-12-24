@@ -778,8 +778,8 @@ fn a_boxed_native_density_counts_the_cells_of_an_upscale() {
     #[derive(Debug)]
     struct Leaf;
     impl SeededDensity for Leaf {
-        fn sampler(&self, _: i64) -> Result<Arc<dyn DensitySampler>, CompileError> {
-            Ok(Arc::new(ConstantSampler(0.0)))
+        fn sampler(&self, _: i64) -> Arc<dyn DensitySampler> {
+            Arc::new(ConstantSampler(0.0))
         }
         fn constant_outside_xz(&self, _: i64) -> Option<([i32; 2], [i32; 2], f32)> {
             Some(([100, 100], [120, 120], 0.0))
