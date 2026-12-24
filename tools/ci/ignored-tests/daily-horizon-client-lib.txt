@@ -229,6 +229,7 @@ horizon-client-lib mobs::enderman::block_stare_tests::the_enderman_itself_never_
 horizon-client-lib mobs::enderman::block_stare_tests::the_stare_sound_is_throttled_silenced_and_at_the_eyes lib daily resources
 horizon-client-lib mobs::enderman::tests::a_seated_enderman_never_teleports lib daily resources
 horizon-client-lib mobs::enderman::tests::a_spectator_staring_does_not_anger_an_enderman lib daily resources
+horizon-client-lib mobs::enderman::tests::a_turn_holds_no_more_teleports_than_foreseen lib daily resources
 horizon-client-lib mobs::enderman::tests::an_enderman_teleports_inside_the_world_border lib daily resources
 horizon-client-lib mobs::equine::bolt_pos_tests::a_bucking_horse_bolts_only_where_the_filters_allow lib daily resources
 horizon-client-lib mobs::equine::follow_mommy_tests::a_bred_foal_paths_to_the_nearest_bred_horse lib daily resources

@@ -970,6 +970,20 @@ fn actual_reaches_cover_links_villages_and_bounded_moves() {
         assert!(reach[0].body.min(axis) <= landing.min(axis));
         assert!(reach[0].body.max(axis) >= landing.max(axis));
     }
+    // One that is angry or hurt keeps one jump; hurts of two kinds may each send it away in one turn.
+    let east = |m: &Mob| {
+        let reach = reaches(std::slice::from_ref(m), &watch, &turns, &owners).unwrap();
+        reach[0].body.max(Axis::X)
+    };
+    let mut hurt = enderman.clone();
+    hurt.fire_ticks = 20;
+    assert_eq!(east(&hurt), east(&enderman));
+    hurt.extra.counter2 = 1;
+    let farther = east(&hurt) - east(&enderman);
+    assert!(
+        (farther - jump(Species::Enderman)).abs() < 1e-9,
+        "{farther}"
+    );
     // Chorus fruit: half its 16-block diameter around the mob, and down to the world's floor.
     mobs[0]
         .extra

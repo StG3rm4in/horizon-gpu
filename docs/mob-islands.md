@@ -299,7 +299,13 @@ in a scene that forms multiple groups, and with the ignored tests that call `gro
 Audited by grepping position writes, `teleport`, `set_pos` and `move_to` under `mobs/` and
 `game/creatures/`:
 
-- Enderman and shulker teleports (`jump`) and the hurt-time teleports in `ai.rs`: margins.
+- Enderman and shulker teleports (`jump`) and the hurt-time teleports in `ai.rs`: margins. A hurt with no
+  attacker teleports an enderman at once, inside its turn (fire, poison, water, rain), and a stare, a far
+  target or the daylight may do it again in the same turn: the margin counts one jump for each such reason
+  its state shows before the turn (`enderman::most_teleports`), so a calm enderman keeps one. The teleport a
+  hit asks for between two ticks is made before the loop (`settle_hurt_teleports`). Open: a hurt that only
+  the landing of the first teleport deals (a cactus, a fall; the rain is counted), and a shulker that is
+  hurt in the turn it loses its wall.
 - `tame::teleport_to_owner`: the owner's destination box above.
 - `tame::give_morning_gift`: the cat's hop above.
 - `living::random_teleport`'s clamp into the world border: the edge above.

@@ -353,6 +353,43 @@ pub fn run_pending_teleports(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEven
         }
     }
 }
+/// The most teleports `m`'s next turn can hold, from the state before it, one at the least: a
+/// hurt with no attacker teleports it at once, inside its turn, so an enderman that burns, is
+/// poisoned or stands in water may go once for each such hurt, and once more for a stare, a target
+/// far off or the daylight. Not foreseen: a hurt, other than the rain's, that only the place a
+/// teleport of the same turn led to deals.
+pub fn most_teleports(m: &Mob, w: &MobWorld) -> u32 {
+    let mut most: u32 = [
+        m.extra.counter2 > 0,
+        // `Entity.baseTick` and `tickEffects`.
+        m.fire_ticks > 0,
+        m.has_effect("minecraft:poison"),
+        m.has_effect("minecraft:wither"),
+        m.has_effect("minecraft:instant_damage"),
+        // `LookForPlayer::tick`.
+        m.ai.target == Some(Who::Player) && !m.extra.passenger,
+    ]
+    .into_iter()
+    .map(u32::from)
+    .sum();
+    // [`custom_server_ai_step`], under the sky here or where a teleport led; the turn has aged it.
+    let under_sky = || {
+        w.can_see_sky(
+            m.position.x.floor() as i32,
+            m.position.y.floor() as i32,
+            m.position.z.floor() as i32,
+        )
+    };
+    if w.bright_outside() && m.age as i32 + 1 >= m.extra.counter + 600 && (most > 0 || under_sky())
+    {
+        most += 1;
+    }
+    // `hurt_by_water`, the end of the turn.
+    if m.fluids.in_water || w.raining && (most > 0 || super::ai::in_rain(m, w)) {
+        most += 1;
+    }
+    most.max(1)
+}
 /// EndermanModel.setupAnim: half-speed clamped limbs, held-block arms, creepy head.
 /// Humanoid riding pose runs first (`isPassenger`); only xRot is halved/clamped after.
 pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
@@ -736,6 +773,93 @@ mod tests {
                 assert!(events.is_empty(), "{tries}");
                 assert_eq!(seated.random.next_int(), expected.next_int(), "{tries}");
             }
+        });
+    }
+
+    /// A hurt with no attacker teleports the enderman inside its turn, so two such hurts can take
+    /// it farther than one teleport: [`most_teleports`] counts them before the turn, and a calm
+    /// enderman, or one with a single reason to leave, keeps one.
+    #[test]
+    #[ignore = "daily"]
+    fn a_turn_holds_no_more_teleports_than_foreseen() {
+        let build = |world: &mut crate::world::World, registry: &BlockRegistry| {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -5..5 {
+                for cz in -5..5 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for x in -80..80 {
+                for z in -80..80 {
+                    world.set(x, -1, z, stone).unwrap();
+                }
+            }
+        };
+        crate::mobs::world::with_built_test_world(&[], build, |w, types| {
+            let dry = MobWorld {
+                goal_host: None,
+                raining: false,
+                ..w.clone()
+            };
+            let wet = MobWorld {
+                goal_host: None,
+                raining: true,
+                ..w.clone()
+            };
+            let set = |change: &dyn Fn(&mut Mob)| {
+                let mut m = enderman();
+                change(&mut m);
+                (most_teleports(&m, &dry), most_teleports(&m, &wet))
+            };
+            assert_eq!(set(&|_| {}), (1, 1), "calm");
+            assert_eq!(set(&|m| m.extra.counter2 = 1), (1, 2), "hurt before it");
+            assert_eq!(set(&|m| m.fire_ticks = 20), (1, 2), "burning");
+            assert_eq!(set(&|m| m.ai.target = Some(Who::Player)), (1, 2), "angry");
+            assert_eq!(set(&|m| m.fluids.in_water = true).0, 1, "in water");
+            let burning_and_angry = |m: &mut Mob| {
+                m.fire_ticks = 20;
+                m.ai.target = Some(Who::Player);
+            };
+            assert_eq!(set(&burning_and_angry), (2, 3));
+
+            let kind = Arc::new(types.types["minecraft:enderman"].clone());
+            let mut random = enderman().random;
+            let (mut most, mut farthest) = (0, 0.0_f64);
+            for _ in 0..256 {
+                let mut m = Mob::new(1, Arc::clone(&kind), Vec3::ZERO, 0.0);
+                m.random = random;
+                m.persistent = true;
+                // Both hurt on this very turn.
+                m.fire_ticks = 20;
+                m.add_effect("minecraft:poison", 25, 0);
+                let foreseen = most_teleports(&m, &dry);
+                assert_eq!(foreseen, 2);
+                let mut events = Vec::new();
+                let mut level = crate::health::TestLevel::new(0);
+                crate::mobs::ai::tick(&mut m, &dry, &mut level.level(), &mut events);
+                let teleports = events
+                    .iter()
+                    .filter(|e| {
+                        matches!(
+                            e,
+                            MobEvent::GameEvent {
+                                event: "minecraft:teleport",
+                                ..
+                            }
+                        )
+                    })
+                    .count() as u32;
+                assert!(teleports <= foreseen, "{teleports}: {events:?}");
+                let gone = m.position.x.abs().max(m.position.z.abs());
+                assert!(gone <= 33.0 * f64::from(foreseen), "{gone}");
+                most = most.max(teleports);
+                farthest = farthest.max(gone);
+                random = m.random;
+            }
+            assert_eq!(most, 2, "two teleports in one turn");
+            assert!(farthest > 33.0, "farther than one teleport: {farthest}");
         });
     }
 

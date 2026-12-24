@@ -812,6 +812,16 @@ fn jump(species: Species) -> f64 {
         _ => 0.0,
     }
 }
+/// [`jump`], once for each teleport the turn of `m` can hold: an enderman that is hurt in its turn
+/// may go away twice in it (`enderman::most_teleports`), a calm one only once.
+fn jumps(species: Species, m: &Mob, turns: &Turns) -> f64 {
+    let times = if species == Species::Enderman {
+        horizon_client::mobs::enderman::most_teleports(m, turns.base)
+    } else {
+        1
+    };
+    f64::from(times) * jump(species)
+}
 /// How far a cat's morning gift can land it from the block it hops around, on each horizontal axis
 /// (`CatRelaxOnOwnerGoal.giveMorningGift`): 5 blocks from that block's corner. It hops around its
 /// own block, or its lead holder's while leashed ([`holder_places`]), then drops to the ground.
@@ -832,7 +842,7 @@ fn holder_places(m: &Mob, mobs: &[Mob], turns: &Turns, owners: &[([i32; 4], Vec3
             .find(|o| o.id == id)
             .map(|o| {
                 let motion = 2.0 * o.velocity.length_squared().sqrt()
-                    + jump(o.species())
+                    + jumps(o.species(), o, turns)
                     + locomotion(o).unwrap_or(0.0)
                     + SLACK;
                 around(o.position, motion)
@@ -1141,7 +1151,7 @@ fn reaches_why(
         // A tame cat may leave its owner's bed in this turn, and a gift with it.
         let gift = s.species == Species::Cat && m.extra.tame;
         let motion = 2.0 * (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
-            + jump(s.species)
+            + jumps(s.species, m, turns)
             + meal.unwrap_or(0.0)
             + if gift { GIFT_HOP } else { 0.0 }
             + locomotion(m).ok_or_else(|| Unbounded::of(Verdict::UnboundedLocomotion, m, s.id))?
