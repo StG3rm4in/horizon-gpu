@@ -131,6 +131,7 @@ impl LevelAccess for BenchLevel {
         let freezes_below = self.block_state(BlockPos::new(pos.x, top.y - 1, pos.z)) == self.water;
         Some(Precipitation {
             top,
+            surface_y: top.y,
             freezes_below,
             snows_at_top: true,
             kind: PrecipitationKind::Snow,
